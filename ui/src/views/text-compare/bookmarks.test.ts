@@ -99,6 +99,11 @@ describe('文本视图命令总线', () => {
       saveFileAs: () => {
         hits++;
       },
+      prevDiff: () => undefined,
+      nextDiff: () => undefined,
+      toggleDetails: () => undefined,
+      copyToLeft: () => undefined,
+      copyToRight: () => undefined,
     };
     setActiveTextView(actions);
     expect(activeTextView()).toBe(actions);
@@ -122,6 +127,11 @@ describe('文本视图命令总线', () => {
       setBookmarkAtCursor: () => undefined,
       saveFile: () => undefined,
       saveFileAs: () => undefined,
+      prevDiff: () => undefined,
+      nextDiff: () => undefined,
+      toggleDetails: () => undefined,
+      copyToLeft: () => undefined,
+      copyToRight: () => undefined,
     });
     const a = make();
     const b = make();

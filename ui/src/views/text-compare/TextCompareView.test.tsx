@@ -7,7 +7,7 @@
  * UI 内容/脏标记保留，且经 text/edit 整侧重放重新收敛进新会话。
  * 引擎被 mock（协议形状同真实引擎），窗格是真实 CM6 实例。
  */
-import { cleanup, render, waitFor } from '@testing-library/react';
+import { act, cleanup, render, waitFor } from '@testing-library/react';
 import { EditorView } from '@codemirror/view';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as MockedModule from '../../ipc/engineProcess';
@@ -87,8 +87,7 @@ const ZERO_SUMMARY = {
 
 /** 整文件单段 sections（对齐文档由 sections 展开，空 sections 会渲染空文档） */
 function sectionsFor(left: string[], right: string[]): Section[] {
-  const equal =
-    left.length === right.length && left.every((l, i) => l === right[i]);
+  const equal = left.length === right.length && left.every((l, i) => l === right[i]);
   return [
     {
       id: 1,
@@ -233,9 +232,7 @@ describe('TextCompareView 崩溃认领（UI-01）', () => {
 
     await waitFor(() => expect(cmDocs(container).length).toBe(2));
     // UI 真值 = 认领回来的编辑，不是引擎重开的文件态
-    await waitFor(() =>
-      expect(cmDocs(container)[0].state.doc.toString()).toContain('左二改'),
-    );
+    await waitFor(() => expect(cmDocs(container)[0].state.doc.toString()).toContain('左二改'));
     expect(cmDocs(container)[1].state.doc.toString()).toContain('右一');
     // 脏标记登记到标签（关闭守卫可见）
     expect(useShell.getState().findTab(TAB_ID)!.tab.contentDirty).toEqual({
@@ -268,9 +265,7 @@ describe('TextCompareView 崩溃认领（UI-01）', () => {
       { side: 'left', start: 0, text: '左一改' },
       { side: 'right', start: 0, text: '右一\n右二\n右三新增' },
     ]);
-    await waitFor(() =>
-      expect(cmDocs(container)[1].state.doc.toString()).toContain('右三新增'),
-    );
+    await waitFor(() => expect(cmDocs(container)[1].state.doc.toString()).toContain('右三新增'));
     expect(useShell.getState().findTab(TAB_ID)!.tab.contentDirty).toEqual({
       left: true,
       right: true,
@@ -288,9 +283,7 @@ describe('TextCompareView 崩溃认领（UI-01）', () => {
     const { container } = render(<TextCompareView tab={tab} />);
 
     await waitFor(() => expect(cmDocs(container).length).toBe(2));
-    await waitFor(() =>
-      expect(cmDocs(container)[0].state.doc.toString()).toContain('左一'),
-    );
+    await waitFor(() => expect(cmDocs(container)[0].state.doc.toString()).toContain('左一'));
     expect(cmDocs(container)[0].state.doc.toString()).not.toContain('别人的未保存编辑');
     expect(getTextSession(OLD_SID)).toBeTruthy();
     expect(mockEditText).not.toHaveBeenCalled();
@@ -304,11 +297,29 @@ describe('TextCompareView 崩溃认领（UI-01）', () => {
     const { container } = render(<TextCompareView tab={tab} />);
 
     await waitFor(() => expect(cmDocs(container).length).toBe(2));
-    await waitFor(() =>
-      expect(cmDocs(container)[0].state.doc.toString()).toContain('左一'),
-    );
+    await waitFor(() => expect(cmDocs(container)[0].state.doc.toString()).toContain('左一'));
     expect(mockEditText).not.toHaveBeenCalled();
     expect(useShell.getState().findTab(TAB_ID)!.tab.contentDirty).toBeUndefined();
+  });
+});
+
+describe('TextCompareView 底部比较栏', () => {
+  it('常驻显示左右当前行，并随窗格光标更新', async () => {
+    const tab = compareTab();
+    seedTab(tab);
+    const { container } = render(<TextCompareView tab={tab} />);
+    await waitFor(() => expect(cmDocs(container).length).toBe(2));
+    const bar = () => container.querySelector('.aic-compare-statusbar');
+    await waitFor(() => expect(bar()?.textContent).toContain('左一'));
+    expect(bar()?.textContent).toContain('右一');
+    expect(bar()?.textContent).toContain('加载时间');
+
+    const left = cmDocs(container)[0];
+    await act(async () => {
+      left.dispatch({ selection: { anchor: left.state.doc.line(2).from } });
+    });
+    await waitFor(() => expect(bar()?.textContent).toContain('左二'));
+    expect(bar()?.textContent).toContain('右二');
   });
 });
 
@@ -355,9 +366,7 @@ describe('TextCompareView 认领错误路径（UI-02）', () => {
     const { container } = render(<TextCompareView tab={tab} />);
 
     await waitFor(() => expect(cmDocs(container).length).toBe(2));
-    await waitFor(() =>
-      expect(cmDocs(container)[0].state.doc.toString()).toContain('左二改'),
-    );
+    await waitFor(() => expect(cmDocs(container)[0].state.doc.toString()).toContain('左二改'));
     expect(getTextSession(OLD_SID)).toBeUndefined();
     expect(getTextSession(NEW_SID)!.leftLines).toEqual(['左一', '左二改']);
   });

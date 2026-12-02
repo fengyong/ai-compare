@@ -34,7 +34,7 @@ const ctx = (kind: CommandContext['activeTabKind'] = null): CommandContext => ({
 });
 
 describe('菜单栏分组（附录 F 命令矩阵）', () => {
-  it('六个菜单按 category 分组，help 无注册命令', () => {
+  it('BC 菜单顺序按 category 分组，help 无注册命令', () => {
     const groups = groupCommands(
       [
         def('session.save', '会话'),
@@ -46,6 +46,18 @@ describe('菜单栏分组（附录 F 命令矩阵）', () => {
       ctx(),
     );
     expect(groups.map((g) => g.id)).toEqual(MENU_IDS);
+    expect(MENU_IDS).toEqual([
+      'app',
+      'session',
+      'file',
+      'edit',
+      'action',
+      'search',
+      'view',
+      'tools',
+      'window',
+      'help',
+    ]);
     // 按 id 取组：菜单顺序调整不应让断言错位
     const idsOf = (id: MenuId): string[] =>
       groups.find((g) => g.id === id)!.entries.map((e) => e.def.id);

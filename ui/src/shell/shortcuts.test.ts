@@ -25,7 +25,10 @@ function fakeEvent(
   } as KeyboardEvent;
 }
 
-function makeEngine(overrides?: Record<string, string>): ShortcutEngine {
+function makeEngine(
+  overrides?: Record<string, string>,
+  activeTabKind: CommandContext['activeTabKind'] = 'folder',
+): ShortcutEngine {
   return createShortcutEngine({
     registry: commandRegistry,
     isMacOverride: false,
@@ -38,7 +41,7 @@ function makeEngine(overrides?: Record<string, string>): ShortcutEngine {
         } as never,
         clipboard: { writeText: async () => {}, readText: async () => '' },
         notice: () => {},
-        activeTabKind: 'folder',
+        activeTabKind,
         activeTabId: 'tab-x',
       };
     },
@@ -130,6 +133,18 @@ describe('shell/shortcuts 键位引擎', () => {
     expect(engine.resolveCommand(fakeEvent('x', {}))).toBeNull();
   });
 
+  it('Ctrl+L/R 按活动视图分流到目录或文本复制命令', () => {
+    expect(makeEngine({}, 'folder').resolveCommand(fakeEvent('l', { ctrl: true }))).toBe(
+      'folder.copyToLeft',
+    );
+    expect(makeEngine({}, 'text').resolveCommand(fakeEvent('l', { ctrl: true }))).toBe(
+      'text.copyToLeft',
+    );
+    expect(makeEngine({}, 'text').resolveCommand(fakeEvent('r', { ctrl: true }))).toBe(
+      'text.copyToRight',
+    );
+  });
+
   it('方向键：DOM 的 ArrowDown/ArrowUp 必须命中 Down/Up 绑定（FR-DIR-071 键位）', () => {
     const engine = makeEngine();
     expect(engine.resolveCommand(fakeEvent('ArrowDown', { ctrl: true, alt: true }))).toBe(
@@ -174,6 +189,8 @@ describe('shell/shortcuts 键位引擎', () => {
       copyToLeft: () => runLog.push('copyToLeft'),
       copyToRight: () => runLog.push('copyToRight'),
       markSelection: () => runLog.push('markSelection'),
+      prevDiff: () => runLog.push('prevDiff'),
+      nextDiff: () => runLog.push('nextDiff'),
     });
     try {
       const engine = makeEngine();

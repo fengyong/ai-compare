@@ -13,6 +13,9 @@ export interface FolderViewActions {
   copyToRight(): void;
   /** 空格标记：切换选中行的标记集 */
   markSelection(): void;
+  /** BC 搜索菜单：上一个/下一个差异项 */
+  prevDiff(): void;
+  nextDiff(): void;
 }
 
 interface Registration {

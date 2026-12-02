@@ -19,7 +19,11 @@ export function buildCommandContext(): CommandContext {
 }
 
 const MENU_LABELS: Record<MenuId, string> = {
+  app: S.menu.app,
   session: S.menu.session,
+  file: S.menu.file,
+  edit: S.menu.edit,
+  action: S.menu.action,
   search: S.menu.search,
   view: S.menu.view,
   window: S.menu.window,
@@ -34,7 +38,10 @@ export function MenuBar() {
   useShell((st) => st.windows); // 标签/窗口变化触发命令可用性重算
   useShell((st) => st.activeWindowId);
   const ctx = buildCommandContext();
-  const groups = groupCommands(commandRegistry.list(), ctx);
+  const groups = groupCommands(commandRegistry.list(), ctx).filter(
+    (group) =>
+      group.entries.some((entry) => entry.enabled) || group.id === 'app' || group.id === 'help',
+  );
 
   useEffect(() => {
     if (openId === null) return;
@@ -66,39 +73,30 @@ export function MenuBar() {
           </button>
           {openId === group.id && (
             <div className="aic-menu-dropdown" onClick={(e) => e.stopPropagation()}>
-              {group.entries.map(({ def, enabled }) => (
-                <button
-                  key={def.id}
-                  className="aic-menu-item"
-                  disabled={!enabled}
-                  title={def.phaseNote ?? def.title}
-                  onClick={() => run(def.id, enabled)}
-                >
-                  <span>{def.title}</span>
-                  {def.defaultKeys && <span className="aic-menu-keys">{def.defaultKeys}</span>}
-                </button>
+              {group.entries.map(({ def, enabled, separatorBefore }) => (
+                <div key={def.id}>
+                  {separatorBefore && <div className="aic-menu-separator" />}
+                  <button
+                    className="aic-menu-item"
+                    disabled={!enabled}
+                    title={def.phaseNote ?? def.title}
+                    onClick={() => run(def.id, enabled)}
+                  >
+                    <span>{def.title}</span>
+                    {def.defaultKeys && <span className="aic-menu-keys">{def.defaultKeys}</span>}
+                  </button>
+                </div>
               ))}
               {group.id === 'help' && (
-                <>
-                  <button
-                    className="aic-menu-item"
-                    onClick={() => {
-                      setOpenId(null);
-                      notice(S.menu.aboutHint);
-                    }}
-                  >
-                    <span>{S.menu.about}</span>
-                  </button>
-                  <button
-                    className="aic-menu-item"
-                    onClick={() => {
-                      setOpenId(null);
-                      notice(S.menu.docs);
-                    }}
-                  >
-                    <span>{S.menu.docsLabel}</span>
-                  </button>
-                </>
+                <button
+                  className="aic-menu-item"
+                  onClick={() => {
+                    setOpenId(null);
+                    notice(S.menu.docs);
+                  }}
+                >
+                  <span>{S.menu.docsLabel}</span>
+                </button>
               )}
               {group.entries.length === 0 && group.id !== 'help' && (
                 <span className="aic-menu-empty">{S.menu.noCommands}</span>

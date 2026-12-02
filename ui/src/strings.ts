@@ -6,7 +6,11 @@
 export const S = {
   /** 队列 8：菜单栏 / 工具栏（附录 F 命令矩阵 + FR-UI-003） */
   menu: {
+    app: 'ai-compare',
     session: '会话',
+    file: '文件',
+    edit: '编辑',
+    action: '操作',
     search: '搜索',
     view: '视图',
     window: '窗口',

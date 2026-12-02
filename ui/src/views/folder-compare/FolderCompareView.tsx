@@ -89,6 +89,7 @@ import { renamesToOps } from './renameTemplate';
 import { copyText } from './clipboard';
 import { F } from './localStrings';
 import { registerFolderView, type FolderViewActions } from './folderViewBus';
+import { nextDirDiffIndex } from './dirDiffNav';
 
 /**
  * 文件夹比较视图（docs/03 §3.4.2 folder-compare / P6 完备化 + P6b 遗留批）：
@@ -517,6 +518,27 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     // 文案局部常量（待并入 strings.ts）
     setNotice(target ? F.markedCount(ids.length) : `已取消 ${ids.length} 项标记`);
   };
+  const gotoDirDiff = (direction: 1 | -1): void => {
+    const currentId = selection.anchor ?? [...selection.selected][0] ?? null;
+    const index = nextDirDiffIndex(visibleRows, currentId, direction);
+    if (index < 0) {
+      setNotice('没有更多差异项');
+      return;
+    }
+    const row = visibleRows[index];
+    const side =
+      activeSide === 'left' && !row.left
+        ? 'right'
+        : activeSide === 'right' && !row.right
+          ? 'left'
+          : activeSide;
+    setActiveSide(side);
+    setPaneSel((all) =>
+      withPaneSelection(all, side, { anchor: row.id, selected: new Set([row.id]) }),
+    );
+    virtualizer.scrollToIndex(index, { align: 'auto' });
+  };
+
   // ---- 壳级命令总线（Ctrl+L/Ctrl+R 复制到对侧、Space 标记；附录 G / FR-DIR-050）----
   // 动作闭包每次渲染刷新到 ref，注册只做一次：多标签下重复注册会把本视图顶到
   // 栈顶，抢走仍在挂载的其它目录视图的命令。
@@ -525,6 +547,8 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     copyToLeft: () => runOps(commandOps('copyToLeft'), S.folder.ctxCopyToLeft),
     copyToRight: () => runOps(commandOps('copyToRight'), S.folder.ctxCopyToRight),
     markSelection: toggleSelectionMarks,
+    prevDiff: () => gotoDirDiff(-1),
+    nextDiff: () => gotoDirDiff(1),
   };
   useEffect(
     () =>
@@ -532,6 +556,8 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
         copyToLeft: () => folderActionsRef.current?.copyToLeft(),
         copyToRight: () => folderActionsRef.current?.copyToRight(),
         markSelection: () => folderActionsRef.current?.markSelection(),
+        prevDiff: () => folderActionsRef.current?.prevDiff(),
+        nextDiff: () => folderActionsRef.current?.nextDiff(),
       }),
     [],
   );

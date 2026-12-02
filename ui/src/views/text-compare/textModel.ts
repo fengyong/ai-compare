@@ -34,6 +34,9 @@ export interface TextSessionModel {
   collapsedKeys: number[];
   /** 折叠上下文行数（会话级） */
   contextRows: number;
+  /** BC 底部行详细信息面板（会话级显示偏好） */
+  detailsOpen: boolean;
+  detailsMode: 'text' | 'hex' | 'align';
 }
 
 /** 任一侧有未落盘编辑 */
@@ -85,11 +88,7 @@ export function findDirtyTextSessionByPaths(
   for (const model of cache.values()) {
     if (model.sessionId === excludeSessionId) continue;
     if (isLive(model.sessionId)) continue;
-    if (
-      model.leftPath === leftPath &&
-      model.rightPath === rightPath &&
-      isTextModified(model)
-    ) {
+    if (model.leftPath === leftPath && model.rightPath === rightPath && isTextModified(model)) {
       return model;
     }
   }
@@ -118,5 +117,7 @@ export function newTextSessionModel(init: {
     dmpCleanup: false,
     collapsedKeys: [],
     contextRows: 3,
+    detailsOpen: false,
+    detailsMode: 'text',
   };
 }

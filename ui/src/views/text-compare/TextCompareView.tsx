@@ -99,6 +99,9 @@ import {
   type BookmarkMap,
 } from './bookmarks';
 import { registerTextView } from './textViewBus';
+import { LineDetailsPanel, type LineDetailsCursor } from './LineDetailsPanel';
+import type { LineDetailsMode } from './lineDetailsModel';
+import { CompareStatusBar } from './CompareStatusBar';
 
 type FindMatch = { pane: 'left' | 'right'; line: number; from: number; to: number };
 type FindInfo = { matches: FindMatch[]; compiled: CompiledQuery; error: string | null };
@@ -147,6 +150,15 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   const [wrap, setWrap] = useState(false);
   /** FR-TXT-023 书签：编号 0-9 → 0 基对齐行号 */
   const [bookmarks, setBookmarks] = useState<BookmarkMap>({});
+  /** BC 底部行详细信息：跟随活动窗格光标/差异导航 */
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [detailsMode, setDetailsMode] = useState<LineDetailsMode>('text');
+  const [detailsCursor, setDetailsCursor] = useState<LineDetailsCursor>({
+    side: 'left',
+    row: 0,
+    col: 0,
+  });
+  const [loadMs, setLoadMs] = useState<number | null>(null);
 
   // ------------------------------------------------------------------
   // 非响应式会话数据（textModel 缓存 + refs）
@@ -547,6 +559,8 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     liveSessionRef.current = text.sessionId;
     setReady(false);
     setError(null);
+    setLoadMs(null);
+    const startedAt = performance.now();
     if (sessionChanged) {
       // 位置/书签/查找序号/提示都属于旧文件；显示偏好（换行/语法/上下文）跨文件保留。
       // 另存为只改路径不换会话：那条路径上不得清掉刚给出的保存反馈与书签。
@@ -557,6 +571,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       setFindIdx(0);
       setSaveNotice(null);
       setRediffNotice(null);
+      setDetailsCursor({ side: 'left', row: 0, col: 0 });
     }
     void (async () => {
       try {
@@ -566,8 +581,13 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           collapsedRef.current = new Set(cached.collapsedKeys);
           contextRowsRef.current = cached.contextRows;
           setContextRows(cached.contextRows);
+          setDetailsOpen(cached.detailsOpen ?? false);
+          setDetailsMode(cached.detailsMode ?? 'text');
           await rebuildAndRender(cached);
-          if (!disposed) setReady(true);
+          if (!disposed) {
+            setLoadMs(performance.now() - startedAt);
+            setReady(true);
+          }
           return;
         }
         // A2 契约：同参数重复 open 是幂等的（引擎按会话当前状态应答，不重读磁盘、
@@ -638,7 +658,10 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           if (model.modifiedSides.right) ops.push(fullSideReplayOp('right', model.rightLines));
           if (ops.length > 0) await rediffAndRender(model, ops);
         }
-        if (!disposed) setReady(true);
+        if (!disposed) {
+          setLoadMs(performance.now() - startedAt);
+          setReady(true);
+        }
       } catch (err) {
         if (!disposed) setError(err instanceof Error ? err.message : String(err));
       }
@@ -749,6 +772,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     const { left: hL, right: hR } = paneHandles();
     hL?.revealLine(row);
     hR?.revealLine(row);
+    setDetailsCursor((prev) => ({ ...prev, row, col: 0 }));
   }, []);
 
   const gotoSection = useCallback(
@@ -761,6 +785,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       syncCurrentSection(sec.id);
       setNavIndex(wrapped);
       const firstRow = sec.left?.start ?? sec.right?.start ?? 0;
+      setDetailsCursor((prev) => ({ ...prev, row: firstRow, col: 0 }));
       // 目标行落入折叠区（重 diff 后边界移动）时先展开
       const folds = computeFolds(derived.rows, contextRowsRef.current, collapsedRef.current);
       const need = unfoldKeysFor(folds, [firstRow, Math.max(0, firstRow - 1)]);
@@ -1043,6 +1068,41 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     setUiVersion((v) => v + 1);
   }, [storeContentDirty]);
 
+  const copyCurrentSection = useCallback(
+    (to: 'left' | 'right') => {
+      const model = modelRef.current;
+      const derived = derivedRef.current;
+      if (!model || !derived) return;
+      const from = to === 'left' ? 'right' : 'left';
+      const row = derived.rows[detailsCursor.row];
+      const section = derived.diffSections.find((s) => s.id === row?.sectionId);
+      const source = section?.[from];
+      if (!section || !source) {
+        useShell.getState().setNotice('当前行不在差异部分中');
+        return;
+      }
+      const targetKey = to;
+      const priorTarget = model.sections
+        .slice(
+          0,
+          model.sections.findIndex((s) => s.id === section.id),
+        )
+        .reduce((n, s) => n + (s[targetKey] ? s[targetKey]!.end - s[targetKey]!.start : 0), 0);
+      const start = section[targetKey]?.start ?? priorTarget;
+      const end = section[targetKey]?.end ?? start;
+      const sourceLines = from === 'left' ? model.leftLines : model.rightLines;
+      const inserted = sourceLines.slice(source.start, source.end);
+      const targetLines = to === 'left' ? model.leftLines : model.rightLines;
+      const next = [...targetLines.slice(0, start), ...inserted, ...targetLines.slice(end)];
+      const patches = [{ start, removed: targetLines.slice(start, end), inserted }];
+      model.undo = pushUndo(model.undo, { side: to, patches, lastAt: Date.now() });
+      applySideContent(model, to, next);
+      setDetailsCursor((prev) => ({ ...prev, side: to, row: detailsCursor.row, col: 0 }));
+      void rediffAndRender(model, opsFromPatches(to, patches));
+    },
+    [applySideContent, detailsCursor.row, rediffAndRender],
+  );
+
   // ---- 壳级命令总线注册（换行/书签命令与快捷键统一入口）----
   useEffect(() => {
     const currentLine = () =>
@@ -1064,9 +1124,29 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         if (m) void doSave(saveRequestsFor(m.modifiedSides));
       },
       saveFileAs: () => doSaveAs(activeSideRef.current),
+      prevDiff: () => gotoSection((navIndex === -1 ? 0 : navIndex) - 1),
+      nextDiff: () => gotoSection(navIndex === -1 ? 0 : navIndex + 1),
+      toggleDetails: () => setDetailsOpen((v) => !v),
+      copyToLeft: () => copyCurrentSection('left'),
+      copyToRight: () => copyCurrentSection('right'),
     });
     return dispose;
-  }, [revealRow, doSave, doSaveAs]);
+  }, [revealRow, doSave, doSaveAs, gotoSection, navIndex, copyCurrentSection]);
+
+  // ---- 底部详细信息偏好持久化（常驻比较栏始终显示）----
+  useEffect(() => {
+    const model = modelRef.current;
+    if (!model || !ready) return;
+    model.detailsOpen = detailsOpen;
+    model.detailsMode = detailsMode;
+    putTextSession(model);
+  }, [detailsOpen, detailsMode, ready]);
+
+  const syncCursor = useCallback((side: 'left' | 'right') => {
+    activeSideRef.current = side;
+    const pos = (side === 'left' ? paneL.current : paneR.current)?.cursorPos();
+    if (pos) setDetailsCursor({ side, row: pos.line, col: pos.col });
+  }, []);
 
   // ---- Ctrl+F / F3 / Esc（视图级快捷键）----
   const onKeyDown = useCallback(
@@ -1129,6 +1209,15 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   const rediffSource = getEngineCapabilities()?.textEdit
     ? S.text.rediffSourceRpc
     : S.text.rediffSourceClient;
+  const statusRow = Math.max(0, Math.min(detailsCursor.row, derived.rows.length - 1));
+  const statusAligned = derived.rows[statusRow] ?? null;
+  const statusLeft =
+    statusAligned?.leftLine === undefined ? '' : (model.leftLines[statusAligned.leftLine] ?? '');
+  const statusRight =
+    statusAligned?.rightLine === undefined ? '' : (model.rightLines[statusAligned.rightLine] ?? '');
+  const statusImportant = statusAligned
+    ? derived.importance.get(statusAligned.sectionId) === 'important'
+    : false;
 
   return (
     <div className={`aic-text${wrap ? ' wrap-on' : ''}`} onKeyDown={onKeyDown}>
@@ -1209,6 +1298,13 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         </button>
         <button className="nav" onClick={() => setFindOpen((v) => !v)} title={S.text.find}>
           {S.text.find}
+        </button>
+        <button
+          className={`nav${detailsOpen ? ' on' : ''}`}
+          onClick={() => setDetailsOpen((v) => !v)}
+          title="显示/隐藏行详细信息（底部常驻比较栏始终显示）"
+        >
+          行详细信息
         </button>
         <button
           className="nav"
@@ -1427,9 +1523,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
             onUserEdit,
             onScroll: onPaneScroll,
             onUnfold: onUnfoldRange,
-            onSelection: () => {
-              activeSideRef.current = 'left';
-            },
+            onSelection: () => syncCursor('left'),
           }}
           registerHandle={registerPaneHandle('left')}
         />
@@ -1443,9 +1537,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
             onUserEdit,
             onScroll: onPaneScroll,
             onUnfold: onUnfoldRange,
-            onSelection: () => {
-              activeSideRef.current = 'right';
-            },
+            onSelection: () => syncCursor('right'),
           }}
           registerHandle={registerPaneHandle('right')}
         />
@@ -1475,6 +1567,29 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           />
         )}
       </div>
+      <LineDetailsPanel
+        cursor={{ ...detailsCursor, row: statusRow }}
+        aligned={statusAligned}
+        left={statusLeft}
+        right={statusRight}
+        important={statusImportant}
+        mode={detailsMode}
+        open={detailsOpen}
+        onMode={setDetailsMode}
+        onToggle={() => setDetailsOpen((v) => !v)}
+      />
+      <CompareStatusBar
+        cursor={{ ...detailsCursor, row: statusRow }}
+        aligned={statusAligned}
+        left={statusLeft}
+        right={statusRight}
+        diffCount={diffCount}
+        important={statusImportant}
+        hasImportantDiff={derived.diffSections.some(
+          (s) => derived.importance.get(s.id) === 'important',
+        )}
+        loadMs={loadMs}
+      />
     </div>
   );
 }

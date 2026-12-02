@@ -89,11 +89,16 @@ export class ShortcutEngine {
   /** 命中事件 → 命令 id（输入焦点保护内联于此） */
   resolveCommand(e: KeyboardEvent): string | null {
     const bindings = this.bindings();
+    let firstMatch: string | null = null;
     for (const [cmdId, spec] of Object.entries(bindings)) {
       const b = parseBinding(spec);
-      if (b && this.matches(e, b)) return cmdId;
+      if (!b || !this.matches(e, b)) continue;
+      firstMatch ??= cmdId;
+      const def = this.opts.registry?.get(cmdId);
+      if (def?.when && !def.when(this.opts.buildContext())) continue;
+      return cmdId;
     }
-    return null;
+    return firstMatch;
   }
 
   private matches(e: KeyboardEvent, b: KeyBinding): boolean {

@@ -425,8 +425,9 @@ describe('search.* 差异文件遍历命令（FR-DIR-071 / 附录 F）', () => {
   it('四条命令都注册在搜索菜单、无占位阶段注记', () => {
     const groups = groupCommands(commandRegistry.list(), ctx('text', 'c1'));
     const search = groups.find((g) => g.id === 'search')!;
-    // 菜单内按标题排序，故比集合而非注册顺序
-    expect(search.entries.map((e) => e.def.id).sort()).toEqual([...NAV_IDS].sort());
+    // 搜索菜单还包含差异部分/书签命令；差异文件命令必须全部归位且无占位注记。
+    const ids = search.entries.map((e) => e.def.id);
+    expect(ids).toEqual(expect.arrayContaining([...NAV_IDS]));
     for (const id of NAV_IDS) {
       const def = commandRegistry.get(id)!;
       expect(def.category).toBe('搜索');

@@ -16,6 +16,14 @@ export interface TextViewActions {
   saveFile(): void;
   /** 另存文件为：作用于当前活动窗格侧 */
   saveFileAs(): void;
+  /** BC 搜索菜单：上一个/下一个差异部分 */
+  prevDiff(): void;
+  nextDiff(): void;
+  /** BC 视图菜单：可选行详细信息面板 */
+  toggleDetails(): void;
+  /** BC 编辑菜单：把当前差异部分复制到左/右侧 */
+  copyToLeft(): void;
+  copyToRight(): void;
 }
 
 interface Registration {

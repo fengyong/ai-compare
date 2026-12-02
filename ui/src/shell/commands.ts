@@ -20,8 +20,10 @@ import { activeFolderView } from '../views/folder-compare/folderViewBus';
  */
 
 import type { Tab } from './shellState';
+import { sessionKindOfTab } from './sessionSpecs';
 
-export type CommandCategory = '会话' | '搜索' | '视图' | '窗口' | '工具';
+export type CommandCategory =
+  '程序' | '会话' | '文件' | '编辑' | '操作' | '搜索' | '视图' | '窗口' | '工具';
 
 export interface CommandDef {
   id: string;
@@ -77,9 +79,32 @@ export class CommandRegistry {
     return out;
   }
 
-  /** 当前默认键位的冲突清单（快捷键引擎构建期自检） */
+  /** 当前默认键位的冲突清单；视图互斥的同一键位（如目录/文本 Ctrl+L）不算冲突。 */
   defaultKeyConflicts(): BindingConflict[] {
-    return findConflicts(this.defaultBindings());
+    const tabKinds: Tab['kind'][] = [
+      'home',
+      'folder',
+      'text',
+      'edit',
+      'sync',
+      'merge',
+      'merge3',
+      'picture',
+      'table',
+      'hex',
+    ];
+    const contexts = tabKinds.map((activeTabKind) => ({
+      activeTabKind,
+      activeTabId: null,
+      sessions: {} as never,
+      clipboard: {} as never,
+      notice: () => undefined,
+    }));
+    return findConflicts(this.defaultBindings()).filter((conflict) => {
+      const defs = conflict.commands.map((id) => this.commands.get(id));
+      if (defs.some((def) => !def?.when)) return true;
+      return contexts.some((ctx) => defs.filter((def) => def!.when!(ctx)).length > 1);
+    });
   }
 }
 
@@ -130,6 +155,19 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   });
 
   reg.register({
+    id: 'session.settings',
+    title: '会话设置',
+    category: '会话',
+    run: () => {
+      const st = useShell.getState();
+      const win = st.windows.find((w) => w.id === st.activeWindowId);
+      const tab = win?.tabs.find((t) => t.id === win.activeTabId);
+      if (!tab || tab.kind === 'home') return;
+      st.openSettings({ page: 'compare', kind: sessionKindOfTab(tab.kind), sessionTabId: tab.id });
+    },
+  });
+
+  reg.register({
     id: 'session.lock',
     title: '锁定/解锁会话',
     category: '会话',
@@ -154,7 +192,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'app.newTab',
     title: '新建标签页（主页）',
-    category: '窗口',
+    category: '会话',
     defaultKeys: 'Ctrl+T',
     run: async () => {
       const st = useShell.getState();
@@ -167,7 +205,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'app.newWindow',
     title: '新建窗口',
-    category: '窗口',
+    category: '会话',
     defaultKeys: 'Ctrl+N',
     run: async () => {
       useShell.getState().openNewWindow();
@@ -227,11 +265,25 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'app.settings',
     title: '设置',
-    category: '工具',
+    category: '程序',
     defaultKeys: 'Ctrl+K',
     run: async () => {
       useShell.getState().openSettings({});
     },
+  });
+
+  reg.register({
+    id: 'app.about',
+    title: '关于 ai-compare',
+    category: '程序',
+    run: (ctx) => ctx.notice(S.menu.aboutHint),
+  });
+
+  reg.register({
+    id: 'app.fileFormats',
+    title: '文件格式',
+    category: '程序',
+    run: () => useShell.getState().openSettings({ page: 'fileFormats' }),
   });
 
   reg.register({
@@ -250,7 +302,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'folder.copyToLeft',
     title: '复制到左侧',
-    category: '视图',
+    category: '操作',
     defaultKeys: 'Ctrl+L',
     when: (ctx) => ctx.activeTabKind === 'folder',
     run: () => activeFolderView()?.copyToLeft(),
@@ -259,7 +311,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'folder.copyToRight',
     title: '复制到右侧',
-    category: '视图',
+    category: '操作',
     defaultKeys: 'Ctrl+R',
     when: (ctx) => ctx.activeTabKind === 'folder',
     run: () => activeFolderView()?.copyToRight(),
@@ -268,10 +320,25 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'folder.markSelection',
     title: '标记选择（比较不同名文件）',
-    category: '视图',
+    category: '操作',
     defaultKeys: 'Space',
     when: (ctx) => ctx.activeTabKind === 'folder',
     run: () => activeFolderView()?.markSelection(),
+  });
+
+  reg.register({
+    id: 'folder.prevDiff',
+    title: '上一个差异',
+    category: '搜索',
+    when: (ctx) => ctx.activeTabKind === 'folder',
+    run: () => activeFolderView()?.prevDiff(),
+  });
+  reg.register({
+    id: 'folder.nextDiff',
+    title: '下一个差异',
+    category: '搜索',
+    when: (ctx) => ctx.activeTabKind === 'folder',
+    run: () => activeFolderView()?.nextDiff(),
   });
 
   // ---- 搜索菜单：子会话差异文件遍历（FR-DIR-071，仅文件夹子会话可用） ----
@@ -337,7 +404,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'app.report',
     title: '会话报告',
-    category: '工具',
+    category: '会话',
     phaseNote: 'FR-RPT-001/002：报告对话框（布局/布局级选项/输出目标）',
     when: (ctx) => ctx.activeTabKind !== null && ctx.activeTabKind !== 'home',
     run: () => useShell.getState().openReportDialog(),
@@ -346,13 +413,50 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'app.toolbarLayout',
     title: '切换工具栏布局',
-    category: '工具',
+    category: '视图',
     phaseNote: 'FR-UI-003：大按钮 / 紧凑 / 隐藏循环切换（右键工具栏同效）',
     run: () => useShell.getState().cycleToolbarLayout(),
   });
 
   // 队列 6：文本视图命令（FR-TXT-002 自动换行 / FR-TXT-023 书签 0-9）
   const textWhen = (ctx: CommandContext) => ctx.activeTabKind === 'text';
+  reg.register({
+    id: 'text.prevDiff',
+    title: '上一个差异部分',
+    category: '搜索',
+    when: textWhen,
+    run: () => activeTextView()?.prevDiff(),
+  });
+  reg.register({
+    id: 'text.nextDiff',
+    title: '下一个差异部分',
+    category: '搜索',
+    when: textWhen,
+    run: () => activeTextView()?.nextDiff(),
+  });
+  reg.register({
+    id: 'text.copyToLeft',
+    title: '复制到左侧',
+    category: '编辑',
+    defaultKeys: 'Ctrl+L',
+    when: textWhen,
+    run: () => activeTextView()?.copyToLeft(),
+  });
+  reg.register({
+    id: 'text.copyToRight',
+    title: '复制到右侧',
+    category: '编辑',
+    defaultKeys: 'Ctrl+R',
+    when: textWhen,
+    run: () => activeTextView()?.copyToRight(),
+  });
+  reg.register({
+    id: 'text.toggleDetails',
+    title: '显示/隐藏行详细信息',
+    category: '视图',
+    when: textWhen,
+    run: () => activeTextView()?.toggleDetails(),
+  });
   reg.register({
     id: 'text.toggleWrap',
     title: '自动换行',
@@ -363,7 +467,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'text.toggleBookmark',
     title: '切换书签（0-9）',
-    category: '视图',
+    category: '搜索',
     defaultKeys: 'Ctrl+F2',
     when: textWhen,
     run: () => activeTextView()?.toggleBookmark(),
@@ -371,7 +475,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'text.nextBookmark',
     title: '转到下一个书签',
-    category: '视图',
+    category: '搜索',
     defaultKeys: 'F2',
     when: textWhen,
     run: () => activeTextView()?.gotoBookmark(1),
@@ -379,7 +483,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'text.prevBookmark',
     title: '转到上一个书签',
-    category: '视图',
+    category: '搜索',
     defaultKeys: 'Shift+F2',
     when: textWhen,
     run: () => activeTextView()?.gotoBookmark(-1),
@@ -387,7 +491,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'text.clearBookmarks',
     title: '清除书签',
-    category: '视图',
+    category: '搜索',
     when: textWhen,
     run: () => activeTextView()?.clearBookmarks(),
   });
@@ -397,7 +501,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'text.saveFile',
     title: '保存文件',
-    category: '会话',
+    category: '文件',
     defaultKeys: 'Ctrl+Shift+S',
     when: textWhen,
     run: () => activeTextView()?.saveFile(),
@@ -405,7 +509,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'text.saveFileAs',
     title: '另存文件为',
-    category: '会话',
+    category: '文件',
     when: textWhen,
     run: () => activeTextView()?.saveFileAs(),
   });
@@ -418,7 +522,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'edit.find',
     title: '查找替换（文本编辑）',
-    category: '视图',
+    category: '搜索',
     defaultKeys: 'Ctrl+F',
     when: editWhen,
     run: () => activeEditView()?.openFind(),
@@ -433,7 +537,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'edit.saveFile',
     title: '保存文件（文本编辑）',
-    category: '会话',
+    category: '文件',
     phaseNote: 'FR-EDIT-001：Ctrl+S 在编辑标签上即保存文件（由会话保存分流）',
     when: editWhen,
     run: () => activeEditView()?.saveFile(),
@@ -441,7 +545,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'edit.saveFileAs',
     title: '另存文件为（文本编辑）',
-    category: '会话',
+    category: '文件',
     when: editWhen,
     run: () => activeEditView()?.saveFileAs(),
   });
@@ -449,7 +553,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   reg.register({
     id: 'text.compareWithClipboard',
     title: '与剪贴板比较',
-    category: '视图',
+    category: '编辑',
     phaseNote: 'FR-CLIP-004：当前文本会话左侧文件与剪贴板文本比较',
     when: (ctx) => ctx.activeTabKind === 'text',
     run: async (ctx) => {
