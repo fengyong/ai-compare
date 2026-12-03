@@ -54,9 +54,7 @@ interface FindHit {
 
 /** 文档文本：已知 EOF 标记 → 精确还原；未知 → 退回 join（旧语义） */
 function docTextOf(doc: EditDoc): string {
-  return doc.trailingEol === null
-    ? doc.lines.join('\n')
-    : buildDocText(doc.lines, doc.trailingEol);
+  return doc.trailingEol === null ? doc.lines.join('\n') : buildDocText(doc.lines, doc.trailingEol);
 }
 
 /** CM 文档文本 → 模型真值（行数组 + EOF 标记） */
@@ -202,24 +200,34 @@ export function TextEditView({ tab }: { tab: Tab }) {
 
     const cached = getEditDoc(sessionId);
     if (cached) {
-      // 标签切换回来：直接水合（不重开会话，避免丢掉 UI 侧未落盘编辑）
-      attach(cached, engine.getEngineCapabilities()?.textEdit === true && !cached.diverged);
+      // 标签切换回来：直接水合（不重开会话，避免丢掉 UI 侧未落盘编辑）。
+      // 能力位在重连窗口期为 null：必须等协商完成再定 editable，否则同步读
+      // 会锁死只读并误报「不支持编辑」，且就绪后本 effect 不重跑、不自愈
+      let cancelled = false;
+      void (async () => {
+        const caps = await engine.getEngineCapabilitiesReady();
+        // cancelled 按本次 effect 运行判定：disposedRef 会被下一次运行重置，
+        // 快速切走再切回时迟到的旧 attach 不得覆盖新窗格
+        if (cancelled || disposedRef.current) return;
+        attach(cached, caps?.textEdit === true && !cached.diverged);
+      })();
       return () => {
+        cancelled = true;
         disposedRef.current = true;
         paneRef.current?.destroy();
         paneRef.current = null;
       };
     }
 
-    // 打开形状由标签携带（edit.singleSide），**不得**在此二次读引擎能力位：
+    // 打开形状由标签携带（edit.singleSide），**不得**二次读能力位决定形状：
     // 能力位只在 initialize 应答后才有值，而引擎是首个 RPC 才惰性连接的——
-    // 此处若读到 null（而开标签处读到 true），同一句柄两次打开参数不同，
-    // 引擎直接 411「会话已存在且打开参数不同」，文本编辑视图加载失败。
+    // 同一句柄两次打开参数不同，引擎直接 411「会话已存在且打开参数不同」。
+    // editable 同样要等能力位就绪（重连窗口期同步读 null 会误降级只读）。
     const singleSide = edit?.singleSide !== false;
-    const caps = engine.getEngineCapabilities();
-    const editable = caps?.textEdit === true;
     void (async () => {
       try {
+        const caps = await engine.getEngineCapabilitiesReady();
+        const editable = caps?.textEdit === true;
         const opened = await engine.openText({
           sessionId,
           left: path,
@@ -252,10 +260,7 @@ export function TextEditView({ tab }: { tab: Tab }) {
           encoding: opened.leftEncoding,
           lines: stale ? [...stale.lines] : engineLines,
           // UI 真值优先认领旧文档（未落盘编辑含 EOF 改动）；引擎不回报则保持 null
-          trailingEol:
-            engineTrailing === null
-              ? null
-              : (stale?.trailingEol ?? engineTrailing),
+          trailingEol: engineTrailing === null ? null : (stale?.trailingEol ?? engineTrailing),
         });
         if (stale) {
           doc.savedLines = [...stale.savedLines];
@@ -452,8 +457,7 @@ export function TextEditView({ tab }: { tab: Tab }) {
     if (linesEqual(next, doc.lines)) return;
     // A3：整篇重写必须带上 EOF 标记，否则尾换行被 replaceRange 抹掉，
     // 保存时静默丢字节（与逐字编辑同一份 buildDocText 口径）
-    const text =
-      doc.trailingEol === null ? next.join('\n') : buildDocText(next, doc.trailingEol);
+    const text = doc.trailingEol === null ? next.join('\n') : buildDocText(next, doc.trailingEol);
     pane.replaceRange(0, pane.view.state.doc.length, text);
     window.setTimeout(() => refreshFind(findState), 0);
   }, [compiledNow, findState, refreshFind]);

@@ -38,7 +38,9 @@ interface Token {
   start: number;
 }
 
-const TOKEN_RE = /\s+|[A-Za-z0-9_]+|./g;
+// u 标志：`.` 按码点切分。无 u 时增补平面字符（emoji 等）被劈成两个半
+// surrogate token，与引擎「非 ASCII 单字符 token」口径不一致。
+const TOKEN_RE = /\s+|[A-Za-z0-9_]+|./gu;
 
 function tokenize(line: string): Token[] {
   const tokens: Token[] = [];
@@ -46,6 +48,32 @@ function tokenize(line: string): Token[] {
     tokens.push({ text: m[0], start: m.index });
   }
   return tokens;
+}
+
+/**
+ * 协议 CharRange 是 Unicode scalar 索引（ai-protocol types.rs），而
+ * CodeMirror/JS 字符串按 UTF-16 单元消费——BMP 内两者相等，增补平面字符
+ * （emoji 等）起每个字符差 1。跨层传递区间必须换算，否则高亮错位。
+ */
+export function scalarToUtf16(line: string, index: number): number {
+  let scalar = 0;
+  let utf16 = 0;
+  while (utf16 < line.length && scalar < index) {
+    utf16 += line.codePointAt(utf16)! > 0xffff ? 2 : 1;
+    scalar += 1;
+  }
+  return utf16;
+}
+
+/** scalarToUtf16 的逆向（mock 引擎产出协议口径区间时用） */
+export function utf16ToScalar(line: string, index: number): number {
+  let scalar = 0;
+  let utf16 = 0;
+  while (utf16 < index && utf16 < line.length) {
+    utf16 += line.codePointAt(utf16)! > 0xffff ? 2 : 1;
+    scalar += 1;
+  }
+  return scalar;
 }
 
 /** 计算两行的词级差异 pair 序列（按出现顺序；equal 与非 equal 交替） */

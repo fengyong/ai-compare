@@ -82,7 +82,7 @@ import type {
   ReportGenerateResult,
 } from '../protocol/types';
 import type { InlineSpanDto } from '../protocol/generated/InlineSpanDto';
-import { wordDiff } from '../lib/inlineDiffCore';
+import { utf16ToScalar, wordDiff } from '../lib/inlineDiffCore';
 import { diffLinesOps, toSections } from '../lib/lineDiffCore';
 import { clipboardStore, parseClipSpec } from '../lib/clipboardStore';
 import { hashString, mulberry32 } from '../lib/env';
@@ -1296,9 +1296,17 @@ export class MockEngine {
       const spans: InlineSpanDto[] = [];
       for (const pair of pairs) {
         if (pair.equal) continue;
+        // wordDiff 产出 UTF-16 索引；协议 CharRange 是 Unicode scalar
+        // （与真实引擎同口径），消费端统一按 scalar→UTF-16 换算
+        const left = pair.left
+          ? { start: utf16ToScalar(l, pair.left.start), end: utf16ToScalar(l, pair.left.end) }
+          : null;
+        const right = pair.right
+          ? { start: utf16ToScalar(r, pair.right.start), end: utf16ToScalar(r, pair.right.end) }
+          : null;
         spans.push({
-          left: pair.left ?? null,
-          right: pair.right ?? null,
+          left,
+          right,
           kind: pair.left && pair.right ? 'replace' : pair.right ? 'insert' : 'delete',
         });
       }

@@ -25,12 +25,14 @@ vi.mock('../../ipc/engineProcess', async (importOriginal) => {
     saveText: vi.fn(),
     trackSession: vi.fn(),
     getEngineCapabilities: vi.fn(),
+    getEngineCapabilitiesReady: vi.fn(),
   };
 });
 
 import {
   editText,
   getEngineCapabilities,
+  getEngineCapabilitiesReady,
   loadSideLines,
   openText,
   saveText,
@@ -47,6 +49,7 @@ const mockEditText = vi.mocked(editText);
 const mockSaveText = vi.mocked(saveText);
 const mockTrack = vi.mocked(trackSession);
 const mockCaps = vi.mocked(getEngineCapabilities);
+const mockCapsReady = vi.mocked(getEngineCapabilitiesReady);
 
 const SID = 'text-9-abc';
 const TAB_ID = 'tab-edit-1';
@@ -153,6 +156,7 @@ beforeEach(() => {
   useShell.setState({ notice: null });
   vi.clearAllMocks();
   mockCaps.mockReturnValue(caps());
+  mockCapsReady.mockImplementation(async () => mockCaps());
   mockOpenText.mockResolvedValue(openResult());
   mockLoadLines.mockResolvedValue(['第一行', '第二行']);
   installFakeEngine(['第一行', '第二行']);
@@ -377,9 +381,7 @@ describe('TextEditView A3（末行行尾符）', () => {
     fireEvent.click(screen.getByRole('button', { name: S.edit.replaceAll }));
 
     // 替换命中且整篇重写后，末尾换行仍在（不得静默丢字节）
-    await waitFor(() =>
-      expect(cmView(container).state.doc.toString()).toBe('替换行\n第二行\n'),
-    );
+    await waitFor(() => expect(cmView(container).state.doc.toString()).toBe('替换行\n第二行\n'));
     expect(getEditDoc(SID)!.trailingEol).toBe(true);
     expect(screen.getByText(S.edit.eofOn)).toBeTruthy();
   });
@@ -399,9 +401,7 @@ describe('TextEditView A3（末行行尾符）', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: S.edit.replaceAll }));
 
-    await waitFor(() =>
-      expect(cmView(container).state.doc.toString()).toBe('替换行\n第二行'),
-    );
+    await waitFor(() => expect(cmView(container).state.doc.toString()).toBe('替换行\n第二行'));
     expect(getEditDoc(SID)!.trailingEol).toBe(false);
     expect(screen.getByText(S.edit.eofOff)).toBeTruthy();
   });
@@ -417,5 +417,61 @@ describe('TextEditView 能力降级', () => {
     const saveBtn = screen.getByRole('button', { name: '已保存' }) as HTMLButtonElement;
     expect(saveBtn.disabled).toBe(true);
     expect(useShell.getState().notice).toContain('不支持编辑同步');
+  });
+});
+
+describe('TextEditView 能力位时序（P2 回归）', () => {
+  it('重连窗口期切回缓存编辑标签：等能力位就绪再水合，不锁只读、不误报', async () => {
+    const cached = newEditDoc({
+      sessionId: SID,
+      path: '/tmp/a.txt',
+      name: 'a.txt',
+      encoding: 'GB18030',
+      lines: ['第一行', '第二行'],
+    });
+    putEditDoc(cached);
+    // 引擎崩溃重连中：能力位为 null，initialize 尚未完成
+    mockCaps.mockReturnValue(null);
+    let ready!: (c: EngineCapabilities | null) => void;
+    mockCapsReady.mockReturnValue(
+      new Promise((r) => {
+        ready = r;
+      }),
+    );
+    seedTab(editTab());
+    const { container } = render(<TextEditView tab={editTab()} />);
+
+    // 就绪前：不得按 null 能力位水合（只读锁死 + 误报「不支持编辑」）
+    await waitFor(() => expect(mockCapsReady).toHaveBeenCalled());
+    expect(useShell.getState().notice).toBeNull();
+    expect(container.querySelector('.cm-content')).toBeNull();
+
+    // initialize 完成：不切标签即自愈为可编辑
+    mockCaps.mockReturnValue(caps());
+    ready(caps());
+    await waitFor(() => expect(cmView(container).state.doc.toString()).toBe('第一行\n第二行'));
+    expect(cmView(container).contentDOM.getAttribute('contenteditable')).toBe('true');
+    expect(useShell.getState().notice).toBeNull();
+    // 缓存水合不重开会话（避免丢 UI 侧未落盘编辑）
+    expect(mockOpenText).not.toHaveBeenCalled();
+  });
+
+  it('新开路径同样等能力位：重连窗口期先等协商再 text/open，editable 不误降级', async () => {
+    mockCaps.mockReturnValue(null);
+    let ready!: (c: EngineCapabilities | null) => void;
+    mockCapsReady.mockReturnValue(
+      new Promise((r) => {
+        ready = r;
+      }),
+    );
+    seedTab(editTab());
+    const { container } = render(<TextEditView tab={editTab()} />);
+    await waitFor(() => expect(mockCapsReady).toHaveBeenCalled());
+    expect(mockOpenText).not.toHaveBeenCalled();
+    mockCaps.mockReturnValue(caps());
+    ready(caps());
+    await waitFor(() => expect(cmView(container).state.doc.toString()).toBe('第一行\n第二行'));
+    expect(cmView(container).contentDOM.getAttribute('contenteditable')).toBe('true');
+    expect(useShell.getState().notice).toBeNull();
   });
 });

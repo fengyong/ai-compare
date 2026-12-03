@@ -19,7 +19,13 @@ export function attachNativeExitGuard(): () => void {
         const w = getCurrentWindow();
         await w.destroy();
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        // 退出失败必须可见：否则「退出」点击后毫无反应且无任何线索
+        //（历史上 Tauri ACL 缺 allow-destroy 时就是这种静默形态）
+        useShell
+          .getState()
+          .setNotice(`退出窗口失败：${err instanceof Error ? err.message : String(err)}`);
+      });
   };
   useShell.getState().setExitHandler(destroy);
 

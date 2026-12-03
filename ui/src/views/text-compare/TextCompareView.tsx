@@ -33,7 +33,12 @@ import {
   type CompiledQuery,
 } from '../../lib/findCore';
 import { diffLinesOps, summarizeSections, toSections } from '../../lib/lineDiffCore';
-import { buildInlineMarks, mergeDmpMarks, type InlineMark } from '../../lib/inlineDiffCore';
+import {
+  buildInlineMarks,
+  mergeDmpMarks,
+  scalarToUtf16,
+  type InlineMark,
+} from '../../lib/inlineDiffCore';
 import {
   buildAlignedDocs,
   findDiffSectionAtLine,
@@ -241,13 +246,25 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       for (const { section, res } of results) {
         if (res && res.lines.length > 0) {
           for (const ld of res.lines) {
+            // 协议区间是 Unicode scalar 索引，CM 按 UTF-16 消费：
+            // 含增补平面字符（emoji 等）的行必须换算，否则高亮错位
+            const lText = model.leftLines[ld.leftLine] ?? '';
+            const rText = model.rightLines[ld.rightLine] ?? '';
             for (const span of ld.spans) {
               if (span.kind === 'equal') continue;
               if (span.left && span.left.end > span.left.start) {
-                out.left.push({ line: ld.leftLine, from: span.left.start, to: span.left.end });
+                out.left.push({
+                  line: ld.leftLine,
+                  from: scalarToUtf16(lText, span.left.start),
+                  to: scalarToUtf16(lText, span.left.end),
+                });
               }
               if (span.right && span.right.end > span.right.start) {
-                out.right.push({ line: ld.rightLine, from: span.right.start, to: span.right.end });
+                out.right.push({
+                  line: ld.rightLine,
+                  from: scalarToUtf16(rText, span.right.start),
+                  to: scalarToUtf16(rText, span.right.end),
+                });
               }
             }
           }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildInlineMarks, wordDiff } from './inlineDiffCore';
+import { buildInlineMarks, scalarToUtf16, utf16ToScalar, wordDiff } from './inlineDiffCore';
 
 /** 行内（词级）diff 核心单测 */
 
@@ -169,5 +169,40 @@ describe('inlineDiffCore：DMP 语义清理（P5 开关）', () => {
     const cleanNE = cleaned.filter((p) => !p.equal).length;
     expect(cleanNE).toBeLessThanOrEqual(plainNE);
     expect(cleanNE).toBeGreaterThan(0);
+  });
+});
+
+describe('索引单位（协议 scalar ↔ UTF-16）', () => {
+  it('emoji 是单个 token：wordDiff 区间按 UTF-16 覆盖整个字符（u 标志回归）', () => {
+    const pairs = wordDiff('a🎉b', 'a🎈b');
+    const unequal = pairs.filter((p) => !p.equal);
+    expect(unequal).toHaveLength(1);
+    // 无 u 标志时 emoji 被劈成两个半 surrogate，只会标出低半 {2,3}
+    expect(unequal[0].left).toEqual({ start: 1, end: 3 });
+    expect(unequal[0].right).toEqual({ start: 1, end: 3 });
+  });
+
+  it('scalarToUtf16：增补平面字符每个差 1，BMP 不变', () => {
+    expect(scalarToUtf16('a🎉b', 1)).toBe(1);
+    expect(scalarToUtf16('a🎉b', 2)).toBe(3);
+    expect(scalarToUtf16('a🎉b', 3)).toBe(4);
+    expect(scalarToUtf16('🎉🎉x', 2)).toBe(4);
+    expect(scalarToUtf16('中文abc', 3)).toBe(3);
+  });
+
+  it('utf16ToScalar：逆向换算与往返一致', () => {
+    expect(utf16ToScalar('a🎉b', 3)).toBe(2);
+    expect(utf16ToScalar('🎉🎉x', 4)).toBe(2);
+    for (const line of ['a🎉b', '🎉🎉x', '中文abc', '']) {
+      const scalars = [...line].length;
+      for (let i = 0; i <= scalars; i++) {
+        expect(utf16ToScalar(line, scalarToUtf16(line, i))).toBe(i);
+      }
+    }
+  });
+
+  it('越界索引收敛到行尾（不得产出越界偏移）', () => {
+    expect(scalarToUtf16('a🎉b', 99)).toBe(4);
+    expect(utf16ToScalar('a🎉b', 99)).toBe(3);
   });
 });

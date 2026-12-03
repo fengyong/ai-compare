@@ -128,18 +128,27 @@ export function AppShell() {
     };
   }, []);
 
-  // ---- 原生菜单随活动标签更新启用/禁用状态 ----
+  // ---- 原生菜单启用/禁用同步：订阅壳全量状态（when 可读任意状态，不止
+  // windows/activeWindowId），启用集变化才 invoke，避免每次状态抖动都 IPC ----
   useEffect(() => {
     if (!isMacTauriRuntime()) return;
-    const ctx = buildCommandContext();
-    const enabled = commandRegistry
-      .list()
-      .filter((def) => commandEnabled(def, ctx))
-      .map((def) => def.id);
-    void import('@tauri-apps/api/core')
-      .then(({ invoke }) => invoke('native_menu_set_enabled', { enabled }))
-      .catch((err) => console.warn('更新原生菜单状态失败', err));
-  }, [windows, activeWindowId]);
+    let last: string | null = null;
+    const sync = () => {
+      const ctx = buildCommandContext();
+      const enabled = commandRegistry
+        .list()
+        .filter((def) => commandEnabled(def, ctx))
+        .map((def) => def.id);
+      const key = enabled.join('\u0000');
+      if (key === last) return;
+      last = key;
+      void import('@tauri-apps/api/core')
+        .then(({ invoke }) => invoke('native_menu_set_enabled', { enabled }))
+        .catch((err) => console.warn('更新原生菜单状态失败', err));
+    };
+    sync();
+    return useShell.subscribe(sync);
+  }, []);
 
   // ---- notice 出口 + 快捷键引擎挂载 ----
   useEffect(() => {

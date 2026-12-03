@@ -371,3 +371,44 @@ describe('TextCompareView 认领错误路径（UI-02）', () => {
     expect(getTextSession(NEW_SID)!.leftLines).toEqual(['左一', '左二改']);
   });
 });
+
+describe('TextCompareView 行内差异索引单位（P1 回归）', () => {
+  it('引擎 scalar 区间换算为 UTF-16：emoji 高亮覆盖整个字符而非半个 surrogate', async () => {
+    const leftLines = ['a🎉b'];
+    const rightLines = ['a🎈b'];
+    mockLoadLines.mockImplementation(async (_sid, side) =>
+      side === 'left' ? [...leftLines] : [...rightLines],
+    );
+    mockSections.mockResolvedValue({
+      sections: sectionsFor(leftLines, rightLines),
+      hasMore: false,
+    } as never);
+    // 引擎协议口径：Unicode scalar 1..2（emoji 占 1 个 scalar、2 个 UTF-16 单元）
+    mockInline.mockResolvedValue({
+      sessionId: NEW_SID,
+      sectionId: 1,
+      kind: 'change',
+      state: 'full',
+      lines: [
+        {
+          leftLine: 0,
+          rightLine: 0,
+          truncated: false,
+          spans: [{ kind: 'replace', left: { start: 1, end: 2 }, right: { start: 1, end: 2 } }],
+        },
+      ],
+    } as never);
+    const tab = compareTab();
+    seedTab(tab);
+    const { container } = render(<TextCompareView tab={tab} />);
+
+    await waitFor(() => expect(cmDocs(container).length).toBe(2));
+    await waitFor(() => {
+      const marks = container.querySelectorAll('.cm-aic-inline-diff');
+      expect(marks.length).toBe(2);
+      // 未换算时区间 1..2 只覆盖高半 surrogate，textContent 不会是完整 emoji
+      expect(marks[0].textContent).toBe('🎉');
+      expect(marks[1].textContent).toBe('🎈');
+    });
+  });
+});

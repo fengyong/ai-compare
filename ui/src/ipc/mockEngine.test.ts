@@ -155,6 +155,39 @@ describe('MockEngine P0 协议面', () => {
     await client.close();
   });
 
+  it('text/inlineDiff 区间单位 = Unicode scalar（与真实引擎同口径，emoji 回归）', async () => {
+    const client = await newClient();
+    const leftSpec = clipboardStore.registerText('a🎉b\n');
+    const rightSpec = clipboardStore.registerText('a🎈b\n');
+    await client.request('text/open', {
+      sessionId: 'text-inline-emoji',
+      left: leftSpec,
+      right: rightSpec,
+      options: null,
+    });
+    const secs = await client.request<{ sections: Array<{ id: number; kind: string }> }>(
+      'text/sections',
+      { sessionId: 'text-inline-emoji', offset: 0, count: 100 },
+    );
+    const change = secs.sections.find((s) => s.kind === 'change');
+    expect(change).toBeTruthy();
+    const res = await client.request<{
+      lines: Array<{
+        spans: Array<{
+          left: { start: number; end: number } | null;
+          right: { start: number; end: number } | null;
+          kind: string;
+        }>;
+      }>;
+    }>('text/inlineDiff', { sessionId: 'text-inline-emoji', sectionId: change!.id });
+    const rep = res.lines.flatMap((l) => l.spans).find((s) => s.kind === 'replace');
+    expect(rep).toBeTruthy();
+    // scalar 口径：emoji 是第 2 个字符（1..2）；若误用 UTF-16 会是 1..3
+    expect(rep!.left).toEqual({ start: 1, end: 2 });
+    expect(rep!.right).toEqual({ start: 1, end: 2 });
+    await client.close();
+  });
+
   it('session/close 幂等；关闭后访问会话报 SESSION_NOT_FOUND(410)', async () => {
     const client = await newClient();
     await client.request('text/open', {
