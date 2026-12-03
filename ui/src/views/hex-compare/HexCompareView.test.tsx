@@ -46,7 +46,10 @@ function lines(start: number, n: number): HexLine[] {
 
 function take(side: string, offset: number): Pending {
   const i = pending.findIndex((p) => p.side === side && p.offset === offset);
-  expect(i, `应有在途请求 ${side}@${offset}，实际: ${JSON.stringify(pending.map((p) => [p.side, p.offset]))}`).toBeGreaterThanOrEqual(0);
+  expect(
+    i,
+    `应有在途请求 ${side}@${offset}，实际: ${JSON.stringify(pending.map((p) => [p.side, p.offset]))}`,
+  ).toBeGreaterThanOrEqual(0);
   return pending.splice(i, 1)[0];
 }
 
@@ -105,7 +108,9 @@ describe('Hex 代际守卫（UI-04）', () => {
   it('在途分页迟到应答不得拼进跳转后的新页', async () => {
     const container = await renderReady();
     jump(container, '0x1000');
-    await waitFor(() => expect(pending.some((p) => p.side === 'left' && p.offset === 4096)).toBe(true));
+    await waitFor(() =>
+      expect(pending.some((p) => p.side === 'left' && p.offset === 4096)).toBe(true),
+    );
     // 新页先落地
     take('left', 4096).resolve({ lines: lines(4096, 4), done: false });
     await waitFor(() => expect(addrs(container, 'left')).toEqual([0x1000, 0x1010, 0x1020, 0x1030]));
@@ -118,9 +123,13 @@ describe('Hex 代际守卫（UI-04）', () => {
   it('连续两次跳转：先发后至的旧跳转应答不得覆盖新页', async () => {
     const container = await renderReady();
     jump(container, '0x1000');
-    await waitFor(() => expect(pending.some((p) => p.side === 'left' && p.offset === 4096)).toBe(true));
+    await waitFor(() =>
+      expect(pending.some((p) => p.side === 'left' && p.offset === 4096)).toBe(true),
+    );
     jump(container, '0x2000');
-    await waitFor(() => expect(pending.some((p) => p.side === 'left' && p.offset === 8192)).toBe(true));
+    await waitFor(() =>
+      expect(pending.some((p) => p.side === 'left' && p.offset === 8192)).toBe(true),
+    );
     take('left', 8192).resolve({ lines: lines(8192, 3), done: false });
     await waitFor(() => expect(addrs(container, 'left')).toEqual([0x2000, 0x2010, 0x2020]));
     take('left', 4096).resolve({ lines: lines(4096, 3), done: false });
@@ -131,29 +140,39 @@ describe('Hex 代际守卫（UI-04）', () => {
   it('旧代际的迟到错误不得污染新页', async () => {
     const container = await renderReady();
     jump(container, '0x1000');
-    await waitFor(() => expect(pending.some((p) => p.side === 'left' && p.offset === 4096)).toBe(true));
+    await waitFor(() =>
+      expect(pending.some((p) => p.side === 'left' && p.offset === 4096)).toBe(true),
+    );
     jump(container, '0x2000');
-    await waitFor(() => expect(pending.some((p) => p.side === 'left' && p.offset === 8192)).toBe(true));
+    await waitFor(() =>
+      expect(pending.some((p) => p.side === 'left' && p.offset === 8192)).toBe(true),
+    );
     take('left', 8192).resolve({ lines: lines(8192, 2), done: false });
     await waitFor(() => expect(addrs(container, 'left')).toEqual([0x2000, 0x2010]));
     // 迟到的是旧跳转请求（走跳转 catch 路径）
     take('left', 4096).reject(new Error('stale failure'));
     await new Promise((r) => setTimeout(r, 20));
     expect(addrs(container, 'left')).toEqual([0x2000, 0x2010]);
-    expect(container.querySelector('[data-side="left"] .hx-loading')?.textContent ?? '').not.toContain('stale');
+    expect(
+      container.querySelector('[data-side="left"] .hx-loading')?.textContent ?? '',
+    ).not.toContain('stale');
   });
 
   it('旧代际分页的迟到错误同样不得污染新页', async () => {
     const container = await renderReady();
     jump(container, '0x1000');
-    await waitFor(() => expect(pending.some((p) => p.side === 'left' && p.offset === 4096)).toBe(true));
+    await waitFor(() =>
+      expect(pending.some((p) => p.side === 'left' && p.offset === 4096)).toBe(true),
+    );
     take('left', 4096).resolve({ lines: lines(4096, 2), done: false });
     await waitFor(() => expect(addrs(container, 'left')).toEqual([0x1000, 0x1010]));
     // 迟到的是旧分页请求（走 loadNext catch 路径）
     take('left', 0).reject(new Error('stale page failure'));
     await new Promise((r) => setTimeout(r, 20));
     expect(addrs(container, 'left')).toEqual([0x1000, 0x1010]);
-    expect(container.querySelector('[data-side="left"] .hx-loading')?.textContent ?? '').not.toContain('stale');
+    expect(
+      container.querySelector('[data-side="left"] .hx-loading')?.textContent ?? '',
+    ).not.toContain('stale');
   });
 
   it('正常滚动分页不受影响：追加页地址严格连续', async () => {
@@ -161,7 +180,9 @@ describe('Hex 代际守卫（UI-04）', () => {
     take('left', 0).resolve({ lines: lines(0, 256), done: false });
     await waitFor(() => expect(addrs(container, 'left').length).toBe(256));
     fireEvent.scroll(container.querySelector('[data-side="left"]')!);
-    await waitFor(() => expect(pending.some((p) => p.side === 'left' && p.offset === 4096)).toBe(true));
+    await waitFor(() =>
+      expect(pending.some((p) => p.side === 'left' && p.offset === 4096)).toBe(true),
+    );
     take('left', 4096).resolve({ lines: lines(4096, 2), done: true });
     await waitFor(() => expect(addrs(container, 'left').length).toBe(258));
     const a = addrs(container, 'left');

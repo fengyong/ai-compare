@@ -19,13 +19,27 @@ fn item(
     Ok(item)
 }
 
-pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, NativeMenuState), String> {
+pub fn build_native_menu(
+    app: &AppHandle,
+) -> Result<(tauri::menu::Menu<Wry>, NativeMenuState), String> {
     let mut items = HashMap::new();
 
     let about = item(app, &mut items, "app.about", "关于 ai-compare", None)?;
-    let settings = item(app, &mut items, "app.settings", "设置…", Some("CmdOrCtrl+K"))?;
+    let settings = item(
+        app,
+        &mut items,
+        "app.settings",
+        "设置…",
+        Some("CmdOrCtrl+K"),
+    )?;
     let formats = item(app, &mut items, "app.fileFormats", "文件格式…", None)?;
-    let quit = item(app, &mut items, "app.quit", "退出 ai-compare", Some("CmdOrCtrl+Q"))?;
+    let quit = item(
+        app,
+        &mut items,
+        "app.quit",
+        "退出 ai-compare",
+        Some("CmdOrCtrl+Q"),
+    )?;
     let app_menu = SubmenuBuilder::new(app, "ai-compare")
         .item(&about)
         .item(&settings)
@@ -35,12 +49,42 @@ pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, Nat
         .build()
         .map_err(|e| e.to_string())?;
 
-    let new_tab = item(app, &mut items, "app.newTab", "新建标签页", Some("CmdOrCtrl+T"))?;
-    let new_window = item(app, &mut items, "app.newWindow", "新建窗口", Some("CmdOrCtrl+N"))?;
-    let save_session = item(app, &mut items, "session.save", "保存会话", Some("CmdOrCtrl+S"))?;
-    let save_session_as = item(app, &mut items, "session.saveAs", "会话另存为…", Some("CmdOrCtrl+Alt+S"))?;
+    let new_tab = item(
+        app,
+        &mut items,
+        "app.newTab",
+        "新建标签页",
+        Some("CmdOrCtrl+T"),
+    )?;
+    let new_window = item(
+        app,
+        &mut items,
+        "app.newWindow",
+        "新建窗口",
+        Some("CmdOrCtrl+N"),
+    )?;
+    let save_session = item(
+        app,
+        &mut items,
+        "session.save",
+        "保存会话",
+        Some("CmdOrCtrl+S"),
+    )?;
+    let save_session_as = item(
+        app,
+        &mut items,
+        "session.saveAs",
+        "会话另存为…",
+        Some("CmdOrCtrl+Alt+S"),
+    )?;
     let session_settings = item(app, &mut items, "session.settings", "会话设置…", None)?;
-    let lock = item(app, &mut items, "session.lock", "锁定/解锁会话", Some("CmdOrCtrl+Alt+L"))?;
+    let lock = item(
+        app,
+        &mut items,
+        "session.lock",
+        "锁定/解锁会话",
+        Some("CmdOrCtrl+Alt+L"),
+    )?;
     let swap = item(app, &mut items, "session.swapSides", "交换左右路径", None)?;
     let report = item(app, &mut items, "app.report", "会话报告…", None)?;
     let session_menu = SubmenuBuilder::new(app, "会话")
@@ -57,7 +101,13 @@ pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, Nat
         .build()
         .map_err(|e| e.to_string())?;
 
-    let save_file = item(app, &mut items, "file.save", "保存文件", Some("CmdOrCtrl+Shift+S"))?;
+    let save_file = item(
+        app,
+        &mut items,
+        "file.save",
+        "保存文件",
+        Some("CmdOrCtrl+Shift+S"),
+    )?;
     let save_file_as = item(app, &mut items, "file.saveAs", "另存文件为…", None)?;
     let file_menu = SubmenuBuilder::new(app, "文件")
         .item(&save_file)
@@ -65,9 +115,27 @@ pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, Nat
         .build()
         .map_err(|e| e.to_string())?;
 
-    let copy_left = item(app, &mut items, "text.copyToLeft", "复制到左侧", Some("CmdOrCtrl+L"))?;
-    let copy_right = item(app, &mut items, "text.copyToRight", "复制到右侧", Some("CmdOrCtrl+R"))?;
-    let compare_clip = item(app, &mut items, "text.compareWithClipboard", "与剪贴板比较", None)?;
+    let copy_left = item(
+        app,
+        &mut items,
+        "text.copyToLeft",
+        "复制到左侧",
+        Some("CmdOrCtrl+L"),
+    )?;
+    let copy_right = item(
+        app,
+        &mut items,
+        "text.copyToRight",
+        "复制到右侧",
+        Some("CmdOrCtrl+R"),
+    )?;
+    let compare_clip = item(
+        app,
+        &mut items,
+        "text.compareWithClipboard",
+        "与剪贴板比较",
+        None,
+    )?;
     let edit_menu = SubmenuBuilder::new(app, "编辑")
         .item(&copy_left)
         .item(&copy_right)
@@ -76,9 +144,27 @@ pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, Nat
         .build()
         .map_err(|e| e.to_string())?;
 
-    let folder_left = item(app, &mut items, "folder.copyToLeft", "复制到左侧", Some("CmdOrCtrl+L"))?;
-    let folder_right = item(app, &mut items, "folder.copyToRight", "复制到右侧", Some("CmdOrCtrl+R"))?;
-    let mark = item(app, &mut items, "folder.markSelection", "标记选择", Some("Space"))?;
+    let folder_left = item(
+        app,
+        &mut items,
+        "folder.copyToLeft",
+        "复制到左侧",
+        Some("CmdOrCtrl+L"),
+    )?;
+    let folder_right = item(
+        app,
+        &mut items,
+        "folder.copyToRight",
+        "复制到右侧",
+        Some("CmdOrCtrl+R"),
+    )?;
+    let mark = item(
+        app,
+        &mut items,
+        "folder.markSelection",
+        "标记选择",
+        Some("Space"),
+    )?;
     let action_menu = SubmenuBuilder::new(app, "操作")
         .item(&folder_left)
         .item(&folder_right)
@@ -92,12 +178,42 @@ pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, Nat
     let folder_next = item(app, &mut items, "folder.nextDiff", "下一个差异", None)?;
     // 书签组（FR-TXT-023）：此前这些命令只有 Web 菜单与快捷键入口，
     // macOS 原生菜单里完全没有入口——菜单栏是 macOS 用户的唯一可见入口。
-    let bm_toggle = item(app, &mut items, "text.toggleBookmark", "切换书签", Some("CmdOrCtrl+F2"))?;
-    let bm_next = item(app, &mut items, "text.nextBookmark", "转到下一个书签", Some("F2"))?;
-    let bm_prev = item(app, &mut items, "text.prevBookmark", "转到上一个书签", Some("Shift+F2"))?;
+    let bm_toggle = item(
+        app,
+        &mut items,
+        "text.toggleBookmark",
+        "切换书签",
+        Some("CmdOrCtrl+F2"),
+    )?;
+    let bm_next = item(
+        app,
+        &mut items,
+        "text.nextBookmark",
+        "转到下一个书签",
+        Some("F2"),
+    )?;
+    let bm_prev = item(
+        app,
+        &mut items,
+        "text.prevBookmark",
+        "转到上一个书签",
+        Some("Shift+F2"),
+    )?;
     let bm_clear = item(app, &mut items, "text.clearBookmarks", "清除书签", None)?;
-    let prev_file = item(app, &mut items, "search.prevDiffFile", "上一个差异文件", Some("CmdOrCtrl+Alt+Up"))?;
-    let next_file = item(app, &mut items, "search.nextDiffFile", "下一个差异文件", Some("CmdOrCtrl+Alt+Down"))?;
+    let prev_file = item(
+        app,
+        &mut items,
+        "search.prevDiffFile",
+        "上一个差异文件",
+        Some("CmdOrCtrl+Alt+Up"),
+    )?;
+    let next_file = item(
+        app,
+        &mut items,
+        "search.nextDiffFile",
+        "下一个差异文件",
+        Some("CmdOrCtrl+Alt+Down"),
+    )?;
     let copy_right_next = item(
         app,
         &mut items,
@@ -114,7 +230,13 @@ pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, Nat
     )?;
     // 文本编辑的查找替换：编辑视图自身不绑 Cmd+F，此前只靠壳级快捷键引擎；
     // 非编辑标签下该项被置灰 → macOS 不消费 Cmd+F，文本比较视图的查找不受影响。
-    let edit_find = item(app, &mut items, "edit.find", "查找替换（文本编辑）", Some("CmdOrCtrl+F"))?;
+    let edit_find = item(
+        app,
+        &mut items,
+        "edit.find",
+        "查找替换（文本编辑）",
+        Some("CmdOrCtrl+F"),
+    )?;
     let search_menu = SubmenuBuilder::new(app, "搜索")
         .item(&text_prev)
         .item(&text_next)
@@ -136,9 +258,27 @@ pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, Nat
         .map_err(|e| e.to_string())?;
 
     let wrap = item(app, &mut items, "text.toggleWrap", "自动换行", None)?;
-    let details = item(app, &mut items, "text.toggleDetails", "显示/隐藏行详细信息", None)?;
-    let edit_wrap = item(app, &mut items, "edit.toggleWrap", "自动换行（文本编辑）", None)?;
-    let session_panel = item(app, &mut items, "app.showSessionPanel", "显示/隐藏会话管理", Some("F9"))?;
+    let details = item(
+        app,
+        &mut items,
+        "text.toggleDetails",
+        "显示/隐藏行详细信息",
+        None,
+    )?;
+    let edit_wrap = item(
+        app,
+        &mut items,
+        "edit.toggleWrap",
+        "自动换行（文本编辑）",
+        None,
+    )?;
+    let session_panel = item(
+        app,
+        &mut items,
+        "app.showSessionPanel",
+        "显示/隐藏会话管理",
+        Some("F9"),
+    )?;
     let toolbar = item(app, &mut items, "app.toolbarLayout", "切换工具栏布局", None)?;
     let view_menu = SubmenuBuilder::new(app, "视图")
         .item(&wrap)
@@ -150,7 +290,13 @@ pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, Nat
         .build()
         .map_err(|e| e.to_string())?;
 
-    let clip_compare = item(app, &mut items, "app.clipboardCompare", "比较最近两条剪贴板", Some("CmdOrCtrl+Alt+C"))?;
+    let clip_compare = item(
+        app,
+        &mut items,
+        "app.clipboardCompare",
+        "比较最近两条剪贴板",
+        Some("CmdOrCtrl+Alt+C"),
+    )?;
     let clip_history = item(app, &mut items, "app.clipboardHistory", "剪贴板历史", None)?;
     let tools_menu = SubmenuBuilder::new(app, "工具")
         .item(&clip_compare)
@@ -158,12 +304,42 @@ pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, Nat
         .build()
         .map_err(|e| e.to_string())?;
 
-    let next_tab = item(app, &mut items, "tab.next", "下一个标签页", Some("CmdOrCtrl+PageDown"))?;
-    let prev_tab = item(app, &mut items, "tab.prev", "上一个标签页", Some("CmdOrCtrl+PageUp"))?;
+    let next_tab = item(
+        app,
+        &mut items,
+        "tab.next",
+        "下一个标签页",
+        Some("CmdOrCtrl+PageDown"),
+    )?;
+    let prev_tab = item(
+        app,
+        &mut items,
+        "tab.prev",
+        "上一个标签页",
+        Some("CmdOrCtrl+PageUp"),
+    )?;
     // 关闭标签页：此前只有 Web 菜单/快捷键入口，macOS 原生菜单里没有。
-    let close_tab = item(app, &mut items, "app.closeTab", "关闭标签页", Some("CmdOrCtrl+W"))?;
-    let merge = item(app, &mut items, "window.mergeAll", "合并所有窗口", Some("CmdOrCtrl+Alt+M"))?;
-    let detach = item(app, &mut items, "window.detachTab", "移动标签页到新窗口", Some("CmdOrCtrl+Alt+N"))?;
+    let close_tab = item(
+        app,
+        &mut items,
+        "app.closeTab",
+        "关闭标签页",
+        Some("CmdOrCtrl+W"),
+    )?;
+    let merge = item(
+        app,
+        &mut items,
+        "window.mergeAll",
+        "合并所有窗口",
+        Some("CmdOrCtrl+Alt+M"),
+    )?;
+    let detach = item(
+        app,
+        &mut items,
+        "window.detachTab",
+        "移动标签页到新窗口",
+        Some("CmdOrCtrl+Alt+N"),
+    )?;
     let window_menu = SubmenuBuilder::new(app, "窗口")
         .item(&next_tab)
         .item(&prev_tab)
@@ -175,7 +351,10 @@ pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, Nat
         .map_err(|e| e.to_string())?;
 
     let docs = item(app, &mut items, "app.docs", "需求与文档", None)?;
-    let help_menu = SubmenuBuilder::new(app, "帮助").item(&docs).build().map_err(|e| e.to_string())?;
+    let help_menu = SubmenuBuilder::new(app, "帮助")
+        .item(&docs)
+        .build()
+        .map_err(|e| e.to_string())?;
 
     let menu = MenuBuilder::new(app)
         .item(&app_menu)
@@ -199,9 +378,13 @@ pub fn native_menu_set_enabled(
     state: State<'_, NativeMenuState>,
     enabled: Vec<String>,
 ) -> Result<(), String> {
-    let items = state.0.lock().map_err(|e| format!("原生菜单状态锁中毒: {e}"))?;
+    let items = state
+        .0
+        .lock()
+        .map_err(|e| format!("原生菜单状态锁中毒: {e}"))?;
     for (id, item) in items.iter() {
-        item.set_enabled(enabled.iter().any(|x| x == id)).map_err(|e| e.to_string())?;
+        item.set_enabled(enabled.iter().any(|x| x == id))
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

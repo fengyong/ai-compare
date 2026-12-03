@@ -1455,10 +1455,15 @@ index bbbb..0000000\n\
     fn apply_fuzz_edge_delete_matches_still_applies() {
         // Delete（del-bottom）真实存在，仅首行上下文被改 → fuzz=1 丢首 Context。
         // base_pos=1（hunk 旧起 2），5 行文件使漂移搜索可达 p=2。
-        let patch =
-            "--- a\n+++ b\n@@ -2,4 +2,3 @@\n ctx-top\n ctx-mid\n-del-bottom\n ctx-tail\n";
+        let patch = "--- a\n+++ b\n@@ -2,4 +2,3 @@\n ctx-top\n ctx-mid\n-del-bottom\n ctx-tail\n";
         let f = &parse_patch(patch).unwrap().files[0];
-        match apply_file("head\nCHANGED-top\nctx-mid\ndel-bottom\nctx-tail\n", f, &OPTS).unwrap() {
+        match apply_file(
+            "head\nCHANGED-top\nctx-mid\ndel-bottom\nctx-tail\n",
+            f,
+            &OPTS,
+        )
+        .unwrap()
+        {
             ApplyOutcome::Applied {
                 text, fuzz_used, ..
             } => {

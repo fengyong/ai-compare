@@ -418,7 +418,11 @@ mod tests {
     #[test]
     fn punctuation_is_separate_token() {
         // 回归：标点必须独立成 token，否则 "1," 整体被标红
-        let r = inline_diff_line("  \"version\": 1,", "  \"version\": 2,", &InlineOptions::default());
+        let r = inline_diff_line(
+            "  \"version\": 1,",
+            "  \"version\": 2,",
+            &InlineOptions::default(),
+        );
         let rep = r
             .spans
             .iter()
@@ -444,8 +448,12 @@ mod tests {
         );
         // 两侧 diff 文本都不应落在编辑区间内
         for s in r.spans.iter().filter(|s| s.kind != InlineSpanKind::Equal) {
-            let ltxt = s.left.map(|c| &"  \"features\": [\"diff\"]"[c.start as usize..c.end as usize]);
-            let rtxt = s.right.map(|c| &"  \"features\": [\"diff\", \"merge\"]"[c.start as usize..c.end as usize]);
+            let ltxt = s
+                .left
+                .map(|c| &"  \"features\": [\"diff\"]"[c.start as usize..c.end as usize]);
+            let rtxt = s.right.map(|c| {
+                &"  \"features\": [\"diff\", \"merge\"]"[c.start as usize..c.end as usize]
+            });
             assert!(
                 ltxt != Some("diff") && rtxt != Some("diff"),
                 "公共词 diff 不应被标为差异：{s:?}"
@@ -456,7 +464,11 @@ mod tests {
             .spans
             .iter()
             .filter(|s| s.kind == InlineSpanKind::Insert)
-            .filter_map(|s| s.right.map(|c| &"  \"features\": [\"diff\", \"merge\"]"[c.start as usize..c.end as usize]))
+            .filter_map(|s| {
+                s.right.map(|c| {
+                    &"  \"features\": [\"diff\", \"merge\"]"[c.start as usize..c.end as usize]
+                })
+            })
             .collect();
         assert!(
             inserted.iter().any(|t| t.contains("merge")),

@@ -170,18 +170,16 @@ impl SyntaxItem {
                 tokens,
                 regex,
                 case_sensitive,
-            } => {
-                tokens
-                    .iter()
-                    .filter_map(|t| {
-                        if *regex {
-                            regex_match_len(t, rest, *case_sensitive, false)
-                        } else {
-                            literal_match_len(t, rest, *case_sensitive)
-                        }
-                    })
-                    .max()
-            }
+            } => tokens
+                .iter()
+                .filter_map(|t| {
+                    if *regex {
+                        regex_match_len(t, rest, *case_sensitive, false)
+                    } else {
+                        literal_match_len(t, rest, *case_sensitive)
+                    }
+                })
+                .max(),
             SyntaxItem::Column { .. } => None, // 列类别为位置掩码，不走扫描匹配
             SyntaxItem::RowTitle { .. } => None, // 页标题为整行判定，不走扫描匹配
         }

@@ -341,9 +341,7 @@ describe('text-edit/editModel 引擎收敛', () => {
     // isLive 恒真（所有会话都活）→ 不认领
     expect(findDirtyEditDocByPath('/p/b.txt', 'new', () => true)).toBeUndefined();
     // 该会话仍被判活 → 不认领（不得抢活标签的编辑）
-    expect(
-      findDirtyEditDocByPath('/p/b.txt', 'new', (id) => id === 'live-dirty'),
-    ).toBeUndefined();
+    expect(findDirtyEditDocByPath('/p/b.txt', 'new', (id) => id === 'live-dirty')).toBeUndefined();
     // 该会话已死（isLive 恒假）→ 认领
     expect(findDirtyEditDocByPath('/p/b.txt', 'new', () => false)).toBe(dirty);
     deleteEditDoc('live-dirty');

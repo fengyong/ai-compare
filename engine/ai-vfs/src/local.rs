@@ -686,10 +686,7 @@ mod tests {
         let fs = LocalFs::new();
         let p = root.join("n".repeat(250).as_str());
         fs.write_file_bytes(&p, b"LONG NAME PAYLOAD").await.unwrap();
-        assert_eq!(
-            fs.read_file_bytes(&p).await.unwrap(),
-            b"LONG NAME PAYLOAD"
-        );
+        assert_eq!(fs.read_file_bytes(&p).await.unwrap(), b"LONG NAME PAYLOAD");
         assert_no_tmp_residue(dir.path()).await;
         drop(dir);
     }

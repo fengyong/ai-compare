@@ -130,9 +130,16 @@ mod tests {
             ".tmp-aic-1111111111111111",
             "碰撞须换新名而非打开符号链接"
         );
-        assert_eq!(std::fs::read(&victim).unwrap(), b"SAFE", "victim 不得被截断");
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"SAFE",
+            "victim 不得被截断"
+        );
         assert!(
-            std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
             "占位符号链接本身不得被替换"
         );
     }
@@ -162,13 +169,11 @@ mod tests {
             ".tmp-aic-1111111111111111"
         );
         assert_eq!(tokio::fs::read(&victim).await.unwrap(), b"SAFE");
-        assert!(
-            tokio::fs::symlink_metadata(&link)
-                .await
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(tokio::fs::symlink_metadata(&link)
+            .await
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     /// 碰撞重试耗尽须报错（不得无限循环或退化为打开已存在路径）。

@@ -209,8 +209,12 @@ pub fn diff_bytes(left: &[u8], right: &[u8], opts: &HexOptions) -> HexDiffModel 
     let deadline = Instant::now() + Duration::from_millis(FULL_REFINE_BUDGET_MS);
     match opts.align_mode {
         HexAlignMode::None => diff_bytewise(left, right, &mut b),
-        HexAlignMode::Fast => diff_chunked(left, right, opts.chunk_size.max(1), false, deadline, &mut b),
-        HexAlignMode::Full => diff_chunked(left, right, opts.chunk_size.max(1), true, deadline, &mut b),
+        HexAlignMode::Fast => {
+            diff_chunked(left, right, opts.chunk_size.max(1), false, deadline, &mut b)
+        }
+        HexAlignMode::Full => {
+            diff_chunked(left, right, opts.chunk_size.max(1), true, deadline, &mut b)
+        }
     }
     let summary = b.summary;
     HexDiffModel {
@@ -251,7 +255,14 @@ fn diff_bytewise(left: &[u8], right: &[u8], b: &mut BlockBuilder) {
 }
 
 /// 分块哈希粗对齐 + 块内精对齐（Fast/Full 共用骨架）
-fn diff_chunked(left: &[u8], right: &[u8], chunk: usize, full_refine: bool, deadline: Instant, b: &mut BlockBuilder) {
+fn diff_chunked(
+    left: &[u8],
+    right: &[u8],
+    chunk: usize,
+    full_refine: bool,
+    deadline: Instant,
+    b: &mut BlockBuilder,
+) {
     let lh = chunk_hashes(left, chunk);
     let rh = chunk_hashes(right, chunk);
     let lhashes: Vec<u64> = lh.iter().map(|c| c.hash).collect();

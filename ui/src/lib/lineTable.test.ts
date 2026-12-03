@@ -1,11 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  buildDocText,
-  docLinesOf,
-  linesEqual,
-  linesToEditText,
-  parseDocText,
-} from './lineTable';
+import { buildDocText, docLinesOf, linesEqual, linesToEditText, parseDocText } from './lineTable';
 
 /**
  * 行尾换算的权威口径（A1）：这是全 UI 唯一一份"行数组 ⇄ 文档文本"实现，
