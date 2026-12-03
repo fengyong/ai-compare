@@ -159,12 +159,102 @@ RPC 端到端复测（`text/open` → `text/sections` → `text/inlineDiff`）�
 
 新增回归测试 `punctuation_is_separate_token` / `common_prefix_not_marked_in_list_item`；`unicode_char_indices` 与 `unicode_lines_and_inline` 的断言按新的更细粒度更新（emoji 与 CJK 现在只替换差异字符本身）。
 
+## 命令表逐项审计（2026-12-03，用户复测「还有不少按钮没完成功能开发验证」）
+
+### 审计方法（三层，均留可复跑脚本）
+
+| 层 | 手段 | 脚本 |
+| --- | --- | --- |
+| 静态 | 解析 `commands.ts` 的 50 条注册命令，比对原生菜单 `native_menu.rs` 的 id、快捷键表、测试覆盖 | `ui/scripts/audit-commands.mjs` |
+| 运行时（UI） | 浏览器模式（mock 引擎）+ Playwright 驱动**真实 UI**，按 commandRegistry 触发 Web 菜单（同源原生菜单），比对触发前后 DOM/状态快照 | `ui/scripts/probe-commands.mjs` |
+| 运行时（真机） | `/Applications/ai-compare.app` 冷启动后经 macOS AX 驱动真实交互，截图与状态栏取证 | `ui/scripts/verify-edit-open.sh`、`ui/scripts/native-menu-audit.sh` |
+
+静态结论：注册命令 **50** 条，实现函数全部真实存在（无空壳）；原生菜单覆盖 **37** 条，缺 **13** 条；
+测试覆盖：**执行级**仅 4 条，**引用级** 25 条，**完全无测试** 21 条。
+
+### 结论一：文本编辑视图在真机上打不开（真实缺陷，已修）
+
+- **现象**：冷启动后首个引擎动作若是「文本编辑」，视图区一片空白，只有红字
+  `打开文件失败：会话已存在且打开参数不同: text-1-xxxx（请先 session/close 再重开）`。
+- **根因（竞态）**：引擎是**首个 RPC 才惰性连接**的，能力位只在 `initialize` 应答后才有值。
+  - `openEditTab` 在发 RPC **之前**读能力位 → `null` → 按「旧引擎」语义开成同路径**双开**（`{left, right}`）；
+  - 视图挂载后读能力位 → `textOpenOne: true` → 按「新引擎」语义**单开**（`{left}`）；
+  - 同一句柄两次打开参数不同 → 引擎按指纹判定冲突 → **411**。
+  - 实证：临时打点抓到两次真实 RPC 参数 `{left, right} caps=null` → `{left} caps={...textOpenOne:true}`；
+    真实引擎二进制按同样顺序调用直接返回 411。
+- **对照实验**：先做一次「文本比较」（引擎连上、caps 就绪）再开「文本编辑」→ 视图完全正常，
+  证明这是竞态而非功能缺失。
+- **修复**：打开形状（单开/双开）**记在标签上**（`EditTabData.singleSide`），视图只跟随标签，
+  不再二次读能力位；`openEditTab` 改用新的 `getEngineCapabilitiesReady()`（等 initialize 完成再读能力位）。
+- **回归**：`TextEditView.test.tsx`「打开形状跟随标签记录」+ `editTabFlow.test.ts`「打开形状记在标签上」。
+
+### 结论二：引擎遇到多字节路径直接 panic（真实缺陷，已修）
+
+- **现象**：路径含非 ASCII 字符且长度切点落在多字节字符中间时，`text/open` 返回
+  `-32603 handler panic: text/open`，整条 RPC 以 panic 收场（而非正常的「路径不存在」）。
+- **根因**：`engine/ai-vfs/src/route.rs` 的 `scheme_of()` 用**字节下标**切前缀
+  `s[..p.len()]`——切点落在多字节字符中间即 panic
+  （实测 `end byte index 6 is not a char boundary; it is inside '索'`；最小触发路径 `/Us 索`）。
+- **修复**：改用字节切片 `s.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())`（字节切片无字符边界要求）。
+- **回归**：`ai-vfs` 新增 `scheme_of_handles_multibyte_paths`。同仓库另两处 `[..len()-1]`
+  （`ai-core/src/formats.rs`、`ai-dir/src/filter.rs`）受 `ends_with('.')` 保护，安全。
+
+### 结论三：「新建标签页」不新建（真实缺陷，已修）
+
+`app.newTab`（标题「新建标签页（主页）」、`Ctrl+T`）此前只**激活已存在的主页标签**：
+已有主页时表现为无动作，没有主页时彻底静默。已改为真正追加一个主页标签并激活
+（新增 `addHomeTab()`）。真机验证：点击「会话 → 新建标签页」后标签栏出现两个「主页」标签。
+
+### 结论四：macOS 原生菜单缺 13 条命令入口（已补）
+
+原生菜单只覆盖 37 条，书签组、编辑视图的自动换行/查找、差异文件复制、关闭标签页等
+在**菜单栏里完全没有入口**（macOS 上 Web 菜单不渲染，用户只能靠快捷键或应用内按钮）。
+已补 9 条到原生菜单（另 4 条 `text.saveFile`/`text.saveFileAs`/`edit.saveFile`/`edit.saveFileAs`
+与已有的「文件 → 保存文件/另存文件为」等价，不重复列出），原生菜单由 37 → **46** 项：
+
+- 搜索：切换书签（⌘F2）、转到下一个书签（F2）、转到上一个书签（⇧F2）、清除书签、
+  复制文件到右侧/左侧并打开下一个差异、查找替换（文本编辑）（⌘F）
+- 视图：自动换行（文本编辑）
+- 窗口：关闭标签页（⌘W）
+
+真机枚举确认 46 项齐备，且 enabled 状态随标签种类正确门控（非编辑标签下「查找替换（文本编辑）」
+置灰 → macOS 不消费 ⌘F，文本比较视图自己的查找不受影响）。
+
+### 结论五：其余 46 条命令实测有效
+
+浏览器+mock 引擎逐条触发 50 条命令，**46 条观测到明确副作用**（标签增删、标题互换、
+对话框开合、面板开关、书签计数变化、滚动定位、复制确认弹窗、剪贴板面板、工具栏布局切换等）。
+其余 4 条为**前置条件未满足或设计如此**，非失效：
+
+| 命令 | 观测 | 判定 |
+| --- | --- | --- |
+| `app.quit` | 浏览器无退出处理器 | 设计如此（真机退出链路此前已验收：进程全消、无孤儿） |
+| `session.lock` | 提示「当前标签未关联命名会话」 | 设计如此（需先保存为命名会话） |
+| `session.save` / `session.saveAs` | 主页标签上提示「当前标签不是会话」 | 设计如此 |
+| `text.nextBookmark` / `text.prevBookmark` | 无书签可跳 | 设计如此（书签仅 1 个且光标同位） |
+| `text.clearBookmarks` | 无书签可清 | 设计如此 |
+| `window.mergeAll` | 仅一个窗口时无事可做 | 设计如此（两窗口场景实测有效） |
+| `folder.copyToLeft` / `folder.copyToRight` | 弹复制确认框 | 有效 |
+
+### 遗留（如实登记）
+
+- 「关于 ai-compare」「需求与文档」只弹状态栏提示（BC 是对话框），本轮**未**改形态。
+- `folder.*`/`text.*`/`edit.*` 在视图未注册时静默无反应（`activeXView()?.method()` 形式），
+  `when` 门控已覆盖绝大多数情况，但极端时序下仍是静默。
+- 命令表 50 条中仍只有少量有执行级测试；本轮新增 2 个回归用例，
+  `ui/src/shell/commandBehavior.test.ts` 新增 4 个（新建标签页 + 原生菜单覆盖完整性）。
+  全面补测未做。
+
 ## 已验证的安装状态
 
-- `/Applications/ai-compare.app` 已安装并启动（**本轮重新打包安装，包含浅色主题、原生菜单、ACL 修复、行内差异修复**）。
-- 签名校验通过。
+- `/Applications/ai-compare.app` 已安装并启动（**本轮重新打包安装，包含浅色主题、原生菜单、ACL 修复、行内差异修复、命令表审计修复**）。
+- 签名校验通过（`codesign --verify --strict`）。
 - 随包引擎 `initialize → shutdown` 冒烟通过。
-- 系统中**只保留这一份** ai-compare.app（旧版备份 `/tmp/ai-compare.app.prev-20261203-113034` 已删除）；仓库内 `ui/src-tauri/target/release/bundle/macos/ai-compare.app` 是打包产物，每次打包脚本会覆盖重建。
+- 冷启动首个动作 = 「文本编辑」真机复验通过：编辑视图正常渲染（README.md / 编码 UTF-8 / 3 行 /
+  工具栏齐备），无 411、无 panic。
+- 原生菜单真机枚举 46 项齐备，enabled 状态门控正确。
+- 「新建标签页」真机复验通过：标签栏出现两个主页标签。
+- 系统中**只保留这一份** ai-compare.app；仓库内 `ui/src-tauri/target/release/bundle/macos/ai-compare.app` 是打包产物，每次打包脚本会覆盖重建。
 - `~/Desktop/ai-compare-demo` 是对比演示数据集（left/right 目录），非应用副本，保留。
 
 ## 已知边界（如实登记）
@@ -173,6 +263,9 @@ RPC 端到端复测（`text/open` → `text/sections` → `text/inlineDiff`）�
 - 打包脚本仅 macOS；Windows/Linux 路径未验证。
 - **单独执行 `cargo build --release` 不会重新嵌入前端产物**（cargo 不跟踪 `ui/dist` 变更），必须走 `scripts/build-app.sh` / `pnpm tauri build` 才会把最新前端打进壳里 —— 这是本轮排查中踩到的坑，已在操作纪律中记下。
 - `pnpm format:check` 仍有 7 个**既有**文件不合规（`lineTable.test.ts`、`HexCompareView.test.tsx`、`textModel.test.ts`、`editModel.test.ts`、`TextEditView.test.tsx`、`TextEditView.tsx` 等，与本轮改动无关），本轮未顺手格式化以免夹带无关 diff。
+- 真机 UI 自动化受限于：安装版 WKWebView 无法被 CDP 驱动；中文输入法会篡改合成按键
+  （脚本需先切 ABC 输入源）；CGEvent 注入被系统权限拦截，只能走 AX。
+- 浏览器探针依赖 Playwright（仓库未安装，脚本会回退到 npx 缓存目录）。
 
 ## 纪律
 

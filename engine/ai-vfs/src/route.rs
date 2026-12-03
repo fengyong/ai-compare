@@ -19,7 +19,12 @@ use crate::{StatInfo, VfsCaps, VfsDirEntry, VfsError, VfsPath, VfsProvider};
 
 /// 检测路径是否带 ai-vfs 认识的 scheme（zip/ftp/ftps/sftp）
 pub fn scheme_of(s: &str) -> Option<&'static str> {
-    let lower_prefix = |p: &str| s.len() > p.len() && s[..p.len()].eq_ignore_ascii_case(p);
+    // 前缀比较必须走字节：路径里可能有非 ASCII 字符（如中文目录名），
+    // `s[..p.len()]` 按字节下标切在多字节字符中间会 panic
+    // （"end byte index N is not a char boundary"），进而让整条 RPC
+    // 以 handler panic 收场。字节切片没有字符边界要求。
+    let lower_prefix =
+        |p: &str| s.len() > p.len() && s.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes());
     if lower_prefix("zip://") {
         Some("zip")
     } else if lower_prefix("ftps://") {
@@ -162,7 +167,8 @@ impl RouteFs {
                 Ok(prefixed)
             }
             Some("ftp") => Err(VfsError::Unsupported(
-                "ftp:// 暂不支持：远程 FTP 需真实服务器验证后交付，门控关闭以免凭据泄入命令流".into(),
+                "ftp:// 暂不支持：远程 FTP 需真实服务器验证后交付，门控关闭以免凭据泄入命令流"
+                    .into(),
             )),
             Some("ftps") => Err(VfsError::Unsupported(
                 "ftps:// 需真实 FTPS 服务器验证，P12-c 后续批次交付".into(),
@@ -295,6 +301,27 @@ mod tests {
         let path = dir.path().join("repo.zip");
         std::fs::write(&path, build_test_zip(entries)).unwrap();
         (dir, path)
+    }
+
+    /// 回归：路径含多字节字符时前缀探测不得 panic。
+    ///
+    /// 旧实现按字节下标切 `s[..p.len()]`——切点落在多字节字符中间时
+    /// Rust 直接 panic（"end byte index N is not a char boundary"），
+    /// 整条 RPC 以 handler panic 收场（真实路径：/Us 索）。
+    #[test]
+    fn scheme_of_handles_multibyte_paths() {
+        // 切点正好落在多字节字符中间（"zip://" 是 6 字节，索 从第 4 字节起）
+        assert_eq!(scheme_of("/Us 索"), None);
+        assert_eq!(scheme_of("/User 索"), None);
+        // 非 ASCII 前缀仍不得被误判为已知 scheme
+        assert_eq!(scheme_of("/索"), None);
+        // 正常路径不受影响
+        assert_eq!(scheme_of("/tmp/a.txt"), None);
+        assert_eq!(scheme_of("zip:///repo.zip!/a.txt"), Some("zip"));
+        assert_eq!(scheme_of("ZIP:///repo.zip!/a.txt"), Some("zip"));
+        assert_eq!(scheme_of("ftp://host/x"), Some("ftp"));
+        assert_eq!(scheme_of("ftps://host/x"), Some("ftps"));
+        assert_eq!(scheme_of("sftp://host/x"), Some("sftp"));
     }
 
     #[test]

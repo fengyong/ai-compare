@@ -13,6 +13,7 @@ vi.mock('../ipc/engineProcess', async (importOriginal) => {
     trackSession: vi.fn(),
     untrackSession: vi.fn(),
     getEngineCapabilities: vi.fn(),
+    getEngineCapabilitiesReady: vi.fn(),
     newSessionId: vi.fn(() => 'text-fixed-1'),
   };
 });
@@ -21,6 +22,7 @@ import {
   closeSession,
   editText,
   getEngineCapabilities,
+  getEngineCapabilitiesReady,
   newSessionId,
   openText,
   saveText,
@@ -51,6 +53,7 @@ const mockClose = vi.mocked(closeSession);
 const mockTrack = vi.mocked(trackSession);
 const mockUntrack = vi.mocked(untrackSession);
 const mockCaps = vi.mocked(getEngineCapabilities);
+const mockCapsReady = vi.mocked(getEngineCapabilitiesReady);
 const mockNewSid = vi.mocked(newSessionId);
 
 function caps(over: Partial<EngineCapabilities> = {}): EngineCapabilities {
@@ -99,6 +102,7 @@ beforeEach(() => {
   resetShellForTest();
   vi.clearAllMocks();
   mockCaps.mockReturnValue(caps());
+  mockCapsReady.mockResolvedValue(caps());
   mockNewSid.mockReturnValue(SID);
   mockOpenText.mockResolvedValue(openResult());
   mockEditText.mockResolvedValue({
@@ -138,11 +142,13 @@ describe('D2 openEditTab 打开单文件会话', () => {
       name: 'a.txt',
       encoding: 'UTF-8',
       lineCount: 1,
+      singleSide: true,
     });
   });
 
   it('旧引擎（无 textOpenOne）：right 退回同路径，行为等价', async () => {
     mockCaps.mockReturnValue(caps({ textOpenOne: undefined }));
+    mockCapsReady.mockResolvedValue(caps({ textOpenOne: undefined }));
     await useShell.getState().openEditTab('/tmp/a.txt');
     expect(mockOpenText.mock.calls[0][0]).toMatchObject({
       left: '/tmp/a.txt',
@@ -152,6 +158,24 @@ describe('D2 openEditTab 打开单文件会话', () => {
       left: '/tmp/a.txt',
       right: '/tmp/a.txt',
     });
+    expect(activeTab().edit?.singleSide).toBe(false);
+  });
+
+  /**
+   * 411 回归：打开形状必须记在标签上，供视图重开同一句柄时复用。
+   *
+   * 引擎是首个 RPC 才惰性连接的 → 能力位在「开标签」时多半还是 null，
+   * 视图挂载后才变成 true。若两边各自读能力位，同一句柄会以不同参数打开
+   * 两次 → 引擎 411「会话已存在且打开参数不同」→ 文本编辑视图加载失败。
+   */
+  it('打开形状记在标签上（singleSide），供视图以同一参数重开', async () => {
+    mockCaps.mockReturnValue(caps({ textOpenOne: undefined }));
+    mockCapsReady.mockResolvedValue(caps({ textOpenOne: undefined }));
+    await useShell.getState().openEditTab('/tmp/a.txt');
+    expect(activeTab().edit?.singleSide).toBe(false);
+    // 能力位随后变成新引擎语义，标签上记录不得跟着变
+    mockCaps.mockReturnValue(caps({ textOpenOne: true }));
+    expect(activeTab().edit?.singleSide).toBe(false);
   });
 
   it('打开失败：提示原因，不创建标签', async () => {

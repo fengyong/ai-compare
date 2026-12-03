@@ -153,6 +153,27 @@ export function getEngineCapabilities(): EngineCapabilities | null {
 }
 
 /**
+ * 等引擎就绪（initialize 完成）后再取能力集。
+ *
+ * 能力位只在 initialize 应答后才有值，而引擎是**首个 RPC 才惰性连接**的：
+ * 首个 RPC 之前 `getEngineCapabilities()` 恒为 null，调用方会按"旧引擎"
+ * 语义降级。凡是要据能力位决定**协议形状**的调用方（如 text/open 是否省略
+ * right 组成单文件会话），必须先 await 本函数——否则同一句柄的两次打开
+ * 形状可能不一致（一个读 null 按旧引擎双开、一个读 true 按新引擎单开），
+ * 引擎判定打开参数不同 → 411「会话已存在且打开参数不同」。
+ */
+export async function getEngineCapabilitiesReady(): Promise<EngineCapabilities | null> {
+  const known = getEngineCapabilities();
+  if (known) return known; // 已协商过：直接用，不必再等连接
+  try {
+    await getEngineClient(); // 触发连接 + initialize 协商
+  } catch {
+    return null; // 连不上：调用方按不支持降级
+  }
+  return getEngineCapabilities();
+}
+
+/**
  * R3-22：把 UI「取消」按钮接到引擎的请求级 CancelFlag。
  * 客户端按 `capabilities.cancelMethods` 门控；返回是否真的发出了 `$/cancel`
  * （false = 引擎未声明该能力或当前没有在途请求，调用方不应宣称「已取消引擎任务」）。

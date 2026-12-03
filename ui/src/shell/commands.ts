@@ -195,10 +195,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
     category: '会话',
     defaultKeys: 'Ctrl+T',
     run: async () => {
-      const st = useShell.getState();
-      const win = st.windows.find((w) => w.id === st.activeWindowId);
-      const home = win?.tabs.find((t) => t.kind === 'home');
-      if (home) st.activate(home.id);
+      useShell.getState().addHomeTab();
     },
   });
 

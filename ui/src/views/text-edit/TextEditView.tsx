@@ -211,6 +211,11 @@ export function TextEditView({ tab }: { tab: Tab }) {
       };
     }
 
+    // 打开形状由标签携带（edit.singleSide），**不得**在此二次读引擎能力位：
+    // 能力位只在 initialize 应答后才有值，而引擎是首个 RPC 才惰性连接的——
+    // 此处若读到 null（而开标签处读到 true），同一句柄两次打开参数不同，
+    // 引擎直接 411「会话已存在且打开参数不同」，文本编辑视图加载失败。
+    const singleSide = edit?.singleSide !== false;
     const caps = engine.getEngineCapabilities();
     const editable = caps?.textEdit === true;
     void (async () => {
@@ -218,9 +223,9 @@ export function TextEditView({ tab }: { tab: Tab }) {
         const opened = await engine.openText({
           sessionId,
           left: path,
-          // 新引擎：省略 right = 单文件会话；旧引擎（无 textOpenOne）退回同路径双开，
+          // 单文件会话省略 right；旧引擎（无 textOpenOne）退回同路径双开，
           // 行为等价但多一次读盘 + 一次 identical diff（兼容优先，不猜）
-          ...(caps?.textOpenOne ? {} : { right: path }),
+          ...(singleSide ? {} : { right: path }),
         });
         const engineLines = await engine.loadSideLines(
           sessionId,
@@ -231,7 +236,7 @@ export function TextEditView({ tab }: { tab: Tab }) {
         if (disposedRef.current) return;
         engine.trackSession(sessionId, 'text', {
           left: path,
-          ...(caps?.textOpenOne ? {} : { right: path }),
+          ...(singleSide ? {} : { right: path }),
         });
         // 崩溃重放/重新打开同一文件：旧（已死）会话里的未落盘编辑按路径认领
         // 回来，引擎真值（文件内容）作为收敛基准，随后重放用户输入。只认领

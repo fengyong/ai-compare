@@ -89,6 +89,17 @@ export interface EditTabData {
   encoding: string;
   /** 打开时的左侧行数（text/lines 分页拉取用） */
   lineCount: number;
+  /**
+   * 打开时该会话是否按"单文件会话"（text/open 省略 right）建立。
+   *
+   * 必须记在标签上而不能由视图二次读引擎能力位决定：能力位只在
+   * initialize 应答后才有值，而引擎是**首个 RPC 才惰性连接**的——
+   * 「打开标签」与「视图挂载」两处若各自读能力位，可能一个读到 null
+   * （按旧引擎语义开成同路径双开）、另一个读到 true（按新引擎语义
+   * 单开），同一句柄两次打开参数不同 → 引擎 411
+   * 「会话已存在且打开参数不同」→ 文本编辑视图加载失败。
+   */
+  singleSide: boolean;
 }
 
 export interface TextTabData {
@@ -188,6 +199,8 @@ export interface TabsSlice {
    * 单文件会话：`text/open` 省略 right（旧引擎退回同路径双开）。
    */
   openEditTab(path: string, opts?: OpenTabOpts): Promise<void>;
+  /** 新建主页标签（BC「新建标签页」= 开一个新的主页，不是切回已有主页） */
+  addHomeTab(): void;
   /** 另存为后改指编辑目标（标题与关闭守卫据此取正确落盘目标） */
   retargetEditPath(tabId: string, path: string): void;
   /** 双击目录行 → 按格式列表选型打开子会话（FR-DIR-070 / FR-SEL-001：文本/表格/十六进制/图片） */

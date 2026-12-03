@@ -359,7 +359,10 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
    */
   async openEditTab(path, opts: OpenTabOpts = {}) {
     try {
-      const caps = engine.getEngineCapabilities();
+      // 必须等能力位就绪再决定打开形状：引擎是首个 RPC 才惰性连接的，
+      // 此刻能力位多半还是 null（按旧引擎语义双开），而视图挂载后读到的是
+      // true（单开）——同一句柄两次打开参数不同 → 引擎 411。
+      const caps = await engine.getEngineCapabilitiesReady();
       const single = caps?.textOpenOne === true;
       const sessionId = engine.newSessionId('text');
       const params = single ? { sessionId, left: path } : { sessionId, left: path, right: path };
@@ -377,6 +380,10 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
           name,
           encoding: opened.leftEncoding,
           lineCount: opened.leftLineCount,
+          // 打开形状记在标签上：视图必须用同一个形状重开同一句柄，
+          // 不得二次读引擎能力位（能力位在首个 RPC 之前恒为 null，
+          // 两处读到不同值会让引擎判定打开参数不同 → 411）。
+          singleSide: single,
         },
         sessionLink: opts.sessionLink,
       };
@@ -400,6 +407,26 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
     } catch (err) {
       get().setNotice(`${S.edit.openFail}: ${err instanceof Error ? err.message : String(err)}`);
     }
+  },
+
+  /**
+   * 新建主页标签（BC「新建标签页」）。
+   *
+   * 此前该命令只是"激活已有的主页标签"——已有主页时表现为无动作，
+   * 没有主页时更是彻底静默，与标题承诺的"新建"不符。这里真正追加一个
+   * 主页标签并激活它。
+   */
+  addHomeTab() {
+    const st = get();
+    const win = st.windows.find((w) => w.id === st.activeWindowId);
+    if (!win) return;
+    const id = nextTabId('home');
+    const tab: Tab = { id, kind: 'home', title: S.app.homeTab };
+    set((st2) => ({
+      windows: st2.windows.map((w) =>
+        w.id === win.id ? { ...w, tabs: [...w.tabs, tab], activeTabId: id, title: tab.title } : w,
+      ),
+    }));
   },
 
   /** 另存为后改指编辑目标（标题、关闭守卫与下次缺省保存都用这一处结果） */

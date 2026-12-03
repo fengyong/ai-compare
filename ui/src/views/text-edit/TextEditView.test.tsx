@@ -66,7 +66,7 @@ function caps(over: Partial<EngineCapabilities> = {}): EngineCapabilities {
   } as EngineCapabilities;
 }
 
-function editTab(): Tab {
+function editTab(over: Partial<Tab['edit']> = {}): Tab {
   return {
     id: TAB_ID,
     kind: 'edit',
@@ -77,6 +77,8 @@ function editTab(): Tab {
       name: 'a.txt',
       encoding: 'GB18030',
       lineCount: 2,
+      singleSide: true,
+      ...over,
     },
   };
 }
@@ -188,10 +190,35 @@ describe('TextEditView 打开', () => {
 
   it('旧引擎（无 textOpenOne）：退回同路径双开，行为等价', async () => {
     mockCaps.mockReturnValue(caps({ textOpenOne: undefined }));
-    seedTab(editTab());
-    render(<TextEditView tab={editTab()} />);
+    seedTab(editTab({ singleSide: false }));
+    render(<TextEditView tab={editTab({ singleSide: false })} />);
     await waitFor(() => expect(mockOpenText).toHaveBeenCalled());
     expect(mockOpenText.mock.calls[0][0]).toMatchObject({
+      left: '/tmp/a.txt',
+      right: '/tmp/a.txt',
+    });
+  });
+
+  /**
+   * 411 回归：视图重开同一句柄时，形状必须与「开标签」那次完全一致。
+   *
+   * 引擎是首个 RPC 才惰性连接的 → 「开标签」读到的能力位多半是 null
+   * （按旧引擎语义双开），而视图挂载后读到的是 true（单开）。两次参数
+   * 不同 → 引擎 411「会话已存在且打开参数不同」→ 文本编辑视图加载失败。
+   * 形状记在标签上（edit.singleSide），视图只跟随标签，不得二次读能力位。
+   */
+  it('打开形状跟随标签记录：能力位中途变化也不改参数（411 回归）', async () => {
+    // 标签记录为双开（开标签时能力位为 null 的旧引擎语义）
+    seedTab(editTab({ singleSide: false }));
+    // 此刻能力位已协商完（新引擎语义，textOpenOne=true）
+    mockCaps.mockReturnValue(caps({ textOpenOne: true }));
+    render(<TextEditView tab={editTab({ singleSide: false })} />);
+    await waitFor(() => expect(mockOpenText).toHaveBeenCalled());
+    expect(mockOpenText.mock.calls[0][0]).toMatchObject({
+      left: '/tmp/a.txt',
+      right: '/tmp/a.txt',
+    });
+    expect(mockTrack).toHaveBeenCalledWith(SID, 'text', {
       left: '/tmp/a.txt',
       right: '/tmp/a.txt',
     });

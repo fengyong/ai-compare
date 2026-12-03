@@ -835,3 +835,22 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
 - **真机实测**：原生菜单 11 项齐备（Apple/ai-compare/会话/文件/编辑/操作/搜索/视图/工具/窗口/帮助）；WebView 内**无第二套菜单**；「退出 ai-compare」点击后应用与引擎进程均消失、无孤儿进程。
 - **已知边界（如实登记）**：签名仍为 ad-hoc（无公证）；打包脚本仅 macOS；**单独 `cargo build --release` 不会重新嵌入前端产物**（cargo 不跟踪 `ui/dist`），必须走 `scripts/build-app.sh` / `pnpm tauri build`；`pnpm format:check` 仍有 7 个既有文件不合规（与本轮无关，未顺手格式化以免夹带无关 diff）。
 - 详细计划与验收表：`docs/BC-VISUAL-MENU-PLAN-2026-12-02.md`。
+
+## 命令表逐项审计（2026-12-03，用户复测「不少按钮没完成功能开发验证」）
+
+- **范围**：`ui/src/shell/commands.ts` 注册的 **50** 条命令，逐条核查「实现是否真实、是否可达、是否被验证」。
+- **方法（三层，均留可复跑脚本）**：
+  - 静态：`ui/scripts/audit-commands.mjs`（解析命令表，比对 `native_menu.rs` 的 id、快捷键表、测试覆盖）；
+  - 运行时（UI）：`ui/scripts/probe-commands.mjs`（浏览器 + mock 引擎 + Playwright 驱动**真实 UI**，按 commandRegistry 触发 Web 菜单并比对前后状态快照）；
+  - 运行时（真机）：`ui/scripts/verify-edit-open.sh`、`ui/scripts/native-menu-audit.sh`（macOS AX 驱动 + 截图取证）。
+- **静态结论**：50 条命令实现函数全部真实存在（无空壳）；原生菜单覆盖 37 条、缺 13 条；测试覆盖——执行级仅 4 条、引用级 25 条、**完全无测试 21 条**。
+- **本轮修掉的真实缺陷**（均有运行时证据）：
+  1. **文本编辑视图在真机上打不开**（最严重）—— 冷启动后首个引擎动作若是「文本编辑」，视图一片空白，只剩 `打开文件失败：会话已存在且打开参数不同: text-1-xxxx`。根因是**竞态**：引擎首个 RPC 才惰性连接，能力位在 `openEditTab` 发 RPC 前还是 `null`（按旧引擎语义双开 `{left,right}`），视图挂载后读到 `textOpenOne:true`（单开 `{left}`），同一句柄两次打开参数不同 → 引擎 411。已用临时打点抓到两次真实 RPC 参数、并用真实引擎二进制复现 411；对照实验（先做文本比较让引擎连上再开编辑）视图完全正常，确证是竞态。修复：打开形状记在标签 `EditTabData.singleSide` 上，视图只跟随标签不再二次读能力位；`openEditTab` 改用新的 `getEngineCapabilitiesReady()`（等 initialize 完成再读能力位）。
+  2. **引擎遇多字节路径直接 panic** —— `engine/ai-vfs/src/route.rs` 的 `scheme_of()` 用字节下标切前缀 `s[..p.len()]`，切点落在多字节字符中间即 panic（实测 `end byte index 6 is not a char boundary; it is inside '索'`，最小触发路径 `/Us 索`），整条 RPC 以 `-32603 handler panic` 收场。已改为字节切片比较并补回归测试。
+  3. **「新建标签页」不新建** —— `app.newTab`（⌘T）此前只**激活已存在的主页标签**，已有主页时表现为无动作、没有主页时彻底静默。已新增 `addHomeTab()` 真正追加主页标签；真机验证标签栏出现两个「主页」。
+  4. **macOS 原生菜单缺 13 条命令入口** —— 书签组、编辑视图的自动换行/查找、差异文件复制、关闭标签页等在菜单栏里完全没有入口（macOS 上 Web 菜单不渲染）。已补 9 条（另 4 条与已有「文件 → 保存文件/另存文件为」等价不重复列），原生菜单 37 → **46** 项，真机枚举确认齐备且 enabled 门控正确。
+- **其余 46 条命令实测有效**：逐条触发均观测到明确副作用（标签增删、标题互换、对话框开合、面板开关、书签计数、滚动定位、复制确认、剪贴板面板、工具栏布局等）；未观测到副作用的 4 条经查为**前置条件未满足或设计如此**（如 `app.quit` 浏览器无退出处理器、`session.lock` 需命名会话、书签跳转需多书签、多窗口合并需两窗口），已逐条列在计划文档。
+- **门禁**：UI **902/0**（90 文件，含新增 `commandBehavior.test.ts` 4 项）、`pnpm lint` 干净、`pnpm build` 通过；Rust `cargo test --workspace` 全绿（ai-vfs 82 项含新增 `scheme_of_handles_multibyte_paths`）；Tauri 壳 `cargo build --release` 通过。
+- **真机实测**：重打包重装并签名通过；冷启动首个动作 = 文本编辑 → 视图正常渲染（README.md / UTF-8 / 3 行 / 工具栏齐备），**无 411、无 panic**；原生菜单 46 项齐备；「新建标签页」点击后标签栏出现两个主页标签。
+- **遗留（如实登记）**：「关于/需求与文档」仍是状态栏提示而非对话框；视图未注册时 `activeXView()?.method()` 静默无反应；50 条命令的测试覆盖仍偏低（本轮只补 2 条回归 + 4 条新用例），全面补测未做。
+- 详细结论表与验收记录：`docs/BC-VISUAL-MENU-PLAN-2026-12-02.md` 的「命令表逐项审计」章节。

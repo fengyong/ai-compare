@@ -90,26 +90,60 @@ pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, Nat
     let text_next = item(app, &mut items, "text.nextDiff", "下一个差异部分", None)?;
     let folder_prev = item(app, &mut items, "folder.prevDiff", "上一个差异", None)?;
     let folder_next = item(app, &mut items, "folder.nextDiff", "下一个差异", None)?;
+    // 书签组（FR-TXT-023）：此前这些命令只有 Web 菜单与快捷键入口，
+    // macOS 原生菜单里完全没有入口——菜单栏是 macOS 用户的唯一可见入口。
+    let bm_toggle = item(app, &mut items, "text.toggleBookmark", "切换书签", Some("CmdOrCtrl+F2"))?;
+    let bm_next = item(app, &mut items, "text.nextBookmark", "转到下一个书签", Some("F2"))?;
+    let bm_prev = item(app, &mut items, "text.prevBookmark", "转到上一个书签", Some("Shift+F2"))?;
+    let bm_clear = item(app, &mut items, "text.clearBookmarks", "清除书签", None)?;
     let prev_file = item(app, &mut items, "search.prevDiffFile", "上一个差异文件", Some("CmdOrCtrl+Alt+Up"))?;
     let next_file = item(app, &mut items, "search.nextDiffFile", "下一个差异文件", Some("CmdOrCtrl+Alt+Down"))?;
+    let copy_right_next = item(
+        app,
+        &mut items,
+        "search.copyToRightNext",
+        "复制文件到右侧并打开下一个差异",
+        None,
+    )?;
+    let copy_left_next = item(
+        app,
+        &mut items,
+        "search.copyToLeftNext",
+        "复制文件到左侧并打开下一个差异",
+        None,
+    )?;
+    // 文本编辑的查找替换：编辑视图自身不绑 Cmd+F，此前只靠壳级快捷键引擎；
+    // 非编辑标签下该项被置灰 → macOS 不消费 Cmd+F，文本比较视图的查找不受影响。
+    let edit_find = item(app, &mut items, "edit.find", "查找替换（文本编辑）", Some("CmdOrCtrl+F"))?;
     let search_menu = SubmenuBuilder::new(app, "搜索")
         .item(&text_prev)
         .item(&text_next)
         .item(&folder_prev)
         .item(&folder_next)
         .separator()
+        .item(&bm_toggle)
+        .item(&bm_next)
+        .item(&bm_prev)
+        .item(&bm_clear)
+        .separator()
         .item(&prev_file)
         .item(&next_file)
+        .item(&copy_right_next)
+        .item(&copy_left_next)
+        .separator()
+        .item(&edit_find)
         .build()
         .map_err(|e| e.to_string())?;
 
     let wrap = item(app, &mut items, "text.toggleWrap", "自动换行", None)?;
     let details = item(app, &mut items, "text.toggleDetails", "显示/隐藏行详细信息", None)?;
+    let edit_wrap = item(app, &mut items, "edit.toggleWrap", "自动换行（文本编辑）", None)?;
     let session_panel = item(app, &mut items, "app.showSessionPanel", "显示/隐藏会话管理", Some("F9"))?;
     let toolbar = item(app, &mut items, "app.toolbarLayout", "切换工具栏布局", None)?;
     let view_menu = SubmenuBuilder::new(app, "视图")
         .item(&wrap)
         .item(&details)
+        .item(&edit_wrap)
         .separator()
         .item(&session_panel)
         .item(&toolbar)
@@ -126,12 +160,15 @@ pub fn build_native_menu(app: &AppHandle) -> Result<(tauri::menu::Menu<Wry>, Nat
 
     let next_tab = item(app, &mut items, "tab.next", "下一个标签页", Some("CmdOrCtrl+PageDown"))?;
     let prev_tab = item(app, &mut items, "tab.prev", "上一个标签页", Some("CmdOrCtrl+PageUp"))?;
+    // 关闭标签页：此前只有 Web 菜单/快捷键入口，macOS 原生菜单里没有。
+    let close_tab = item(app, &mut items, "app.closeTab", "关闭标签页", Some("CmdOrCtrl+W"))?;
     let merge = item(app, &mut items, "window.mergeAll", "合并所有窗口", Some("CmdOrCtrl+Alt+M"))?;
     let detach = item(app, &mut items, "window.detachTab", "移动标签页到新窗口", Some("CmdOrCtrl+Alt+N"))?;
     let window_menu = SubmenuBuilder::new(app, "窗口")
         .item(&next_tab)
         .item(&prev_tab)
         .separator()
+        .item(&close_tab)
         .item(&merge)
         .item(&detach)
         .build()
