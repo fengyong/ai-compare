@@ -199,7 +199,7 @@ fn unicode_lines_and_inline() {
     assert_eq!(out.summary.equal_lines, 1);
     assert_patch_roundtrip(a, b);
 
-    // CJK 词级差异：无空白整行为一个词，Replace 覆盖整词（Unicode scalar 计）
+    // CJK 词级差异：CJK 非 ASCII 字符按单字符成 token，Replace 只覆盖不同的那个字
     let r = crate::inline_diff_line(
         "中文第一行",
         "中文第二行",
@@ -210,8 +210,8 @@ fn unicode_lines_and_inline() {
         .iter()
         .find(|s| s.kind == crate::InlineSpanKind::Replace)
         .unwrap();
-    assert_eq!(rep.left, Some(crate::CharSpan { start: 0, end: 5 }));
-    assert_eq!(rep.right, Some(crate::CharSpan { start: 0, end: 5 }));
+    assert_eq!(rep.left, Some(crate::CharSpan { start: 3, end: 4 }));
+    assert_eq!(rep.right, Some(crate::CharSpan { start: 3, end: 4 }));
 }
 
 #[test]

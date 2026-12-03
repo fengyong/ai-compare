@@ -5,6 +5,11 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
+/** macOS 桌面壳使用系统原生菜单；浏览器与非 macOS 保留 Web 菜单。 */
+export function isMacTauriRuntime(): boolean {
+  return isTauriRuntime() && typeof navigator !== 'undefined' && /mac/i.test(navigator.platform);
+}
+
 /** 取路径基名（兼容 / 与 \），用于标签页标题 */
 export function basename(p: string): string {
   const norm = p.replace(/[\\/]+$/, '');

@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { AlignedRow } from './alignment';
 import { OVERVIEW_COLORS, buildOverviewSegments, rowAtFraction, type Importance } from './overview';
 import type { FoldRange } from './folding';
+import { resolveCssColor } from '../../lib/cssColor';
 
 /**
  * 概览条（FR-TXT-030 / docs/03 §3.4.3 缩略图总览条）：
@@ -54,10 +55,13 @@ export function OverviewBar({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, cssW, cssH);
 
+      // canvas 不解析 var(--x)（赋值会被静默忽略，色带会整条变黑），必须先取计算值
+      const color = (v: string): string => resolveCssColor(v, canvas);
+
       const total = rows.length;
       const scale = total > 0 ? cssH / total : 0;
       // 底色
-      ctx.fillStyle = 'var(--aic-editor-bg)';
+      ctx.fillStyle = color('var(--aic-editor-bg)');
       ctx.fillRect(0, 0, cssW, cssH);
 
       if (total > 0) {
@@ -65,7 +69,7 @@ export function OverviewBar({
         for (const seg of segs) {
           const y = seg.startRow * scale;
           const h = Math.max(1, seg.rows * scale);
-          ctx.fillStyle = OVERVIEW_COLORS[seg.color];
+          ctx.fillStyle = color(OVERVIEW_COLORS[seg.color]);
           ctx.fillRect(2, y, cssW - 4, h);
         }
         // 折叠区覆盖（暗色斜纹示意"此处隐藏了等值区"）
@@ -81,19 +85,19 @@ export function OverviewBar({
       if (currentRange && total > 0) {
         const y = currentRange.fromRow * scale;
         const h = Math.max(2, (currentRange.toRow - currentRange.fromRow + 1) * scale);
-        ctx.strokeStyle = 'var(--aic-accent)';
+        ctx.strokeStyle = color('var(--aic-accent)');
         ctx.lineWidth = 1.5;
         ctx.strokeRect(1, y - 0.5, cssW - 2, h + 1);
       }
 
-      // 视口矩形
+      // 视口矩形（改用强调色，浅色/深色主题都可见）
       if (viewport && total > 0) {
         const top = Math.max(0, viewport.topRow) * scale;
         const bottom = Math.min(total, viewport.bottomRow + 1) * scale;
         const h = Math.max(6, bottom - top);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+        ctx.fillStyle = color('var(--aic-accent-soft)');
         ctx.fillRect(0, top, cssW, h);
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.strokeStyle = color('var(--aic-accent)');
         ctx.lineWidth = 1;
         ctx.strokeRect(0.5, top + 0.5, cssW - 1, Math.max(5, h - 1));
       }
@@ -119,7 +123,7 @@ export function OverviewBar({
       onMouseMove={(ev) => {
         if (ev.buttons & 1) jumpFromEvent(ev);
       }}
-      title="概览条：色带=差异行（红=重要/蓝=不重要/暗=被折叠），白框=当前视口；点击跳转"
+      title="概览条：色带=差异行（红=重要/蓝=不重要/暗=被折叠），蓝框=当前视口；点击跳转"
     >
       <canvas ref={canvasRef} />
     </div>

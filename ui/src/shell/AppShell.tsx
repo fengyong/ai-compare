@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { activeWindowSelector, useShell } from './store';
 import { TabBar } from './TabBar';
-import { MenuBar } from './MenuBar';
+import { MenuBar, buildCommandContext } from './MenuBar';
 import { ToolBar } from './ToolBar';
 import { CloseGuardDialog, ConfirmDialog, PromptDialog, SaveAsDialog } from './Dialogs';
 import { SettingsDialog } from './settings/SettingsDialog';
@@ -31,6 +31,8 @@ import { setNoticeSink, createViewCtx } from './viewRegistry';
 import { attachNativeExitGuard } from './nativeExit';
 import { commandRegistry } from './commands';
 import { createShortcutEngine, type ShortcutEngine } from './shortcutEngine';
+import { commandEnabled, runCommandSafely } from './menuModel';
+import { isMacTauriRuntime } from '../lib/env';
 import { S } from '../strings';
 
 /**
@@ -94,6 +96,50 @@ export function AppShell() {
       unsubResync();
     };
   }, [rebindSession]);
+
+  // ---- macOS 原生菜单：事件转发到现有命令注册表 ----
+  useEffect(() => {
+    if (!isMacTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<string>('native-menu-event', ({ payload }) => {
+          const def = commandRegistry.get(payload);
+          if (!def) return;
+          const ctx = buildCommandContext();
+          if (def.when && !def.when(ctx)) return;
+          void runCommandSafely(def, ctx, useShell.getState().setNotice);
+        }),
+      )
+      .then((off) => {
+        if (disposed) off();
+        else unlisten = off;
+      })
+      .catch((err) => {
+        // 注册失败必须可见：否则原生菜单点了毫无反应且无任何线索
+        useShell
+          .getState()
+          .setNotice(`原生菜单监听注册失败：${err instanceof Error ? err.message : String(err)}`);
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // ---- 原生菜单随活动标签更新启用/禁用状态 ----
+  useEffect(() => {
+    if (!isMacTauriRuntime()) return;
+    const ctx = buildCommandContext();
+    const enabled = commandRegistry
+      .list()
+      .filter((def) => commandEnabled(def, ctx))
+      .map((def) => def.id);
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke('native_menu_set_enabled', { enabled }))
+      .catch((err) => console.warn('更新原生菜单状态失败', err));
+  }, [windows, activeWindowId]);
 
   // ---- notice 出口 + 快捷键引擎挂载 ----
   useEffect(() => {

@@ -14,9 +14,12 @@ export function attachNativeExitGuard(): () => void {
   let unlisten: (() => void) | null = null;
 
   const destroy = () => {
-    void import('@tauri-apps/api/window').then(({ getCurrentWindow }) =>
-      getCurrentWindow().destroy(),
-    );
+    void import('@tauri-apps/api/window')
+      .then(async ({ getCurrentWindow }) => {
+        const w = getCurrentWindow();
+        await w.destroy();
+      })
+      .catch(() => undefined);
   };
   useShell.getState().setExitHandler(destroy);
 

@@ -1,7 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主窗口：引擎 stdio 透传依赖事件订阅（engine-stdout/stderr/exit）",
+  "description": "主窗口：引擎 stdio 透传依赖事件订阅（engine-stdout/stderr/exit）；关闭守卫与「退出」菜单需要窗口销毁/关闭权限",
   "windows": ["main"],
-  "permissions": ["core:event:default"]
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-destroy",
+    "core:window:allow-close"
+  ]
 }

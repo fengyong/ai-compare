@@ -1,7 +1,55 @@
-/* ai-compare 全局样式（暗色优先；颜色全部来自 palette.ts 注入的 --aic-* 变量） */
+/* ai-compare 全局样式（默认 BC 浅色原生风格；颜色来自 palette.ts 的 --aic-* 变量） */
 
 * {
   box-sizing: border-box;
+}
+
+:root {
+  color-scheme: light;
+  --aic-bg: #ffffff;
+  --aic-bg-panel: #f5f5f7;
+  --aic-bg-raised: #e9e9ec;
+  --aic-border: #c8c8cc;
+  --aic-text: #1d1d1f;
+  --aic-text-dim: #6e6e73;
+  --aic-accent: #0a84ff;
+  --aic-accent-soft: rgba(10, 132, 255, 0.12);
+  --aic-danger: #ff3b30;
+  --aic-st-same: #1d1d1f;
+  --aic-st-older: #8e8e93;
+  --aic-st-orphan: #af52de;
+  --aic-st-diff: #ff3b30;
+  --aic-st-filtered: #30b0c7;
+  --aic-st-unscanned: #ff9f0a;
+  --aic-st-error: #ff3b30;
+  --aic-rowbg-diff: rgba(255, 59, 48, 0.13);
+  --aic-rowbg-unimportant: rgba(10, 132, 255, 0.1);
+  --aic-rowbg-absent: #f2f2f4;
+  --aic-editor-bg: #ffffff;
+  --aic-editor-text: #1d1d1f;
+  --aic-inline-mark: rgba(255, 59, 48, 0.28);
+  --aic-gutter-important: #ff3b30;
+  --aic-gutter-unimportant: #0a84ff;
+  --aic-gutter-absent: #c7c7cc;
+  --aic-overview-equal: rgba(0, 0, 0, 0.14);
+  --aic-overview-diff: #ff3b30;
+  --aic-overview-unimportant: #0a84ff;
+  --aic-overview-absent: #d1d1d6;
+  /* 兼容旧组件变量名，避免表格/合并视图回退到深色硬编码 */
+  --bg: var(--aic-bg);
+  --bg-header: var(--aic-bg-panel);
+  --bg-panel: var(--aic-bg-panel);
+  --fg: var(--aic-text);
+  --fg-dim: var(--aic-text-dim);
+  --border: var(--aic-border);
+  --row-border: var(--aic-border);
+  --editor-bg: var(--aic-editor-bg);
+  --editor-text: var(--aic-editor-text);
+  --accent: var(--aic-accent);
+  --accent-soft: var(--aic-accent-soft);
+  --danger: var(--aic-danger);
+  --info: var(--aic-accent);
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
 }
 
 html,
@@ -24,14 +72,18 @@ body {
 button {
   font: inherit;
   color: inherit;
-  background: var(--aic-bg-raised);
+  background: #ffffff;
   border: 1px solid var(--aic-border);
-  border-radius: 4px;
-  padding: 4px 12px;
+  border-radius: 5px;
+  padding: 3px 10px;
   cursor: pointer;
 }
 button:hover:not(:disabled) {
-  border-color: var(--aic-accent);
+  background: var(--aic-bg-panel);
+  border-color: #b0b0b5;
+}
+button:active:not(:disabled) {
+  background: var(--aic-bg-raised);
 }
 button:disabled {
   opacity: 0.45;
@@ -41,6 +93,30 @@ button.primary {
   background: var(--aic-accent);
   border-color: var(--aic-accent);
   color: #fff;
+}
+/*
+ * 全局 hover/active 规则（button:hover:not(:disabled)，特异性 0,2,1）比
+ * button.primary（0,1,1）更高，会把主按钮的蓝底换成浅灰底，而白字仍然保留
+ * —— 悬停时「开始比较/应用/确定」变成浅底白字，完全看不清。这里用同等
+ * 特异性把蓝底带回来，只用 brightness 做轻微深浅区分（跟随主题强调色）。
+ */
+button.primary:hover:not(:disabled) {
+  background: var(--aic-accent);
+  border-color: var(--aic-accent);
+  color: #fff;
+  filter: brightness(0.92);
+}
+button.primary:active:not(:disabled) {
+  background: var(--aic-accent);
+  border-color: var(--aic-accent);
+  color: #fff;
+  filter: brightness(0.84);
+}
+button.primary:disabled {
+  background: var(--aic-accent);
+  border-color: var(--aic-accent);
+  color: #fff;
+  opacity: 0.45;
 }
 
 input {
@@ -176,7 +252,7 @@ input:focus {
 }
 .aic-engine-dot.degraded,
 .aic-engine-dot.connecting {
-  background: var(--aic-status-unscanned);
+  background: var(--aic-st-unscanned);
 }
 
 /* ---------------- 主页 ---------------- */
@@ -294,7 +370,7 @@ input:focus {
   display: flex;
   align-items: center;
   gap: 8px;
-  color: var(--aic-status-unscanned);
+  color: var(--aic-st-unscanned);
   font-size: 12px;
 }
 .aic-progress .bar {
@@ -307,7 +383,7 @@ input:focus {
 .aic-progress .bar i {
   display: block;
   height: 100%;
-  background: var(--aic-status-unscanned);
+  background: var(--aic-st-unscanned);
 }
 
 /* 目录表：BC 双窗格 + 中央 gutter（FR-DIR-001/003/020） */
@@ -588,7 +664,7 @@ input:focus {
   color: var(--aic-danger);
 }
 .aic-ops-detail .st-skipped {
-  color: var(--aic-status-unscanned);
+  color: var(--aic-st-unscanned);
 }
 
 /* P6：计划预览 / 确认对话框 */
@@ -702,20 +778,29 @@ input:focus {
   border-bottom: 1px solid var(--aic-border);
   background: var(--aic-bg-panel);
   flex: none;
+  /* 按钮多时横向滚动，而不是把标签压成竖排（中文逐字换行） */
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.aic-text-toolbar > * {
+  flex: none;
 }
 .aic-text-toolbar .fname {
   font-family: ui-monospace, Menlo, Consolas, monospace;
   font-size: 12px;
+  white-space: nowrap;
 }
 .aic-text-toolbar .meta {
   color: var(--aic-text-dim);
   font-size: 12px;
+  white-space: nowrap;
 }
 .aic-text-toolbar .meta.warn {
-  color: var(--aic-status-unscanned);
+  color: var(--aic-st-unscanned);
 }
 .aic-text-toolbar .nav {
   color: var(--aic-text);
+  white-space: nowrap;
 }
 .aic-text-panes {
   flex: 1;
@@ -796,7 +881,7 @@ input:focus {
 }
 .cm-aic-find-current {
   background: rgba(229, 192, 123, 0.55);
-  outline: 1px solid var(--aic-status-unscanned);
+  outline: 1px solid var(--aic-st-unscanned);
   border-radius: 2px;
 }
 .cm-aic-status-gutter {
@@ -1038,11 +1123,15 @@ input:focus {
   border: 1px solid var(--aic-border);
   border-radius: 10px;
   box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
+  width: min(480px, 90vw);
   min-width: 420px;
   max-width: 900px;
   max-height: 80vh;
   overflow: auto;
   padding: 18px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 .aic-modal .close {
   background: none;
@@ -1081,8 +1170,11 @@ input:focus {
 
 /* ---------------- 设置对话框 ---------------- */
 
-.aic-settings {
-  width: 860px;
+/* 设置对话框：三栏（导航 / 表单 / 预览），宽度必须容得下三栏，
+   否则表单栏会被 flex 压成几十像素、内容溢出压到预览栏上。 */
+.aic-modal.aic-settings {
+  width: min(960px, 94vw);
+  max-width: 94vw;
 }
 .aic-settings-head {
   display: flex;
@@ -1102,12 +1194,15 @@ input:focus {
   display: flex;
   gap: 18px;
   align-items: stretch;
+  min-width: 0;
 }
 .aic-settings-nav {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  min-width: 130px;
+  flex: none;
+  width: 132px;
+  min-width: 132px;
 }
 .aic-settings-nav button {
   text-align: left;
@@ -1122,8 +1217,10 @@ input:focus {
   color: var(--aic-text);
 }
 .aic-settings-form {
-  flex: 1;
-  min-width: 0;
+  flex: 1 1 auto;
+  /* 关键：min-width:0 会让这一栏被压到 0；给出可用的下限，宽度不够时
+     整条 body 横向滚动，而不是把标签挤成竖排并压到预览栏上。 */
+  min-width: 340px;
 }
 .aic-schema-form {
   display: flex;
@@ -1134,16 +1231,20 @@ input:focus {
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
 }
 .aic-field label {
-  width: 200px;
-  flex: none;
+  /* 标签可收缩并正常换行；固定 200px + flex:none 会在窄栏里溢出 */
+  flex: 0 1 210px;
+  min-width: 0;
   color: var(--aic-text-dim);
+  line-height: 1.45;
 }
 .aic-field select,
 .aic-field input[type='number'],
 .aic-field input[type='text'] {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
   max-width: 280px;
 }
 .aic-settings-scope {
@@ -1220,7 +1321,7 @@ input:focus {
 
 .aic-banner.warn {
   background: rgba(229, 192, 123, 0.12);
-  border-bottom-color: var(--aic-status-unscanned);
+  border-bottom-color: var(--aic-st-unscanned);
 }
 
 /* 标签页扩展：固定/命名会话/脏标记 */
@@ -1238,14 +1339,14 @@ input:focus {
   background: var(--aic-accent);
 }
 .aic-tab .dirty-dot {
-  background: var(--aic-status-unscanned);
+  background: var(--aic-st-unscanned);
 }
 .aic-tab.drop-target {
   border-left: 2px solid var(--aic-accent);
 }
 
 .aic-statusbar .aic-notice {
-  color: var(--aic-status-unscanned);
+  color: var(--aic-st-unscanned);
   max-width: 60%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1267,7 +1368,7 @@ input:focus {
   opacity: 0.4;
 }
 .aic-dirty-chip {
-  color: var(--aic-status-unscanned);
+  color: var(--aic-st-unscanned);
   font-size: 10px;
 }
 .aic-mini-select {
@@ -1874,26 +1975,10 @@ input:focus {
   color: var(--aic-st-diff);
 }
 
-/* 占位对话框（文本合并 P10 占位等） */
-.aic-modal-mask {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.4);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 60;
-}
-.aic-modal {
-  width: min(480px, 90vw);
-  background: var(--aic-bg-panel);
-  border: 1px solid var(--aic-border);
-  border-radius: 8px;
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
+/* 占位对话框（文本合并 P10 占位等）——
+   原先这里另起了一套 .aic-modal-mask / .aic-modal 定义（同特异性、位置更靠后），
+   把上面通用弹层的宽度/遮罩/z-index 全部覆盖掉，导致设置对话框被压成 480px、
+   表单栏挤成 50px 宽而内容溢出。现已合并为上面唯一的一套定义。 */
 .aic-modal-title {
   font-weight: 700;
 }
@@ -1955,7 +2040,7 @@ input:focus {
   justify-content: flex-start;
   align-items: flex-start;
   padding: 8px;
-  background: #1a1a1a;
+  background: var(--aic-bg-panel);
 }
 .aic-picture-pane {
   position: relative;
@@ -2015,100 +2100,113 @@ input:focus {
   align-items: stretch;
   gap: 0;
   flex-shrink: 0;
-  border-bottom: 1px solid var(--border, #333);
-  background: var(--bg-header, #252526);
-  font-size: 12px;
+  min-height: 25px;
+  border-bottom: 1px solid var(--aic-border);
+  background: var(--aic-bg-panel);
+  font-size: 13px;
 }
 .aic-menu {
   position: relative;
 }
 .aic-menu-title {
-  padding: 3px 10px;
+  padding: 3px 9px;
   border: 0;
+  border-radius: 0;
   background: transparent;
-  color: var(--fg, #ddd);
-  font-size: 12px;
-  cursor: pointer;
+  color: var(--aic-text);
+  font-size: 13px;
+  cursor: default;
 }
 .aic-menu-title:hover,
 .aic-menu-title.open {
-  background: var(--accent-soft, rgba(91, 140, 255, 0.16));
+  background: var(--aic-accent);
+  color: #ffffff;
 }
 .aic-menu-dropdown {
   position: absolute;
   top: 100%;
   left: 0;
   z-index: 80;
-  min-width: 220px;
+  min-width: 240px;
   max-height: 70vh;
   overflow: auto;
-  padding: 4px 0;
-  background: var(--bg-panel, #23262b);
-  border: 1px solid var(--border, #333);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  padding: 4px;
+  background: rgba(250, 250, 252, 0.98);
+  border: 1px solid #b8b8bd;
+  border-radius: 6px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
 }
 .aic-menu-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 24px;
   width: 100%;
-  padding: 3px 12px;
+  padding: 4px 10px;
   border: 0;
+  border-radius: 4px;
   background: transparent;
-  color: var(--fg, #ddd);
-  font-size: 12px;
+  color: var(--aic-text);
+  font-size: 13px;
   text-align: left;
-  cursor: pointer;
+  cursor: default;
 }
 .aic-menu-separator {
   height: 1px;
   margin: 4px 6px;
-  background: var(--border, #333);
+  background: var(--aic-border);
 }
 .aic-menu-item:hover:not(:disabled) {
-  background: var(--accent-soft, rgba(91, 140, 255, 0.16));
+  background: var(--aic-accent);
+  color: #ffffff;
 }
 .aic-menu-item:disabled {
-  color: var(--fg-dim, #777);
+  color: var(--aic-text-dim);
   cursor: default;
 }
 .aic-menu-keys {
-  color: var(--fg-dim, #999);
-  font-size: 11px;
+  color: var(--aic-text-dim);
+  font-size: 12px;
   white-space: nowrap;
+}
+.aic-menu-item:hover .aic-menu-keys {
+  color: rgba(255, 255, 255, 0.8);
 }
 .aic-menu-empty {
   display: block;
   padding: 4px 12px;
-  color: var(--fg-dim, #777);
-  font-size: 11px;
+  color: var(--aic-text-dim);
+  font-size: 12px;
 }
-.aic-menubar-spacer {
-  flex: 1;
-}
+.aic-menubar-spacer,
 .aic-menubar-hint {
-  align-self: center;
-  padding: 0 10px;
-  color: var(--fg-dim, #777);
-  font-size: 11px;
+  display: none;
 }
 .aic-toolbar {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
+  min-height: 30px;
   padding: 3px 8px;
-  border-bottom: 1px solid var(--border, #333);
-  background: var(--bg-panel, #23262b);
+  border-bottom: 1px solid var(--aic-border);
+  background: var(--aic-bg-panel);
 }
 .aic-toolbar button {
-  padding: 2px 8px;
-  font-size: 11px;
+  min-width: 26px;
+  padding: 2px 6px;
+  border-color: transparent;
+  background: transparent;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.aic-toolbar button:hover:not(:disabled) {
+  border-color: var(--aic-border);
+  background: var(--aic-bg-raised);
 }
 .aic-toolbar.compact button {
-  min-width: 24px;
-  padding: 2px 4px;
+  min-width: 26px;
+  padding: 2px 5px;
 }
 
 /* ---- P14：表格比较视图 ---- */
@@ -2772,7 +2870,7 @@ input:focus {
   font-size: 12px;
 }
 .aic-edit-error {
-  color: var(--aic-status-unscanned);
+  color: var(--aic-st-unscanned);
   border-bottom: 1px solid var(--aic-border);
 }
 .aic-edit-status {
@@ -2787,7 +2885,7 @@ input:focus {
   flex: none;
 }
 .aic-edit-error-inline {
-  color: var(--aic-status-unscanned);
+  color: var(--aic-st-unscanned);
 }
 .aic-edit-find {
   border-bottom: 1px solid var(--aic-border);

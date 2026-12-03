@@ -410,7 +410,7 @@ export const createUiSlice: StateCreator<
   closeReportDialog() {
     set({ reportDialog: null });
   },
-  toolbarLayout: 'large',
+  toolbarLayout: 'compact',
   cycleToolbarLayout() {
     set({ toolbarLayout: nextToolbarLayout(get().toolbarLayout) });
   },

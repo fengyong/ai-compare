@@ -815,3 +815,23 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
 - 安装：`/Applications/ai-compare.app`；`codesign --verify --strict` 通过；随包引擎 `initialize → shutdown` 冒烟通过；应用与引擎进程已启动。
 - 详细报告：`docs/REVIEW-2026-12-02.md`。
 - 后续断点：设置 > 命令页与快捷键持久化、会话重载/重比较/父文件夹、表格/Hex/图片底栏、原生 macOS 菜单、公证与自动更新。
+
+## BC 视觉与原生菜单修正（2026-12-02 → 2026-12-03，已完成）
+
+- 用户反馈：色调与 BC 不一致、菜单凌乱。已确认不是 Swift/Tauri 语言差异导致，主因是默认深色自定义配色与 Web 仿菜单。
+- 计划与断点见 `docs/BC-VISUAL-MENU-PLAN-2026-12-02.md`（已更新为完成态）。
+- **已交付**：BC 浅色 token 与默认主题、CSS 浅色默认变量、CodeMirror 浅色主题、Tauri 原生菜单（10 个子菜单）、原生菜单事件转发与启用状态同步、macOS 隐藏 Web 仿菜单、Web 菜单按当前视图过滤禁用项、工具栏默认 compact 并收敛收藏项。
+- **本轮修掉的真实缺陷**（均有运行时证据，非推测）：
+  1. **应用无法关闭** —— `capabilities/default.json` 只声明 `core:event:default`，Tauri v2 ACL 拦截 `plugin:window|destroy`，「退出 ai-compare」与原生关闭按钮都被堵死。已补 `core:window:allow-destroy` / `core:window:allow-close`。
+  2. **概览条一直是纯黑** —— canvas 的 `fillStyle`/`strokeStyle` 不解析 CSS 变量（实测赋值被静默忽略），`OverviewBar.tsx` 直接写 `var(--aic-editor-bg)` 导致整条色带渲染成黑色。新增 `ui/src/lib/cssColor.ts` 的 `resolveCssColor()`，像素采样验证红/蓝/白/折叠暗区均正确。
+  3. **「未扫描」橙色状态色从未生效** —— CSS 用 `--aic-status-unscanned`，palette 设的是 `--aic-st-unscanned`，12 处引用全部落空。
+  4. **合并视图与报告预览一直深色** —— `:root` 兼容映射漏了 `--editor-bg`，回退到硬编码 `#1e2126`。
+  5. **主按钮悬停文字变白不可读** —— 全局 `button:hover:not(:disabled)` 特异性高于 `button.primary`，把蓝底换成浅灰底而保留白字，影响全站 10+ 处主按钮。已补同等特异性规则并全量排查同类问题。
+  6. **设置对话框错乱** —— `.aic-modal` 在 CSS 里有两套定义，后一套把通用规则覆盖，设置弹层被压成 480px、表单栏被 flex 压到 50px（内容 492px）导致标签竖排并溢出到预览栏。已合并为唯一一套定义并给表单栏下限宽度。
+  7. **目录比较左右路径文字互相压叠** —— `BasePathBar` 路径段按钮缺省略号截断。
+  8. **行内差异粒度不对**（引擎侧）—— 引擎分词按「空白/非空白」切分，`1,` 整体成 token、`["diff"]` 整体成 token；而**前端兜底实现本来就是对的**（`/\s+|[A-Za-z0-9_]+|./g`），两者口径不一致才是差距来源。已把引擎改为与前端同口径（空白串 / ASCII 单词 / 单个标点；非 ASCII 按单字符，CJK 因此逐字定位）。
+- **门禁**：UI **896/0**（89 文件）、`pnpm lint`、`pnpm build` 通过；Rust `cargo test --workspace` 全绿（ai-core 291 项，含 2 条新增行内差异回归测试）；本轮改动文件 `prettier --check` 全过。
+- **安装**：`/Applications/ai-compare.app`（重打包重装，含本轮全部改动）；`codesign --verify --strict` 通过；随包引擎 `initialize` 返回完整能力后干净退出；**系统中只保留这一份** ai-compare.app（旧包备份已删除）。
+- **真机实测**：原生菜单 11 项齐备（Apple/ai-compare/会话/文件/编辑/操作/搜索/视图/工具/窗口/帮助）；WebView 内**无第二套菜单**；「退出 ai-compare」点击后应用与引擎进程均消失、无孤儿进程。
+- **已知边界（如实登记）**：签名仍为 ad-hoc（无公证）；打包脚本仅 macOS；**单独 `cargo build --release` 不会重新嵌入前端产物**（cargo 不跟踪 `ui/dist`），必须走 `scripts/build-app.sh` / `pnpm tauri build`；`pnpm format:check` 仍有 7 个既有文件不合规（与本轮无关，未顺手格式化以免夹带无关 diff）。
+- 详细计划与验收表：`docs/BC-VISUAL-MENU-PLAN-2026-12-02.md`。

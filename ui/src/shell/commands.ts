@@ -287,6 +287,21 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   });
 
   reg.register({
+    id: 'app.quit',
+    title: '退出 ai-compare',
+    category: '程序',
+    defaultKeys: 'Ctrl+Q',
+    run: () => useShell.getState().requestAppExit(),
+  });
+
+  reg.register({
+    id: 'app.docs',
+    title: '需求与文档',
+    category: '程序',
+    run: (ctx) => ctx.notice(S.menu.docs),
+  });
+
+  reg.register({
     id: 'app.showSessionPanel',
     title: '显示/隐藏会话管理面板',
     category: '视图',
@@ -498,6 +513,27 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
 
   // R3-04：文件落盘（FR-TXT-020）。BC 帮助未明示"保存文件"的默认键位，
   // 此处取 Ctrl+Shift+S（Ctrl+S 已被"保存会话"占用，不改既有键位语义）。
+  reg.register({
+    id: 'file.save',
+    title: '保存文件',
+    category: '文件',
+    when: (ctx) => ctx.activeTabKind === 'text' || ctx.activeTabKind === 'edit',
+    run: (ctx) => {
+      if (ctx.activeTabKind === 'edit') activeEditView()?.saveFile();
+      else activeTextView()?.saveFile();
+    },
+  });
+  reg.register({
+    id: 'file.saveAs',
+    title: '另存文件为',
+    category: '文件',
+    when: (ctx) => ctx.activeTabKind === 'text' || ctx.activeTabKind === 'edit',
+    run: (ctx) => {
+      if (ctx.activeTabKind === 'edit') activeEditView()?.saveFileAs();
+      else activeTextView()?.saveFileAs();
+    },
+  });
+
   reg.register({
     id: 'text.saveFile',
     title: '保存文件',

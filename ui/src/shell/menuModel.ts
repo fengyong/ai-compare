@@ -123,12 +123,9 @@ export const TOOLBAR_FAVORITES: readonly string[] = [
   'app.newTab',
   'session.save',
   'app.settings',
-  'app.clipboardCompare',
-  'app.clipboardHistory',
   'app.report',
   'text.toggleWrap',
-  'text.toggleBookmark',
-  'app.showSessionPanel',
+  'text.toggleDetails',
 ];
 
 export function toolbarCommands(

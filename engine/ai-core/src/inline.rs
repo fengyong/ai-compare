@@ -64,7 +64,13 @@ struct TokenSpan {
     end: u32,
 }
 
-/// 分词：Word = 空白串/非空白串交替；Char = 逐字符
+/// 分词：Word = 空白串 / 单词（ASCII 字母数字下划线）/ 单个标点；Char = 逐字符
+///
+/// 标点必须单独成 token：早期实现按「空白 / 非空白」交替切分，`1,` 会整体成为
+/// 一个 token，于是 `"version": 1,` vs `"version": 2,` 的差异区间把逗号也圈进去；
+/// `["diff"]` vs `["diff", "merge"]` 更会把 `diff` 一起标红。BC 的行内高亮粒度
+/// 是「词 + 独立标点」，前端兜底实现（ui/src/lib/inlineDiffCore.ts 的
+/// `/\s+|[A-Za-z0-9_]+|./g`）也是同一口径 —— 引擎此前与前端不一致，才是差距来源。
 fn tokenize(text: &str, level: InlineLevel) -> Vec<TokenSpan> {
     match level {
         InlineLevel::Char => (0..text.chars().count() as u32)
@@ -78,21 +84,34 @@ fn tokenize(text: &str, level: InlineLevel) -> Vec<TokenSpan> {
             let mut chars = text.chars().peekable();
             let mut idx = 0u32;
             while chars.peek().is_some() {
-                let is_ws = chars.peek().is_some_and(|c| c.is_whitespace());
                 let start = idx;
-                while let Some(&c) = chars.peek() {
-                    if c.is_whitespace() == is_ws {
+                let first = *chars.peek().expect("while 条件保证非空");
+                if first.is_whitespace() {
+                    while chars.peek().is_some_and(|c| c.is_whitespace()) {
                         chars.next();
                         idx += 1;
-                    } else {
-                        break;
                     }
+                } else if is_word_char(first) {
+                    while chars.peek().is_some_and(|c| is_word_char(*c)) {
+                        chars.next();
+                        idx += 1;
+                    }
+                } else {
+                    // 标点单独成 token
+                    chars.next();
+                    idx += 1;
                 }
                 tokens.push(TokenSpan { start, end: idx });
             }
             tokens
         }
     }
+}
+
+/// 单词字符：ASCII 字母数字与下划线（与前端正则 `[A-Za-z0-9_]+` 同口径；
+/// 非 ASCII 字符一律按单字符处理，CJK 等无空格分词的语言才能逐字定位）
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 fn char_span(tokens: &[TokenSpan], from: usize, len: usize) -> CharSpan {
@@ -371,15 +390,15 @@ mod tests {
 
     #[test]
     fn unicode_char_indices() {
-        // 词级：无空白整行为一个词，Replace 覆盖整词（Unicode scalar 计区间）
+        // 词级：标点/非 ASCII 字符单独成 token，emoji 只替换自身
         let r = inline_diff_line("a🎉b", "a🎈b", &InlineOptions::default());
         let rep = r
             .spans
             .iter()
             .find(|s| s.kind == InlineSpanKind::Replace)
             .expect("应存在 Replace");
-        assert_eq!(rep.left, Some(CharSpan { start: 0, end: 3 }));
-        assert_eq!(rep.right, Some(CharSpan { start: 0, end: 3 }));
+        assert_eq!(rep.left, Some(CharSpan { start: 1, end: 2 }));
+        assert_eq!(rep.right, Some(CharSpan { start: 1, end: 2 }));
 
         // 字符级：定位到单个字符（emoji 1 个 scalar）
         let opts = crate::options::InlineOptions {
@@ -394,6 +413,55 @@ mod tests {
             .expect("应存在 Replace");
         assert_eq!(rep.left, Some(CharSpan { start: 1, end: 2 }));
         assert_eq!(rep.right, Some(CharSpan { start: 1, end: 2 }));
+    }
+
+    #[test]
+    fn punctuation_is_separate_token() {
+        // 回归：标点必须独立成 token，否则 "1," 整体被标红
+        let r = inline_diff_line("  \"version\": 1,", "  \"version\": 2,", &InlineOptions::default());
+        let rep = r
+            .spans
+            .iter()
+            .find(|s| s.kind == InlineSpanKind::Replace)
+            .expect("应存在 Replace");
+        // 只覆盖数字本身，不含尾随逗号
+        assert_eq!(rep.left, Some(CharSpan { start: 13, end: 14 }));
+        assert_eq!(rep.right, Some(CharSpan { start: 13, end: 14 }));
+        // 尾随逗号仍是等值段
+        let last = r.spans.last().expect("应有尾段");
+        assert_eq!(last.kind, InlineSpanKind::Equal);
+        assert_eq!(last.left, Some(CharSpan { start: 14, end: 15 }));
+    }
+
+    #[test]
+    fn common_prefix_not_marked_in_list_item() {
+        // 回归：["diff"] vs ["diff", "merge"] 只应标出新增片段，
+        // 公共的 "diff" 不得被标红
+        let r = inline_diff_line(
+            "  \"features\": [\"diff\"]",
+            "  \"features\": [\"diff\", \"merge\"]",
+            &InlineOptions::default(),
+        );
+        // 两侧 diff 文本都不应落在编辑区间内
+        for s in r.spans.iter().filter(|s| s.kind != InlineSpanKind::Equal) {
+            let ltxt = s.left.map(|c| &"  \"features\": [\"diff\"]"[c.start as usize..c.end as usize]);
+            let rtxt = s.right.map(|c| &"  \"features\": [\"diff\", \"merge\"]"[c.start as usize..c.end as usize]);
+            assert!(
+                ltxt != Some("diff") && rtxt != Some("diff"),
+                "公共词 diff 不应被标为差异：{s:?}"
+            );
+        }
+        // 右侧应标出新增的 ", \"merge\"" 片段
+        let inserted: Vec<&str> = r
+            .spans
+            .iter()
+            .filter(|s| s.kind == InlineSpanKind::Insert)
+            .filter_map(|s| s.right.map(|c| &"  \"features\": [\"diff\", \"merge\"]"[c.start as usize..c.end as usize]))
+            .collect();
+        assert!(
+            inserted.iter().any(|t| t.contains("merge")),
+            "应标出右侧新增片段，实际：{inserted:?}"
+        );
     }
 
     #[test]

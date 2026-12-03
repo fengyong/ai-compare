@@ -47,6 +47,11 @@ const chipStyle: React.CSSProperties = {
   cursor: 'pointer',
   padding: '0 2px',
   font: 'inherit',
+  // 长路径段必须省略号截断：按钮默认不裁剪，文字会溢出到另一侧路径上
+  minWidth: 0,
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
 };
 const actionStyle: React.CSSProperties = {
   border: '1px solid var(--aic-border)',
@@ -127,6 +132,8 @@ export function BasePathBar({ left, right, onOpen }: BasePathBarProps) {
           alignItems: 'center',
           gap: 2,
           minWidth: 0,
+          // 两侧均分剩余宽度，各自内部省略号截断，避免长路径压到另一侧
+          flex: '1 1 0',
           overflow: 'hidden',
         }}
       >
@@ -154,11 +161,16 @@ export function BasePathBar({ left, right, onOpen }: BasePathBarProps) {
         {segs.map((seg, i) => (
           <span
             key={`${seg}-${i}`}
-            style={{ display: 'inline-flex', alignItems: 'center', minWidth: 0 }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              minWidth: 0,
+              overflow: 'hidden',
+            }}
           >
             {i > 0 && <span style={{ color: 'var(--aic-text-dim)' }}>/</span>}
             <button
-              style={{ ...chipStyle, whiteSpace: 'nowrap' }}
+              style={chipStyle}
               title={F.navOpenHere(sideLabel)}
               onClick={() => openWith(side, prefixPath(value, i + 1))}
             >

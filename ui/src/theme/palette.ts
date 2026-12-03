@@ -1,5 +1,5 @@
 /**
- * 色板集中管理（暗色优先）。
+ * 色板集中管理（默认 BC 浅色原生风格）。
  *
  * 差异配色语义对齐 docs/01 附录 C（BC 惯例），docs/03 ADR-010（颜色默认值对齐 BC）：
  * - 黑=相同（暗色主题映射为正常前景色）
@@ -55,6 +55,42 @@ export interface ThemeTokens {
   overviewAbsent: string;
 }
 
+export const lightTokens: ThemeTokens = {
+  bg: '#ffffff',
+  bgPanel: '#f5f5f7',
+  bgRaised: '#e9e9ec',
+  border: '#c8c8cc',
+  text: '#1d1d1f',
+  textDim: '#6e6e73',
+  accent: '#0a84ff',
+  accentSoft: 'rgba(10, 132, 255, 0.12)',
+  danger: '#ff3b30',
+
+  statusSame: '#1d1d1f',
+  statusOlder: '#8e8e93',
+  statusOrphan: '#af52de',
+  statusDiff: '#ff3b30',
+  statusFiltered: '#30b0c7',
+  statusUnscanned: '#ff9f0a',
+  statusError: '#ff3b30',
+
+  rowBgDiff: 'rgba(255, 59, 48, 0.13)',
+  rowBgUnimportant: 'rgba(10, 132, 255, 0.10)',
+  rowBgAbsent: '#f2f2f4',
+
+  editorBg: '#ffffff',
+  editorText: '#1d1d1f',
+  inlineDiffMark: 'rgba(255, 59, 48, 0.28)',
+  gutterImportant: '#ff3b30',
+  gutterUnimportant: '#0a84ff',
+  gutterAbsent: '#c7c7cc',
+
+  overviewEqual: 'rgba(0, 0, 0, 0.14)',
+  overviewDiff: '#ff3b30',
+  overviewUnimportant: '#0a84ff',
+  overviewAbsent: '#d1d1d6',
+};
+
 export const darkTokens: ThemeTokens = {
   bg: '#1b1d21',
   bgPanel: '#23262b',
@@ -91,7 +127,7 @@ export const darkTokens: ThemeTokens = {
   overviewAbsent: 'rgba(255, 255, 255, 0.05)',
 };
 
-export function applyTheme(tokens: ThemeTokens = darkTokens): void {
+export function applyTheme(tokens: ThemeTokens = lightTokens): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   const map: Record<string, string> = {

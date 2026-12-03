@@ -5,6 +5,7 @@ import { commandRegistry, type CommandContext } from './commands';
 import { groupCommands, runCommandSafely, type MenuId } from './menuModel';
 import { useShell } from './store';
 import { createViewCtx } from './viewRegistry';
+import { isMacTauriRuntime } from '../lib/env';
 
 /** 从当前壳状态构建命令上下文（菜单/工具栏/快捷键三处同口径） */
 export function buildCommandContext(): CommandContext {
@@ -38,10 +39,9 @@ export function MenuBar() {
   useShell((st) => st.windows); // 标签/窗口变化触发命令可用性重算
   useShell((st) => st.activeWindowId);
   const ctx = buildCommandContext();
-  const groups = groupCommands(commandRegistry.list(), ctx).filter(
-    (group) =>
-      group.entries.some((entry) => entry.enabled) || group.id === 'app' || group.id === 'help',
-  );
+  const groups = groupCommands(commandRegistry.list(), ctx)
+    .map((group) => ({ ...group, entries: group.entries.filter((entry) => entry.enabled) }))
+    .filter((group) => group.entries.length > 0 || group.id === 'help');
 
   useEffect(() => {
     if (openId === null) return;
@@ -57,6 +57,8 @@ export function MenuBar() {
     // 用点击时刻的上下文，避免菜单展开期间标签切换导致 when/run 使用过期 ctx
     if (def) void runCommandSafely(def, buildCommandContext(), notice);
   };
+
+  if (isMacTauriRuntime()) return null;
 
   return (
     <div className="aic-menubar">

@@ -253,7 +253,7 @@ export function buildStaticExtensions(
   return { statics, dataRef };
 }
 
-/** 编辑器暗色主题（颜色引用 palette 注入的 CSS 变量） */
+/** 编辑器 BC 浅色主题（颜色引用 palette 注入的 CSS 变量） */
 export const editorTheme = EditorView.theme(
   {
     '&': {
@@ -276,7 +276,7 @@ export const editorTheme = EditorView.theme(
       borderLeftColor: 'var(--aic-accent)',
     },
     '&.cm-focused .cm-selectionBackground, .cm-selectionBackground': {
-      backgroundColor: 'rgba(91, 140, 255, 0.30)',
+      backgroundColor: 'rgba(10, 132, 255, 0.24)',
     },
     '.cm-gutters': {
       backgroundColor: 'var(--aic-editor-bg)',
@@ -303,31 +303,31 @@ export const editorTheme = EditorView.theme(
       borderColor: 'var(--aic-accent)',
     },
   },
-  { dark: true },
+  { dark: false },
 );
 
 /**
- * 暗色语法高亮主题（FR-TXT-013/014 简化版）：
- * 色板语义对齐 theme/palette.ts 暗色 token（CSS 变量优先）。
+ * BC 浅色语法高亮主题（FR-TXT-013/014 简化版）：
+ * 色板语义对齐 theme/palette.ts 浅色 token（CSS 变量优先）。
  * 差异行上抑制语法高亮（BC 默认）属 P5 后续微调项。
  */
 export const aicHighlightStyle = HighlightStyle.define([
   { tag: t.comment, color: 'var(--aic-text-dim)', fontStyle: 'italic' },
   {
     tag: [t.keyword, t.modifier, t.operatorKeyword, t.controlKeyword, t.moduleKeyword],
-    color: '#c792ea',
+    color: '#9f1846',
   },
-  { tag: [t.string, t.special(t.string)], color: '#98c379' },
-  { tag: [t.number, t.bool, t.null, t.atom], color: '#d19a66' },
-  { tag: [t.function(t.variableName), t.function(t.propertyName)], color: '#61afef' },
-  { tag: [t.typeName, t.className, t.namespace], color: '#e5c07b' },
-  { tag: [t.propertyName, t.attributeName], color: '#7ec8ff' },
+  { tag: [t.string, t.special(t.string)], color: '#c2410c' },
+  { tag: [t.number, t.bool, t.null, t.atom], color: '#0f766e' },
+  { tag: [t.function(t.variableName), t.function(t.propertyName)], color: '#1d4ed8' },
+  { tag: [t.typeName, t.className, t.namespace], color: '#7c3aed' },
+  { tag: [t.propertyName, t.attributeName], color: '#0369a1' },
   { tag: [t.variableName, t.labelName], color: 'var(--aic-editor-text)' },
-  { tag: [t.definition(t.variableName), t.definition(t.propertyName)], color: '#7ec8ff' },
+  { tag: [t.definition(t.variableName), t.definition(t.propertyName)], color: '#0369a1' },
   { tag: [t.operator, t.punctuation, t.separator, t.bracket], color: 'var(--aic-text)' },
   { tag: t.invalid, color: 'var(--aic-danger)' },
   { tag: [t.heading], color: 'var(--aic-accent)', fontWeight: '600' },
-  { tag: [t.link, t.url], color: '#61afef', textDecoration: 'underline' },
+  { tag: [t.link, t.url], color: '#1d4ed8', textDecoration: 'underline' },
   { tag: [t.emphasis], fontStyle: 'italic' },
   { tag: [t.strong], fontWeight: '700' },
   { tag: t.meta, color: 'var(--aic-text-dim)' },

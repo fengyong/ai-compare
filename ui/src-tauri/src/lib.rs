@@ -20,6 +20,9 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
+mod native_menu;
+use native_menu::{build_native_menu, forward_menu_event, native_menu_set_enabled};
+
 const ENGINE_NAME: &str = "ai-engine";
 const EVENT_STDOUT: &str = "engine-stdout";
 const EVENT_STDERR: &str = "engine-stderr";
@@ -511,8 +514,16 @@ pub fn run() {
             settings_read,
             settings_write,
             settings_write_bytes,
-            settings_delete
+            settings_delete,
+            native_menu_set_enabled
         ])
+        .setup(|app| {
+            let (menu, state) = build_native_menu(app.handle())?;
+            app.manage(state);
+            app.set_menu(menu)?;
+            Ok(())
+        })
+        .on_menu_event(|app, event| forward_menu_event(app, event.id().0.as_str()))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
