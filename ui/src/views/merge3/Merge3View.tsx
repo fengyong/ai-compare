@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import {
   getEngineCapabilities,
   merge3Decide,
   merge3OpenIdempotent,
   merge3Output,
   merge3Sections,
-  saveMerge3,
   trackSession,
 } from '../../ipc/engineProcess';
 import type {
@@ -23,7 +22,15 @@ import type {
 import type { Tab } from '../../shell/store';
 import { useShell } from '../../shell/store';
 import { S } from '../../strings';
-import { runMergeSave } from './mergeSave';
+import {
+  ensureMergeSession,
+  isMergeSessionDirty,
+  openMergeSession,
+  saveMergeOutputForTab,
+  submitMergeDecisions,
+  updateMergeOptions,
+  type MergeSaveOptions,
+} from './mergeSave';
 
 /**
  * 三向文本合并视图（队列 3；消费 P7 的 text/merge3/open|sections|decide|output）。
@@ -277,12 +284,18 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
   const [busy, setBusy] = useState(false);
   const [filter, setFilter] = useState<Merge3Filter>('all');
   const [showBase, setShowBase] = useState(true);
-  const [mode, setMode] = useState<MergeOutputMode>('plain');
-  const [markerStyle, setMarkerStyle] = useState<MergeMarkerStyle>('merge');
+  const session = ensureMergeSession(sessionId);
+  const { mode, markerStyle, backup } = session.options;
+  const [, renderOptions] = useReducer((n: number) => n + 1, 0);
+  const changeOutputOptions = (patch: Partial<MergeSaveOptions>) => {
+    updateMergeOptions(sessionId, patch);
+    useShell
+      .getState()
+      .markContentDirty(tab.id, { left: isMergeSessionDirty(session), right: false });
+    renderOptions();
+  };
   const [manualId, setManualId] = useState<number | null>(null);
   const [manualText, setManualText] = useState('');
-  /** 保存前备份（FR-TMRG-006；关闭 = BC 的 /nobackups） */
-  const [backup, setBackup] = useState(true);
 
   const loadSections = useCallback(async (): Promise<MergeChunkDto[]> => {
     const all: MergeChunkDto[] = [];
@@ -306,13 +319,15 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
   }, [sessionId, mode, markerStyle]);
 
   // 打开会话 + 拉全块清单；只在会话句柄变化时执行一次。
-  // 幂等封装处理 411（React StrictMode 双挂载 / 标签重挂载）：先 close 再 open。
+  // 后端同句柄同三路路径幂等返回现有会话，StrictMode / 切回标签不会重建决策。
   useEffect(() => {
     let disposed = false;
     void (async () => {
       try {
-        const r = await merge3OpenIdempotent({ sessionId, base, left, right });
-        if (disposed) return;
+        const r = await openMergeSession({ sessionId, base, left, right }, merge3OpenIdempotent);
+        // 切回标签时，先等离开前的提交完成再拉清单；失败仍可展示/重新提交。
+        while (session.pending) await session.pending;
+        if (disposed || session.released) return;
         trackSession(sessionId, 'merge3', { base, left, right });
         setOpened(r);
         const all = await loadSections();
@@ -338,8 +353,10 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
     async (decisions: MergeDecisionDto[]) => {
       if (decisions.length === 0) return;
       setBusy(true);
+      // 请求开始即保护；视图卸载不清缓存，失败也不得取消关闭守卫。
+      useShell.getState().markContentDirty(tab.id, { left: true, right: false });
       try {
-        const r = await merge3Decide({ sessionId, decisions });
+        const r = await submitMergeDecisions(sessionId, decisions, merge3Decide);
         setRev(Number(r.rev));
         setChunks(await loadSections());
         await refreshOutput();
@@ -350,7 +367,7 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
         setBusy(false);
       }
     },
-    [sessionId, loadSections, refreshOutput],
+    [sessionId, tab.id, loadSections, refreshOutput],
   );
 
   const decideAll = (action: MergeDecisionKind) => {
@@ -378,48 +395,13 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
     async (path: string) => {
       setBusy(true);
       try {
-        const out = await runMergeSave(
-          sessionId,
-          path,
-          { mode, markerStyle, backup },
-          {
-            save: saveMerge3,
-            confirmOverwrite: (target) =>
-              useShell.getState().askConfirm({
-                title: S.merge3.overwriteTitle,
-                message: `${S.merge3.overwriteBody}：${target}${
-                  backup ? S.merge3.overwriteBackupSuffix : S.merge3.overwriteNoBackupSuffix
-                }`,
-                confirmLabel: S.merge3.saveOutput,
-              }),
-          },
-        );
-        if (out.cancelled) {
-          setNotice(S.merge3.saveCancelled);
-          return;
-        }
-        if (out.unsupported) {
-          setNotice(S.merge3.saveUnsupported);
-          return;
-        }
-        if (out.error !== null) {
-          setNotice(`${S.merge3.saveFail}: ${out.error}`);
-          return;
-        }
-        const res = out.result;
-        if (!res) return;
-        useShell.getState().setMerge3OutputPath(tab.id, res.path);
-        const backupNote =
-          res.backupPath === undefined ? '' : `（${S.merge3.savedBackupSuffix} ${res.backupPath}）`;
-        const conflictNote = res.hasConflicts
-          ? `（${S.merge3.saveConflictHint}：${res.unresolvedChunks.join('、')}）`
-          : '';
-        setNotice(`${S.merge3.saved}：${res.path}${backupNote}${conflictNote}`);
+        await saveMergeOutputForTab(tab.id, useShell.getState, path);
+        setNotice(useShell.getState().notice);
       } finally {
         setBusy(false);
       }
     },
-    [sessionId, mode, markerStyle, backup, tab.id],
+    [tab.id],
   );
 
   const saveOutput = () => {
@@ -575,14 +557,19 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
       <div className="aic-m3-output">
         <div className="aic-m3-section-head">
           {S.merge3.outputTitle}
-          <select value={mode} onChange={(e) => setMode(e.target.value as MergeOutputMode)}>
+          <select
+            value={mode}
+            onChange={(e) => changeOutputOptions({ mode: e.target.value as MergeOutputMode })}
+          >
             <option value="plain">{S.merge3.outputPlain}</option>
             <option value="marker">{S.merge3.outputMarker}</option>
           </select>
           {mode === 'marker' && (
             <select
               value={markerStyle}
-              onChange={(e) => setMarkerStyle(e.target.value as MergeMarkerStyle)}
+              onChange={(e) =>
+                changeOutputOptions({ markerStyle: e.target.value as MergeMarkerStyle })
+              }
             >
               <option value="merge">{S.merge3.markerMerge}</option>
               <option value="diff3">{S.merge3.markerDiff3}</option>
@@ -593,7 +580,11 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
             {S.merge3.saveOutput}
           </button>
           <label>
-            <input type="checkbox" checked={backup} onChange={(e) => setBackup(e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={backup}
+              onChange={(e) => changeOutputOptions({ backup: e.target.checked })}
+            />
             {S.merge3.backup}
           </label>
           <button disabled={busy} onClick={() => void refreshOutput()}>

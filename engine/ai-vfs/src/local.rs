@@ -132,6 +132,63 @@ fn is_not_found(err: &std::io::Error) -> bool {
     matches!(err.kind(), std::io::ErrorKind::NotFound)
 }
 
+// Windows 的 canonicalize 不识别硬链接；用卷序列号 + 文件索引，目录亦可打开。
+#[cfg(windows)]
+fn windows_file_identity(path: &Path) -> std::io::Result<(u32, [u32; 2])> {
+    use std::os::windows::ffi::OsStrExt;
+    type Handle = *mut std::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInfo {
+        attributes: u32,
+        creation: [u32; 2],
+        access: [u32; 2],
+        write: [u32; 2],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index: [u32; 2],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: Handle,
+            creation: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
+        fn GetFileInformationByHandle(handle: Handle, info: *mut FileInfo) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated path, valid output buffer; owned handle always closed.
+    unsafe {
+        let handle = CreateFileW(
+            name.as_ptr(),
+            0,
+            7,
+            std::ptr::null_mut(),
+            3,
+            0x02000000,
+            std::ptr::null_mut(),
+        );
+        if handle == -1isize as Handle {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut info = FileInfo::default();
+        let result = if GetFileInformationByHandle(handle, &mut info) == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok((info.volume, info.index))
+        };
+        CloseHandle(handle);
+        result
+    }
+}
+
 #[async_trait]
 impl VfsProvider for LocalFs {
     fn scheme(&self) -> &'static str {
@@ -143,6 +200,36 @@ impl VfsProvider for LocalFs {
             .union(VfsCaps::RANDOM_ACCESS)
             .union(VfsCaps::WRITE)
             .union(VfsCaps::all_writes())
+    }
+
+    async fn same_object(&self, from: &VfsPath, to: &VfsPath) -> Result<bool, VfsError> {
+        let a = self.to_fs_path(from);
+        let b = self.to_fs_path(to);
+        let am = match tokio::fs::metadata(&a).await {
+            Ok(m) => m,
+            Err(e) if is_not_found(&e) => return Ok(false),
+            Err(e) => return Err(self.map_io(from, e)),
+        };
+        let bm = match tokio::fs::metadata(&b).await {
+            Ok(m) => m,
+            Err(e) if is_not_found(&e) => return Ok(false),
+            Err(e) => return Err(self.map_io(to, e)),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(am.dev() == bm.dev() && am.ino() == bm.ino())
+        }
+        #[cfg(windows)]
+        {
+            let _ = (am, bm);
+            Ok(windows_file_identity(&a)? == windows_file_identity(&b)?)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (am, bm);
+            Err(VfsError::Unsupported("此平台尚无可靠的文件身份检查".into()))
+        }
     }
 
     async fn stat(&self, path: &VfsPath) -> Result<StatInfo, VfsError> {
@@ -307,6 +394,9 @@ impl VfsProvider for LocalFs {
     }
 
     async fn copy_file(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
+        if self.same_object(from, to).await? {
+            return Err(VfsError::InvalidPath("拒绝复制到同一物理对象".into()));
+        }
         let from_fs = self.to_fs_path(from);
         let to_fs = self.to_fs_path(to);
         // 源 lstat：复制目标是符号链接时复制链接指向的内容（读跟随语义）
@@ -711,6 +801,28 @@ mod tests {
             Err(VfsError::AlreadyExists { .. })
         ));
         drop(dir);
+    }
+
+    #[tokio::test]
+    async fn regression_native_copy_rejects_hardlink_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let source = d.path().join("source");
+        let alias = d.path().join("alias");
+        std::fs::write(&source, b"PRECIOUS").unwrap();
+        std::fs::hard_link(&source, &alias).unwrap();
+        let a = VfsPath::parse(source.to_str().unwrap()).unwrap();
+        let b = VfsPath::parse(alias.to_str().unwrap()).unwrap();
+        let fs = LocalFs::new();
+        assert!(fs.same_object(&a, &b).await.unwrap());
+        let missing = VfsPath::parse(d.path().join("missing").to_str().unwrap()).unwrap();
+        assert!(!fs.same_object(&a, &missing).await.unwrap());
+        assert!(fs.copy_file(&a, &a).await.is_err());
+        assert!(fs.copy_file(&a, &b).await.is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"PRECIOUS");
+        assert_eq!(std::fs::read(&alias).unwrap(), b"PRECIOUS");
+        let other = VfsPath::parse(d.path().join("other").to_str().unwrap()).unwrap();
+        fs.copy_file(&a, &other).await.unwrap();
+        assert!(!fs.same_object(&a, &other).await.unwrap());
     }
 
     #[tokio::test]

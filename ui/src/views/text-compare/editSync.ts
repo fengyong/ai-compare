@@ -1,53 +1,91 @@
 import type { TextEditOp, TextEditResult } from '../../protocol/types';
 import { fullSideReplayOp } from './editPatch';
 
-/**
- * 编辑 → 引擎重 diff 的同步状态机（R3-18）。
- *
- * 从视图层抽出以便单测：队列合并、单飞行、分叉收敛与「至多一次整侧重放」
- * 的收敛上限都在这里，视图只负责提供 IO 与渲染。
- */
+/** 编辑 → 引擎重 diff：每个缓存会话一份，卸载视图不会丢队列。 */
+export type EditSyncOutcome = 'ok' | 'unsupported' | 'diverged';
+export type EditSyncState = {
+  queue: TextEditOp[];
+  flushing: boolean;
+  drain: Promise<EditSyncOutcome> | null;
+  io: EditSyncIO | null;
+  outcome: EditSyncOutcome;
+  /** 入队即递增；保存只能清除自己快照对应的版本。 */
+  version: { left: number; right: number };
+};
 
-/** 每个会话一份（会话切换后旧队列不得混入新会话的编辑） */
-export type EditSyncState = { queue: TextEditOp[]; flushing: boolean };
-
-export const newEditSyncState = (): EditSyncState => ({ queue: [], flushing: false });
+export const newEditSyncState = (): EditSyncState => ({
+  queue: [],
+  flushing: false,
+  drain: null,
+  io: null,
+  outcome: 'ok',
+  version: { left: 0, right: 0 },
+});
 
 export type EditSyncIO = {
-  /** text/edit；null = 引擎无此能力（回落客户端重 diff） */
+  /** text/edit；null = 引擎无此能力（只回落渲染，不代表可保存） */
   edit: (edits: TextEditOp[]) => Promise<TextEditResult | null>;
-  /** 当前 UI 两侧行内容：分叉检测与整侧重放的唯一口径 */
   lines: () => { left: readonly string[]; right: readonly string[] };
-  /** 采纳引擎权威 sections/summary 并回灌渲染 */
   adopt: (res: TextEditResult) => Promise<void>;
-  /** 客户端全量重 diff 并回灌（降级 / 分叉兜底） */
   fallback: () => Promise<void>;
-  /** 重放后仍分叉：向用户标注（工具栏） */
   diverged: () => void;
 };
 
-/**
- * 入队一批编辑并驱动同步循环。
- *
- * 引擎按批次原子应用（任一 op 越界则整批不落地），故 RPC 失败或应答行数与
- * UI 不符时，用「整侧重放」收敛而不是继续叠加可能错位的补丁。重放至多一次：
- * 仍不符说明 UI 行拆分与引擎口径不一致（如 CR-only 文件），此时清空队列、
- * 回落客户端重 diff 并标注，避免无限重放。
- */
-export async function flushEdits(
+/** 与独立文本编辑 queueDocOp 同模式：edit 与 save 排他，失败不阻塞下一次操作。 */
+const operations = new WeakMap<EditSyncState, Promise<void>>();
+export function queueEditSyncOp<T>(st: EditSyncState, op: () => Promise<T>): Promise<T> {
+  const prev = operations.get(st) ?? Promise.resolve();
+  const next = prev.then(op, op);
+  operations.set(
+    st,
+    next.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return next;
+}
+
+/** 入队并等待共同 drain；不能在 queueEditSyncOp 的锁内调用（会自等待）。 */
+export function flushEdits(
   st: EditSyncState,
   ops: TextEditOp[],
   io: EditSyncIO,
-): Promise<void> {
+): Promise<EditSyncOutcome> {
   st.queue.push(...ops);
-  if (st.flushing) return; // 飞行中的循环会消费后续队列
-  st.flushing = true;
-  let resynced = false;
-  let diverged = false;
+  for (const op of ops) st.version[op.side]++;
+  st.io = io;
+  if (!st.drain) {
+    st.drain = queueEditSyncOp(st, async () => {
+      try {
+        // await 续跑前也可能再入队；完成判定与清除 drain 必须在同一个 tick。
+        do {
+          await drainEditsInLock(st);
+        } while (st.queue.length > 0 && st.outcome === 'ok');
+        return st.outcome;
+      } finally {
+        st.drain = null;
+      }
+    });
+  }
+  return st.drain;
+}
+
+/**
+ * 仅在操作锁内消费队列。保存直接调用此函数而不等待 st.drain：后者可能排在
+ * 本次保存之后。RPC 失败/行数分叉至多整侧重放一次，失败状态必须保留给保存。
+ */
+export async function drainEditsInLock(st: EditSyncState): Promise<EditSyncOutcome> {
+  const io = st.io;
+  if (!io) return st.outcome;
   const replaySides = () => {
     const { left, right } = io.lines();
     st.queue = [fullSideReplayOp('left', left), fullSideReplayOp('right', right)];
   };
+  // 上轮丢弃的补丁不能再用增量接续；保存重试也必须先恢复完整内容。
+  let resynced = st.outcome !== 'ok';
+  if (resynced) replaySides();
+  st.flushing = true;
   try {
     while (st.queue.length > 0) {
       const edits = st.queue;
@@ -57,7 +95,7 @@ export async function flushEdits(
         res = await io.edit(edits);
       } catch {
         if (resynced) {
-          diverged = true;
+          st.outcome = 'diverged';
           break;
         }
         resynced = true;
@@ -65,27 +103,35 @@ export async function flushEdits(
         continue;
       }
       if (!res) {
+        st.outcome = 'unsupported';
+        st.queue = [];
         await io.fallback();
-        return;
+        return st.outcome;
       }
       const { left, right } = io.lines();
       if (res.leftLineCount !== left.length || res.rightLineCount !== right.length) {
         if (resynced) {
-          diverged = true;
+          st.outcome = 'diverged';
           break;
         }
         resynced = true;
         replaySides();
         continue;
       }
-      await io.adopt(res);
+      st.outcome = 'ok';
+      // 重挂载后的输入可更新 IO，让最终渲染落到新视图，而不是已卸载的闭包。
+      await (st.io ?? io).adopt(res);
     }
+    if (st.outcome === 'diverged') {
+      st.queue = [];
+      io.diverged();
+      await io.fallback();
+    }
+    return st.outcome;
+  } catch (err) {
+    st.outcome = 'diverged';
+    throw err;
   } finally {
     st.flushing = false;
-  }
-  if (diverged) {
-    st.queue = [];
-    io.diverged();
-    await io.fallback();
   }
 }

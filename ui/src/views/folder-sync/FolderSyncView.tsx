@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   DEFAULT_DIR_CRITERIA,
+  type DirRow,
   type PlannedOpKind,
   type PlannedOperation,
   type SyncPreset,
@@ -60,6 +61,7 @@ export function FolderSyncView({ tab }: { tab: Tab }) {
   const folder = tab.sync!;
   const setNotice = useShell((st) => st.setNotice);
   const cache = ensureDirCacheAttached(folder.sessionId!);
+  const version = useSyncExternalStore(cache.subscribe, cache.getSnapshot);
 
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -110,13 +112,16 @@ export function FolderSyncView({ tab }: { tab: Tab }) {
     };
   }, [cache, folder.left, folder.right]);
 
-  const rows = cache.getRows();
-  const visibleRows = useMemo(() => rows.filter((r) => !r.hidden), [rows]);
+  const visibleRows = useMemo(() => {
+    void version;
+    return cache.getRows().filter((r) => !r.hidden);
+  }, [cache, version]);
 
   // ---- 生成计划（dir/operate -> 策略施加 -> 预览行状态机） ----
   const [basePlan, setBasePlan] = useState<{
     ops: PlannedOperation[];
     skipped: PlannedOperation[];
+    rows: readonly DirRow[];
   } | null>(null);
 
   const acceptPlan = async (): Promise<void> => {
@@ -125,10 +130,11 @@ export function FolderSyncView({ tab }: { tab: Tab }) {
         sessionId: cache.sessionId,
         preset,
       });
-      const base = applyStrategyToPlan(result.plan, visibleRows, strategy);
-      setBasePlan(base);
+      const planSourceRows = cache.getRows().filter((r) => !r.hidden);
+      const base = applyStrategyToPlan(result.plan, planSourceRows, strategy);
+      setBasePlan({ ...base, rows: planSourceRows });
       setOverrides({});
-      setPlanRows(buildSyncPlanRows(base.ops, base.skipped, visibleRows, {}));
+      setPlanRows(buildSyncPlanRows(base.ops, base.skipped, planSourceRows, {}));
       setPhase('plan');
     } catch (err: unknown) {
       const isMethodNotFound =
@@ -148,7 +154,7 @@ export function FolderSyncView({ tab }: { tab: Tab }) {
     const nextOverrides = { ...overrides, [path]: value };
     setOverrides(nextOverrides);
     if (basePlan) {
-      setPlanRows(buildSyncPlanRows(basePlan.ops, basePlan.skipped, visibleRows, nextOverrides));
+      setPlanRows(buildSyncPlanRows(basePlan.ops, basePlan.skipped, basePlan.rows, nextOverrides));
     }
   };
 

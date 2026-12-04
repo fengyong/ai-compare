@@ -28,6 +28,9 @@ pub fn plan_operations(
     let sel: Option<BTreeSet<&String>> = selection.map(|s| s.iter().collect());
     let mut plan = Vec::new();
     for row in rows {
+        if row.hidden {
+            continue;
+        }
         if let Some(sel) = &sel {
             if !sel.contains(&row.id) {
                 continue;
@@ -577,10 +580,15 @@ pub async fn run_sync(
             // 集合键与 PlannedOperation::address() 对齐，策略才能命中。
             if row.left_path.is_none() && row.right_path.is_none() {
                 // 旧载荷兼容：两侧都缺路径字段时退回行 id（树形同路径）
-                let path = if row.id.is_empty() {
-                    roots.0.clone()
+                let root = if row.status == DirEntryStatus::RightOnly {
+                    &roots.1
                 } else {
-                    roots.0.join(&row.id)
+                    &roots.0
+                };
+                let path = if row.id.is_empty() {
+                    root.clone()
+                } else {
+                    root.join(&row.id)
                 };
                 if let Ok(entries) = vfs.list_dir(&path).await {
                     if entries.is_empty() {
@@ -626,9 +634,32 @@ pub async fn run_sync(
     let opts = ExecuteOptions {
         dry_run: req.dry_run,
     };
+    let ops: Vec<_> = plan
+        .ops
+        .iter()
+        .map(crate::execute::FileOp::from_planned)
+        .collect();
+    // 策略跳过的子项（尤其空目录）也不能借父目录操作重新进入执行范围。
+    let scope: Vec<_> = rows
+        .iter()
+        .filter(|r| {
+            let skipped_empty = !req.strategy.sync_empty_dirs
+                && r.kind == ai_protocol::EntryKind::Dir
+                && matches!(
+                    r.status,
+                    DirEntryStatus::LeftOnly | DirEntryStatus::RightOnly
+                )
+                && ([r.left_path.as_deref(), r.right_path.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(&is_empty)
+                    || (r.left_path.is_none() && r.right_path.is_none() && is_empty(&r.id)));
+            !r.hidden && !skipped_empty && !plan.skipped.iter().any(|p| p.path == r.id)
+        })
+        .cloned()
+        .collect();
     let exec =
-        crate::execute::execute_planned_operations(vfs, roots, &plan.ops, &opts, progress, cancel)
-            .await;
+        crate::execute::execute_ops_scoped(vfs, roots, &ops, &scope, &opts, progress, cancel).await;
 
     // 4. 组报告
     let mut report = SyncReport {
@@ -1198,6 +1229,286 @@ mod tests {
         );
         assert_eq!(plan.ops.len(), 3);
         assert!(plan.skipped.is_empty());
+    }
+
+    async fn scanned_rows(
+        roots: &(ai_vfs::VfsPath, ai_vfs::VfsPath),
+        filtered: bool,
+    ) -> Vec<DirRow> {
+        use std::sync::Arc;
+        let mut options = crate::DirSessionOptions::new(
+            ai_protocol::CompareCriteria {
+                content_compare: ai_protocol::ContentCompareMode::Always,
+                ..Default::default()
+            },
+            Arc::new(crate::ByNameAligner),
+        );
+        options.target_depth = Some(16);
+        options.visible_depth = 16;
+        if filtered {
+            options.name_filter = Some(ai_protocol::NameFilterSpec {
+                exclude_files: vec!["*.log".into()],
+                exclude_dirs: vec!["excluded".into()],
+                ..Default::default()
+            });
+        }
+        let (model, _) = crate::DirModel::open(
+            Arc::new(ai_vfs::LocalFs::new()),
+            &roots.0,
+            &roots.1,
+            options,
+            CancelFlag::new(),
+        )
+        .await
+        .unwrap();
+        model.rows_snapshot().await
+    }
+
+    #[tokio::test]
+    async fn regression_filtered_directory_mirror_preserves_exclusions() {
+        for reverse in [false, true] {
+            let (_d, mut roots, vfs) = disk_case(
+                &[
+                    ("d/visible.txt", b"NEW"),
+                    ("d/secret.log", b"LEFT"),
+                    ("d/excluded/s", b"LEFT"),
+                ],
+                &[
+                    ("d/visible.txt", b"old"),
+                    ("d/secret.log", b"PRECIOUS"),
+                    ("d/excluded/s", b"PRECIOUS"),
+                ],
+            );
+            if reverse {
+                std::mem::swap(&mut roots.0, &mut roots.1);
+            }
+            let rows = scanned_rows(&roots, true).await;
+            let target = if reverse { &roots.0 } else { &roots.1 };
+            let preset = if reverse {
+                SyncPreset::MirrorRightToLeft
+            } else {
+                SyncPreset::MirrorLeftToRight
+            };
+            let selection = ["d".to_string()];
+            for dry_run in [true, false] {
+                let report = run_sync(
+                    &vfs,
+                    &roots,
+                    &rows,
+                    &SyncRequest {
+                        preset: Some(preset),
+                        selection: Some(&selection),
+                        dry_run,
+                        ..Default::default()
+                    },
+                    None,
+                    &CancelFlag::new(),
+                )
+                .await;
+                assert_eq!(report.batch.stats.failed, 0, "{report:?}");
+                assert_eq!(report.batch.stats.total, 1);
+                assert_eq!(report.batch.details.len(), 1);
+                assert_eq!(
+                    vfs.read_file_bytes(&target.join("d/visible.txt"))
+                        .await
+                        .unwrap(),
+                    if dry_run { b"old" } else { b"NEW" }
+                );
+                assert_eq!(
+                    vfs.read_file_bytes(&target.join("d/secret.log"))
+                        .await
+                        .unwrap(),
+                    b"PRECIOUS"
+                );
+                assert_eq!(
+                    vfs.read_file_bytes(&target.join("d/excluded/s"))
+                        .await
+                        .unwrap(),
+                    b"PRECIOUS"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn regression_directory_copy_respects_other_and_display_filters() {
+        use std::sync::Arc;
+        for display in [false, true] {
+            let (_d, roots, vfs) = disk_case(
+                &[("d/visible.txt", b"NEW"), ("d/secret.txt", b"PRECIOUS")],
+                &[("d/visible.txt", b"old"), ("d/secret.txt", b"PRECIOUS")],
+            );
+            let mut options = crate::DirSessionOptions::new(
+                ai_protocol::CompareCriteria {
+                    content_compare: ai_protocol::ContentCompareMode::Always,
+                    ..Default::default()
+                },
+                Arc::new(crate::ByNameAligner),
+            );
+            options.target_depth = Some(16);
+            options.visible_depth = 16;
+            if display {
+                options.display_filter.show_same = false;
+            } else {
+                options.other_filter = Some(ai_protocol::OtherFilterSpec {
+                    max_size: Some(4),
+                    ..Default::default()
+                });
+            }
+            let (model, _) = crate::DirModel::open(
+                Arc::new(ai_vfs::LocalFs::new()),
+                &roots.0,
+                &roots.1,
+                options,
+                CancelFlag::new(),
+            )
+            .await
+            .unwrap();
+            let rows = model.rows_snapshot().await;
+            assert!(!rows.iter().any(|r| r.id == "d/secret.txt" && !r.hidden));
+            std::fs::write(roots.0.join("d/secret.txt").as_str(), b"CHANGED-AFTER-SCAN").unwrap();
+            // 隐藏行直接传 run_sync 也不能形成独立计划，更不能借父目录复制进入。
+            let report = run_sync(
+                &vfs,
+                &roots,
+                &rows,
+                &req(SyncPreset::MirrorLeftToRight),
+                None,
+                &CancelFlag::new(),
+            )
+            .await;
+            assert_eq!(report.batch.stats.failed, 0, "{report:?}");
+            assert_eq!(
+                vfs.read_file_bytes(&roots.1.join("d/visible.txt"))
+                    .await
+                    .unwrap(),
+                b"NEW"
+            );
+            assert_eq!(
+                vfs.read_file_bytes(&roots.1.join("d/secret.txt"))
+                    .await
+                    .unwrap(),
+                b"PRECIOUS"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn regression_orphan_directory_delete_preserves_exclusions() {
+        for reverse in [false, true] {
+            let (_d, mut roots, vfs) = disk_case(
+                &[],
+                &[
+                    ("d/visible.txt", b"old"),
+                    ("d/secret.log", b"PRECIOUS"),
+                    ("d/excluded/s", b"PRECIOUS"),
+                ],
+            );
+            if reverse {
+                std::mem::swap(&mut roots.0, &mut roots.1);
+            }
+            let rows = scanned_rows(&roots, true).await;
+            assert!(
+                rows.iter().any(|r| r.id == "d/visible.txt" && !r.hidden),
+                "orphan children must be scanned: {rows:?}"
+            );
+            let target = if reverse { &roots.0 } else { &roots.1 };
+            let preset = if reverse {
+                SyncPreset::MirrorRightToLeft
+            } else {
+                SyncPreset::MirrorLeftToRight
+            };
+            for dry_run in [true, false] {
+                let report = run_sync(
+                    &vfs,
+                    &roots,
+                    &rows,
+                    &SyncRequest {
+                        preset: Some(preset),
+                        dry_run,
+                        ..Default::default()
+                    },
+                    None,
+                    &CancelFlag::new(),
+                )
+                .await;
+                assert_eq!(report.batch.stats.failed, 0, "{report:?}");
+                assert_eq!(
+                    vfs.stat(&target.join("d/visible.txt")).await.is_ok(),
+                    dry_run
+                );
+                assert_eq!(
+                    vfs.read_file_bytes(&target.join("d/secret.log"))
+                        .await
+                        .unwrap(),
+                    b"PRECIOUS"
+                );
+                assert_eq!(
+                    vfs.read_file_bytes(&target.join("d/excluded/s"))
+                        .await
+                        .unwrap(),
+                    b"PRECIOUS"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn regression_orphan_directory_sync_and_empty_switch() {
+        for reverse in [false, true] {
+            for sync_empty_dirs in [false, true] {
+                let (_d, mut roots, vfs) =
+                    disk_case(&[("d/sub/f", b"COPY")], &[("remove/sub/f", b"DELETE")]);
+                vfs.mkdir_all(&roots.0.join("d/empty")).await.unwrap();
+                vfs.mkdir_all(&roots.0.join("empty")).await.unwrap();
+                vfs.mkdir_all(&roots.1.join("empty_delete")).await.unwrap();
+                if reverse {
+                    std::mem::swap(&mut roots.0, &mut roots.1);
+                }
+                let rows = scanned_rows(&roots, false).await;
+                assert!(rows.iter().any(|r| r.id == "d/sub/f"));
+                let target = if reverse { &roots.0 } else { &roots.1 };
+                let selection = [
+                    "d".into(),
+                    "remove".into(),
+                    "empty".into(),
+                    "empty_delete".into(),
+                ];
+                let request = SyncRequest {
+                    preset: Some(if reverse {
+                        SyncPreset::MirrorRightToLeft
+                    } else {
+                        SyncPreset::MirrorLeftToRight
+                    }),
+                    selection: Some(&selection),
+                    strategy: SyncStrategy {
+                        sync_empty_dirs,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let report =
+                    run_sync(&vfs, &roots, &rows, &request, None, &CancelFlag::new()).await;
+                assert_eq!(report.batch.stats.failed, 0, "{report:?}");
+                assert_eq!(
+                    vfs.read_file_bytes(&target.join("d/sub/f")).await.unwrap(),
+                    b"COPY"
+                );
+                assert!(vfs.stat(&target.join("remove")).await.is_err());
+                assert_eq!(
+                    vfs.stat(&target.join("empty")).await.is_ok(),
+                    sync_empty_dirs
+                );
+                assert_eq!(
+                    vfs.stat(&target.join("d/empty")).await.is_ok(),
+                    sync_empty_dirs
+                );
+                assert_eq!(
+                    vfs.stat(&target.join("empty_delete")).await.is_ok(),
+                    !sync_empty_dirs
+                );
+            }
+        }
     }
 
     // ---- P8：端到端 run_sync（tempdir 落盘） ----

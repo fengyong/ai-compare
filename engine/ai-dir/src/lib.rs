@@ -224,7 +224,7 @@ pub async fn scan(
         scan_failed: false,
     }];
 
-    // BFS 队列：(目录节点 id, 左路径, 右路径, 层级)。只有两侧都存在的目录展开。
+    // BFS 队列：(目录节点 id, 左路径, 右路径, 层级)。单侧目录也展开。
     let mut queue: std::collections::VecDeque<(NodeId, VfsPath, VfsPath, u32)> =
         std::collections::VecDeque::new();
     queue.push_back((0, left.clone(), right.clone(), 0));
@@ -237,8 +237,16 @@ pub async fn scan(
         if options.depth.is_some_and(|d| level >= d) {
             continue;
         }
-        let le = sorted_entries(vfs.list_dir(&lp).await?);
-        let re = sorted_entries(vfs.list_dir(&rp).await?);
+        let le = if arena[dir_id as usize].left.is_some() {
+            sorted_entries(vfs.list_dir(&lp).await?)
+        } else {
+            Vec::new()
+        };
+        let re = if arena[dir_id as usize].right.is_some() {
+            sorted_entries(vfs.list_dir(&rp).await?)
+        } else {
+            Vec::new()
+        };
         let pairs = aligner.align(&le, &re);
 
         for pair in pairs {
@@ -305,14 +313,13 @@ pub async fn scan(
             });
             arena[dir_id as usize].children.push(id);
 
-            // 两侧均为目录（且对齐成功）-> 展开子树
-            if let (Some(li), Some(ri)) = (pair.left, pair.right) {
-                if le[li as usize].stat.kind == VfsEntryKind::Dir
-                    && re[ri as usize].stat.kind == VfsEntryKind::Dir
-                {
-                    let name = arena[id as usize].name.clone();
-                    queue.push_back((id, lp.join(&name), rp.join(&name), level + 1));
-                }
+            // 单侧目录的子项同样进入快照；类型冲突仍不展开。
+            if is_dir
+                && lkind.is_none_or(|k| k == VfsEntryKind::Dir)
+                && rkind.is_none_or(|k| k == VfsEntryKind::Dir)
+            {
+                let name = arena[id as usize].name.clone();
+                queue.push_back((id, lp.join(&name), rp.join(&name), level + 1));
             }
         }
         arena[dir_id as usize].expanded = true;

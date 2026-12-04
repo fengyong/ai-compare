@@ -1,6 +1,7 @@
 import type { DiffSummary, Section } from '../../protocol/types';
 import type { EncodingId } from '../../lib/encodings';
 import { emptyUndoState, type UndoState } from './undoStack';
+import { newEditSyncState, type EditSyncState } from './editSync';
 
 /**
  * 文本比较会话级模型（视图层非响应式缓存，对齐 dirRowCache 的缓存形态）。
@@ -23,6 +24,8 @@ export interface TextSessionModel {
   sections: Section[];
   summary: DiffSummary;
   undo: UndoState;
+  /** 编辑/保存队列与模型同寿命，非活动标签也能等待同步结果。 */
+  editSync: EditSyncState;
   encoding: EncodingId;
   /** 引擎回传的生效编码（R3-15）；null = 未知（复用已存在会话时无 open 应答） */
   detectedEncoding: { left: string | null; right: string | null };
@@ -111,6 +114,7 @@ export function newTextSessionModel(init: {
   return {
     ...init,
     undo: emptyUndoState(),
+    editSync: newEditSyncState(),
     encoding: 'auto',
     detectedEncoding: init.detectedEncoding ?? { left: null, right: null },
     modifiedSides: { left: false, right: false },

@@ -9,6 +9,7 @@ import {
 } from '../views/text-compare/diffFileNav';
 import { parentRescanParams } from '../views/text-compare/parentWriteback';
 import { deleteEditDoc } from '../views/text-edit/editModel';
+import { deleteMergeSession } from '../views/merge3/mergeSave';
 import { deleteTextSession } from '../views/text-compare/textModel';
 import { basename, joinPath } from '../lib/env';
 import { S } from '../strings';
@@ -769,6 +770,7 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
   /** 引擎重连后重绑会话句柄（resync 降级路径：UI 侧全量重放 delta） */
   rebindSession(oldSessionId, newSessionId) {
     releaseDirCache(oldSessionId);
+    deleteMergeSession(oldSessionId);
     set((st) => ({
       windows: st.windows.map((w) => ({
         ...w,
@@ -834,6 +836,8 @@ export async function cleanupTabEngines(tab: Tab): Promise<void> {
   const sessionId = tabSessionId(tab);
   if (!sessionId) return;
   engine.untrackSession(sessionId);
+  // 先封住在途 merge 回调，避免显式丢弃后又提交排队中的决策/保存。
+  if (tab.merge3?.sessionId) deleteMergeSession(tab.merge3.sessionId);
   try {
     await engine.closeSession({ sessionId });
   } catch (err) {

@@ -311,7 +311,7 @@ impl DirModel {
             .arena
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.is_paired_dir() && !n.expanded)
+            .filter(|(_, n)| n.kind == EntryKind::Dir && !n.expanded)
             .map(|(i, n)| {
                 let level = if n.rel_path.is_empty() {
                     0
@@ -469,9 +469,23 @@ impl DirModel {
             return;
         }
 
+        // 单侧目录也必须展开，缺失侧为空；已有侧读失败仍是扫描错误。
+        let (has_left, has_right) = {
+            let st = self.state.lock().expect("模型锁");
+            let node = &st.arena[item.dir_id as usize];
+            (node.left.is_some(), node.right.is_some())
+        };
         let (mut le, mut re) = match (
-            self.vfs.list_dir(&item.lp).await,
-            self.vfs.list_dir(&item.rp).await,
+            if has_left {
+                self.vfs.list_dir(&item.lp).await
+            } else {
+                Ok(Vec::new())
+            },
+            if has_right {
+                self.vfs.list_dir(&item.rp).await
+            } else {
+                Ok(Vec::new())
+            },
         ) {
             (Ok(l), Ok(r)) => (l, r),
             (Err(e), _) | (_, Err(e)) => {
@@ -698,7 +712,6 @@ impl DirModel {
             } else {
                 EntryKind::File
             };
-            let has_both_sides = d.left.is_some() && d.right.is_some();
             let rel = d.rel.clone();
             st.arena.push(DirNode {
                 rel_path: rel.clone(),
@@ -720,8 +733,8 @@ impl DirModel {
             st.dirty.insert(id);
             stats_add(&mut st.stats, d.status);
             st.stats.total += 1;
-            // 两侧目录且未超目标深度 -> 入队后台
-            if d.target_kind == VfsEntryKind::Dir && has_both_sides {
+            // 包含单侧目录，确保过滤后的子项可用于受范围约束的文件操作。
+            if d.target_kind == VfsEntryKind::Dir {
                 let child_level = level + 1;
                 if child_level <= target {
                     st.bg.push_back(WorkItem {
@@ -814,7 +827,8 @@ impl DirModel {
                     .iter()
                     .copied()
                     .filter(|&c| {
-                        st.arena[c as usize].is_paired_dir() && !st.arena[c as usize].expanded
+                        st.arena[c as usize].kind == EntryKind::Dir
+                            && !st.arena[c as usize].expanded
                     })
                     .collect()
             };
@@ -855,6 +869,75 @@ impl DirModel {
         self.process_item(item).await;
         let mut st = self.state.lock().expect("模型锁");
         st.in_flight.remove(&dir_id);
+    }
+
+    /// 文件操作执行前把目标子树完整纳入快照。
+    ///
+    /// 受限执行只触碰快照里的路径；惰性会话若只扫到顶层，目录操作会漏掉未展开的
+    /// 后代（复制成空壳）。这里临时解除会话深度上限并同步展开整棵子树；已展开的
+    /// 目录不会重扫，所以扫描之后新增的条目仍然留在执行范围之外。
+    pub async fn expand_for_execute(&self, path: &str) {
+        let mut prefix = path;
+        let target_id = loop {
+            let st = self.state.lock().expect("模型锁");
+            if let Some(&id) = st.index.get(prefix) {
+                break id;
+            }
+            match prefix.rsplit_once('/') {
+                Some((parent, _)) => prefix = parent,
+                None => return,
+            }
+        };
+        let previous = {
+            let mut opts = self.opts.lock().expect("选项锁");
+            let previous = opts.target_depth;
+            opts.target_depth = None;
+            previous
+        };
+        let mut queue = VecDeque::from([(target_id, 0u32)]);
+        while let Some((id, level)) = queue.pop_front() {
+            // 后台 worker 可能正在展开同一目录：等它收尾，避免把在途项当成已展开。
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let busy = {
+                    let st = self.state.lock().expect("模型锁");
+                    st.in_flight.contains(&id)
+                };
+                if !busy || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let needs = {
+                let mut st = self.state.lock().expect("模型锁");
+                let node = &st.arena[id as usize];
+                if node.expanded || node.kind != EntryKind::Dir {
+                    false
+                } else {
+                    st.in_flight.insert(id);
+                    true
+                }
+            };
+            if needs {
+                self.process_item_sync(id, level).await;
+            }
+            let children: Vec<NodeId> = {
+                let st = self.state.lock().expect("模型锁");
+                st.arena[id as usize]
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| {
+                        let child = &st.arena[c as usize];
+                        child.kind == EntryKind::Dir && !child.expanded
+                    })
+                    .collect()
+            };
+            queue.extend(children.into_iter().map(|c| (c, level + 1)));
+        }
+        self.opts.lock().expect("选项锁").target_depth = previous;
+        self.rev.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     /// dir/expand：展开指定目录 `depth` 层（前台优先），返回新增可见行数

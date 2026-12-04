@@ -951,8 +951,8 @@ fn push_lines(parts: &mut Vec<(String, LineEnding)>, table: &LineTable, start: u
     }
 }
 
-/// 手动编辑行：行尾取 LF；末行继承该块自然内容末行的行尾（保持文件级
-/// 尾换行语义确定性；FR-TMRG-005 输出编辑）
+/// 手动编辑行：内部行尾取该块三方内容的多数行尾；末行继承该块自然内容
+/// 末行的行尾（保持文件级尾换行语义确定性；FR-TMRG-005 输出编辑）
 fn push_manual(
     parts: &mut Vec<(String, LineEnding)>,
     left: &LineTable,
@@ -970,10 +970,11 @@ fn push_manual(
     } else {
         None
     };
+    let eol = marker_ending(base, left, right, c);
     let n = lines.len();
     for (k, text) in lines.iter().enumerate() {
         let ending = if k + 1 < n {
-            LineEnding::Lf
+            eol
         } else {
             natural_last.unwrap_or(LineEnding::Lf)
         };
@@ -1468,6 +1469,74 @@ mod tests {
             &marker_policy(MarkerStyle::Diff3),
         );
         assert_eq!(out.text, "a\n手动一\n手动二\nc\n");
+    }
+
+    fn manual_output(base: &str, left: &str, right: &str, lines: &[&str]) -> MergeOutput {
+        let (base, left, right) = (t(base), t(left), t(right));
+        let m = merge3(&base, &left, &right, &opts());
+        assert_eq!(m.conflict_count(), 1);
+        let d = HashMap::from([(
+            m.unresolved()[0],
+            MergeDecision::Manual(lines.iter().map(|s| s.to_string()).collect()),
+        )]);
+        let out = synthesize(&m, &base, &left, &right, &d, &SynthesizeOptions::default());
+        assert!(out.unresolved.is_empty());
+        out
+    }
+
+    #[test]
+    fn manual_edit_preserves_crlf_cr_and_lf() {
+        for eol in ["\r\n", "\r", "\n"] {
+            let base = format!("B1{eol}B2{eol}");
+            let left = format!("L1{eol}L2{eol}");
+            let right = format!("R1{eol}R2{eol}");
+            let out = manual_output(&base, &left, &right, &["L1", "L2"]);
+            assert_eq!(out.text, left, "eol={eol:?}");
+            assert_eq!(out.lines, 2);
+        }
+    }
+
+    #[test]
+    fn manual_edit_multiline_preserves_missing_final_newline() {
+        for eol in ["\r\n", "\r", "\n"] {
+            let base = format!("B1{eol}B2");
+            let left = format!("L1{eol}L2");
+            let right = format!("R1{eol}R2");
+            let out = manual_output(&base, &left, &right, &["M1", "M2", "M3"]);
+            assert_eq!(out.text, format!("M1{eol}M2{eol}M3"), "eol={eol:?}");
+            assert_eq!(out.lines, 3);
+            assert!(!t(&out.text).ends_with_eol());
+        }
+        let out = manual_output("B", "L", "R", &["M1", "M2"]);
+        assert_eq!(out.text, "M1\nM2", "无参考行尾时内部回退 LF，末行仍无换行");
+    }
+
+    #[test]
+    fn manual_edit_uses_majority_eol_but_keeps_natural_last() {
+        let out = manual_output("B1\r\nB2\r\n", "L1\rL2", "R1\r\nR2\r\n", &["M1", "M2"]);
+        assert_eq!(out.text, "M1\r\nM2");
+        assert_eq!(out.lines, 2);
+    }
+
+    #[test]
+    fn manual_edit_empty_removes_chunk_without_adding_newlines() {
+        for eol in ["\r\n", "\r", "\n"] {
+            let base = format!("B1{eol}B2");
+            let left = format!("L1{eol}L2");
+            let right = format!("R1{eol}R2");
+            let out = manual_output(&base, &left, &right, &[]);
+            assert_eq!(out.text, "");
+            assert_eq!(out.lines, 0);
+
+            let out = manual_output(
+                &format!("head{eol}{base}{eol}tail"),
+                &format!("head{eol}{left}{eol}tail"),
+                &format!("head{eol}{right}{eol}tail"),
+                &[],
+            );
+            assert_eq!(out.text, format!("head{eol}tail"));
+            assert_eq!(out.lines, 2);
+        }
     }
 
     #[test]

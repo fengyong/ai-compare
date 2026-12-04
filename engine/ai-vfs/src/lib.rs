@@ -347,6 +347,12 @@ pub trait VfsProvider: Send + Sync {
         self.capabilities()
     }
 
+    /// 两个地址是否指向同一对象（跟随链接；目标不存在返回 false）。
+    /// 默认仅能识别相同虚拟地址；本地 Provider 必须比较文件身份，覆盖硬链接。
+    async fn same_object(&self, from: &VfsPath, to: &VfsPath) -> Result<bool, VfsError> {
+        Ok(from == to)
+    }
+
     async fn stat(&self, path: &VfsPath) -> Result<StatInfo, VfsError>;
 
     async fn list_dir(&self, path: &VfsPath) -> Result<Vec<VfsDirEntry>, VfsError>;

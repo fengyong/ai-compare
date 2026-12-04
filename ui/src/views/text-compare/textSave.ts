@@ -1,5 +1,7 @@
 import type { TextSaveEntry, TextSaveParams, TextSaveResult } from '../../protocol/types';
 import { putTextSession, type TextSessionModel } from './textModel';
+import { drainEditsInLock, queueEditSyncOp } from './editSync';
+import { S } from '../../strings';
 
 /**
  * 文本落盘控制器（R3-04，FR-TXT-020）。
@@ -60,16 +62,49 @@ export async function runTextSave(
 }
 
 /**
- * 落盘结果回写会话模型：只清除真正落盘的侧，另存为把该侧路径改指新目标
- * （下次默认保存不再写原文件）。视图工具栏与壳级关闭守卫共用这一份语义。
+ * 工具栏与关闭守卫共用：同一会话内串行执行 drain → 快照 → 落盘。
+ * 保存期间的输入立即入队/递增版本，但要等落盘结束才提交给引擎。
  */
-export function applySavedEntries(
-  model: TextSessionModel | undefined,
+export function saveTextSession(
+  model: TextSessionModel,
+  requests: readonly SaveRequest[],
+  io: TextSaveIO,
+): Promise<TextSaveOutcome> {
+  return queueEditSyncOp(model.editSync, async () => {
+    try {
+      // 不调用 flushEdits：其共同 drain 可能正排在本次保存后面，锁内等它会死锁。
+      do {
+        const synced = await drainEditsInLock(model.editSync);
+        if (synced !== 'ok') {
+          return {
+            saved: [],
+            unsupported: false,
+            error: synced === 'unsupported' ? S.edit.editUnsupported : S.text.rediffResyncFailed,
+          };
+        }
+      } while (model.editSync.queue.length > 0);
+    } catch (err) {
+      return {
+        saved: [],
+        unsupported: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+    const version = { ...model.editSync.version };
+    const out = await runTextSave(model.sessionId, requests, io);
+    applySavedEntries(model, out.saved, version);
+    return out;
+  });
+}
+
+/** 仅清除落盘快照对应的侧；另存为仍按引擎回执改指。 */
+function applySavedEntries(
+  model: TextSessionModel,
   saved: readonly TextSaveEntry[],
+  version: { left: number; right: number },
 ): void {
-  if (!model) return;
   for (const e of saved) {
-    model.modifiedSides[e.side] = false;
+    if (model.editSync.version[e.side] === version[e.side]) model.modifiedSides[e.side] = false;
     if (e.side === 'left') model.leftPath = e.path;
     else model.rightPath = e.path;
   }

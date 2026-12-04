@@ -64,7 +64,7 @@ import {
   patchesFromLineReplacement,
   type SidePatch,
 } from './editPatch';
-import { flushEdits, newEditSyncState, type EditSyncState } from './editSync';
+import { flushEdits } from './editSync';
 import { textEditParams } from '../../protocol/editParams';
 import {
   emptyUndoState,
@@ -85,7 +85,7 @@ import {
   putTextSession,
   type TextSessionModel,
 } from './textModel';
-import { applySavedEntries, runTextSave, saveRequestsFor, type SaveRequest } from './textSave';
+import { saveTextSession, saveRequestsFor, type SaveRequest } from './textSave';
 import { parentRescanParams } from './parentWriteback';
 import { AlignedPane, type AlignedPaneHandle, type PaneContentInput } from './AlignedPane';
 import { FindPanel, type FindPanelState } from './FindPanel';
@@ -171,6 +171,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   const modelRef = useRef<TextSessionModel | null>(null);
   /** 视图当前绑定的会话：差异文件跳转原地换会话，旧会话的在途重建不得回灌（FR-DIR-071） */
   const liveSessionRef = useRef<string | null>(null);
+  const mountedRef = useRef(false);
   const derivedRef = useRef<{
     left: AlignedDoc;
     right: AlignedDoc;
@@ -324,12 +325,19 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   // ---- 重 diff + 回灌（编辑/撤销/折叠/查找/编码统一入口）----
   const rebuildAndRender = useCallback(
     async (model: TextSessionModel) => {
+      const version = { ...model.editSync.version };
       const derived = computeDerived(model);
       const marks = await computeInlineMarks(model);
       const langId = syntaxOnRef.current ? detectLangId(model.leftName) : null;
       const ext = await loadLangExtension(langId);
       // 在途重建可能属于已被跳转替换掉的旧会话：提交前核对，否则新文件显示旧文件内容
-      if (liveSessionRef.current !== model.sessionId) return;
+      if (!mountedRef.current || liveSessionRef.current !== model.sessionId) return;
+      // adopt 等待期间有新输入时，不能把旧派生文档灌回 CM；后续 drain 会重建。
+      if (
+        version.left !== model.editSync.version.left ||
+        version.right !== model.editSync.version.right
+      )
+        return;
       langExtRef.current = ext;
       derivedRef.current = { ...derived, marks };
       // 折叠状态持久化（会话级，标签切换恢复）
@@ -443,8 +451,6 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     model.summary = summarizeSections(model.sections);
   }, []);
 
-  /** 每会话一份编辑同步状态（队列 + 单飞行）：切换会话后旧队列不得混入新会话 */
-  const editSyncRef = useRef(new Map<string, EditSyncState>());
   const [rediffNotice, setRediffNotice] = useState<string | null>(null);
 
   /**
@@ -454,34 +460,34 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   const rediffAndRender = useCallback(
     async (model: TextSessionModel, ops: TextEditOp[]): Promise<void> => {
       // 会话已切走时只追平缓存，不回灌当前窗格（避免覆盖新会话内容）
-      const active = () => modelRef.current?.sessionId === model.sessionId;
+      const active = () => mountedRef.current && liveSessionRef.current === model.sessionId;
       const clientFallback = async () => {
         rediffModel(model);
         putTextSession(model);
         if (active()) await rebuildAndRender(model);
       };
-      if (!getEngineCapabilities()?.textEdit) {
-        await clientFallback();
-        return;
-      }
-      let st = editSyncRef.current.get(model.sessionId);
-      if (!st) {
-        st = newEditSyncState();
-        editSyncRef.current.set(model.sessionId, st);
-      }
-      await flushEdits(st, ops, {
-        // 比较视图不改 EOF 标记（末行有无行尾符由引擎行表原样保留）
-        edit: (edits) => editText(textEditParams(model.sessionId, edits)),
+      await flushEdits(model.editSync, ops, {
+        // 比较视图不改 EOF 标记；能力缺失也进入状态机，保存才能看见未同步。
+        edit: (edits) =>
+          getEngineCapabilities()?.textEdit
+            ? editText(textEditParams(model.sessionId, edits))
+            : Promise.resolve(null),
         lines: () => ({ left: model.leftLines, right: model.rightLines }),
         adopt: async (res) => {
           model.sections = res.sections;
           model.summary = res.summary;
           putTextSession(model);
-          setRediffNotice(null);
-          if (active()) await rebuildAndRender(model);
+          if (active()) {
+            setRediffNotice(null);
+            await rebuildAndRender(model);
+          }
         },
         fallback: clientFallback,
-        diverged: () => setRediffNotice(S.text.rediffResyncFailed),
+        diverged: () => {
+          if (active()) setRediffNotice(S.text.rediffResyncFailed);
+        },
+      }).catch((err) => {
+        if (active()) setRediffNotice(String(err));
       });
     },
     [rediffModel, rebuildAndRender],
@@ -513,8 +519,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       }
       setSaving(true);
       try {
-        const out = await runTextSave(model.sessionId, requests, { save: saveText });
-        applySavedEntries(model, out.saved);
+        const out = await saveTextSession(model, requests, { save: saveText });
         const st = useShell.getState();
         st.markContentDirty(tab.id, model.modifiedSides);
         // 另存为：标签上的路径/名称/标题同步改指，会话保存与关闭守卫才取到正确目标
@@ -534,9 +539,11 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         const paths = out.saved.map((e) => e.path).join('、');
         const backups = out.saved.filter((e) => e.backupPath !== undefined).length;
         setSaveNotice(
-          backups > 0
-            ? `${S.text.saved}：${paths}（${S.text.savedBackupSuffix} ${backups}）`
-            : `${S.text.saved}：${paths}`,
+          isTextModified(model)
+            ? S.edit.saveStillDirty
+            : backups > 0
+              ? `${S.text.saved}：${paths}（${S.text.savedBackupSuffix} ${backups}）`
+              : `${S.text.saved}：${paths}`,
         );
         // 子会话保存 → 父目录行回传（FR-SES-004）：父会话重扫后推 dir/delta，
         // 父标签即使不在前台也追平。父会话可能已被关闭，失败不得掩盖已成功的保存，
@@ -571,6 +578,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   // ---- 初始加载（缓存水合优先，避免引擎重开覆盖 UI 侧编辑）----
   useEffect(() => {
     let disposed = false;
+    mountedRef.current = true;
     // 差异文件跳转在同一标签内换会话：旧模型不得继续以"就绪"呈现（FR-DIR-071）
     const sessionChanged = liveSessionRef.current !== text.sessionId;
     liveSessionRef.current = text.sessionId;
@@ -667,13 +675,14 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           buildAlignedDocs(model.sections, model.leftLines, model.rightLines).left.rows,
           contextRowsRef.current,
         );
-        await rebuildAndRender(model);
         if (stale) {
-          // 只重放脏侧：干净侧也整侧重放会把引擎会话误标为已修改
+          // 先登记重放再等待渲染，认领中的非活动标签也不能提前保存旧引擎内容。
           const ops: TextEditOp[] = [];
           if (model.modifiedSides.left) ops.push(fullSideReplayOp('left', model.leftLines));
           if (model.modifiedSides.right) ops.push(fullSideReplayOp('right', model.rightLines));
-          if (ops.length > 0) await rediffAndRender(model, ops);
+          await rediffAndRender(model, ops);
+        } else {
+          await rebuildAndRender(model);
         }
         if (!disposed) {
           setLoadMs(performance.now() - startedAt);
@@ -685,6 +694,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     })();
     return () => {
       disposed = true;
+      mountedRef.current = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [text.sessionId, text.left.path, text.right.path]);

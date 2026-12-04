@@ -94,8 +94,8 @@ pub fn diff_rgba(
                     let da = i32::from(l[3]) - i32::from(r[3]);
                     dr.abs() > tol || dg.abs() > tol || db.abs() > tol || da.abs() > tol
                 }
-                // 单侧缺失（尺寸不同边缘）：计差异（FR-PIC-002 左上对齐）
-                _ => true,
+                (None, None) => false,
+                (Some(_), None) | (None, Some(_)) => true,
             };
             if diff {
                 diff_pixels += 1;
@@ -233,6 +233,26 @@ mod tests {
         assert_eq!(r.height, 64);
         assert_eq!(r.left_size, (64, 64));
         assert_eq!(r.right_size, (64, 32));
+    }
+
+    #[test]
+    fn crossed_dimensions_do_not_mark_absent_pixels_as_different() {
+        let left = solid(2, 1, [0, 0, 0, 255]);
+        let right = solid(1, 2, [0, 0, 0, 255]);
+        let r = diff_bytes(
+            &png_bytes(&left),
+            &png_bytes(&right),
+            &PictureDiffOptions {
+                block: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r.diff_pixels, 2);
+        assert_eq!(r.blocks.len(), 2);
+        assert!(r.blocks.iter().all(|b| (b.x, b.y) != (1, 1)));
+        assert!(r.blocks.iter().any(|b| (b.x, b.y) == (1, 0)));
+        assert!(r.blocks.iter().any(|b| (b.x, b.y) == (0, 1)));
     }
 
     #[test]

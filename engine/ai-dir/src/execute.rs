@@ -20,7 +20,7 @@ use ai_vfs::{EntryKind, StatInfo, VfsCaps, VfsPath, VfsProvider};
 use crate::CancelFlag;
 
 /// 操作侧
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Side {
     Left,
     Right,
@@ -36,7 +36,7 @@ impl std::fmt::Display for Side {
 }
 
 /// 执行级操作（PlannedOperation 展开后的统一形态；右键/批量操作直接构造）
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FileOp {
     /// 跨侧复制（FR-DIR-060）。
     /// `path` = 源侧真实 rel；`target_path` = 目标侧真实 rel（R3-03：平铺/手动
@@ -344,8 +344,281 @@ pub async fn execute_ops(
     report
 }
 
+/// 会话/同步入口：目录操作只展开快照中的可见路径，不重新枚举整树。
+/// 每个输入 op 仍只产生一个结果/进度事件，内部展开不泄露到协议。
+pub async fn execute_ops_scoped(
+    vfs: &dyn VfsProvider,
+    roots: &(VfsPath, VfsPath),
+    ops: &[FileOp],
+    rows: &[ai_protocol::DirRow],
+    opts: &ExecuteOptions,
+    mut progress: Option<&mut ProgressFn<'_>>,
+    cancel: &CancelFlag,
+) -> ExecuteReport {
+    let mut report = ExecuteReport {
+        total: ops.len(),
+        dry_run: opts.dry_run,
+        ..Default::default()
+    };
+    // 父目录操作和显式子项可以重叠；缓存内部结果，避免重复删除报失败。
+    let mut completed = std::collections::HashMap::<FileOp, OpResult>::new();
+    for (i, op) in ops.iter().enumerate() {
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(i + 1, ops.len(), op);
+        }
+        let result = if cancel.is_cancelled() {
+            report.cancelled = true;
+            OpResult {
+                op: op.clone(),
+                status: OpStatus::Skipped,
+                detail: Some("已取消".into()),
+            }
+        } else {
+            execute_scoped_one(vfs, roots, op, rows, opts, &mut completed).await
+        };
+        match result.status {
+            OpStatus::Succeeded => report.succeeded.push(result),
+            OpStatus::Failed => report.failed.push(result),
+            OpStatus::Skipped => report.skipped.push(result),
+        }
+    }
+    report
+}
+
+fn row_side_path(row: &ai_protocol::DirRow, side: Side) -> Option<&str> {
+    let (info, path) = match side {
+        Side::Left => (&row.left, &row.left_path),
+        Side::Right => (&row.right, &row.right_path),
+    };
+    info.as_ref().map(|_| path.as_deref().unwrap_or(&row.id))
+}
+
+#[derive(Clone)]
+struct ScopedStep {
+    op: FileOp,
+    directory: bool,
+}
+
+/// 仅使用真实侧路径；不是按行 id 或 basename 猜测子树。
+fn scoped_steps(op: &FileOp, rows: &[ai_protocol::DirRow]) -> Result<Vec<ScopedStep>, String> {
+    let (side, copy_to, moving) = match op {
+        FileOp::Copy { from, to, .. } => (*from, Some(*to), false),
+        FileOp::Move { from, to, .. } => (*from, Some(*to), true),
+        FileOp::Delete { side, .. } => (*side, None, false),
+        _ => return Ok(Vec::new()),
+    };
+    let parent = rows
+        .iter()
+        .find(|r| !r.hidden && row_side_path(r, side) == Some(op.path()))
+        .ok_or_else(|| format!("路径不在会话可见快照中: {}", op.path()))?;
+    let prefix = format!("{}/", op.path());
+    let mut entries: Vec<_> = rows
+        .iter()
+        .filter(|r| !r.hidden)
+        .filter_map(|r| {
+            let path = row_side_path(r, side)?;
+            (path == op.path()
+                || (parent.kind == ai_protocol::EntryKind::Dir && path.starts_with(&prefix)))
+            .then_some((path, r.kind == ai_protocol::EntryKind::Dir))
+        })
+        .collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    entries.dedup_by_key(|e| e.0);
+    let mut steps = Vec::new();
+    if let Some(to) = copy_to {
+        for &(path, directory) in &entries {
+            let target = format!("{}{}", op.target_rel(), &path[op.path().len()..]);
+            steps.push(ScopedStep {
+                op: FileOp::Copy {
+                    path: path.into(),
+                    target_path: Some(target),
+                    from: side,
+                    to,
+                },
+                directory,
+            });
+        }
+    }
+    if copy_to.is_none() || moving {
+        // 子项先删，最后仅尝试非递归删除目录；未列出的内容永不删除。
+        for &(path, directory) in entries.iter().rev() {
+            steps.push(ScopedStep {
+                op: FileOp::Delete {
+                    path: path.into(),
+                    side,
+                },
+                directory,
+            });
+        }
+    }
+    Ok(steps)
+}
+
+async fn validate_scoped_step(
+    vfs: &dyn VfsProvider,
+    roots: &(VfsPath, VfsPath),
+    step: &ScopedStep,
+    rows: &[ai_protocol::DirRow],
+) -> Result<(), String> {
+    for rel in step.op.all_rels() {
+        sanitize_rel(rel)?;
+    }
+    reject_symlink_escape(vfs, roots, &step.op).await?;
+    let stat = match &step.op {
+        FileOp::Copy { path, from, to, .. } => {
+            let dst = resolve(roots, *to, step.op.target_rel());
+            if vfs.stat(&dst).await.is_ok()
+                && !rows
+                    .iter()
+                    .any(|r| !r.hidden && row_side_path(r, *to) == Some(step.op.target_rel()))
+            {
+                return Err(format!("目标不在会话可见快照中: {}", step.op.target_rel()));
+            }
+            validate_copy_pair(vfs, &resolve(roots, *from, path), &dst).await?
+        }
+        FileOp::Delete { path, side } => {
+            let target = resolve(roots, *side, path);
+            if !vfs.capabilities_for(&target).has(VfsCaps::DELETE) {
+                return Err("目标侧不支持删除".into());
+            }
+            vfs.stat(&target)
+                .await
+                .map_err(|e| format!("目标不存在: {path}: {e}"))?
+        }
+        _ => unreachable!(),
+    };
+    if (stat.kind == EntryKind::Dir) != step.directory {
+        return Err(format!("快照后路径类型已改变: {}", step.op.path()));
+    }
+    Ok(())
+}
+
+async fn execute_scoped_one(
+    vfs: &dyn VfsProvider,
+    roots: &(VfsPath, VfsPath),
+    op: &FileOp,
+    rows: &[ai_protocol::DirRow],
+    opts: &ExecuteOptions,
+    completed: &mut std::collections::HashMap<FileOp, OpResult>,
+) -> OpResult {
+    let result = |status, detail| OpResult {
+        op: op.clone(),
+        status,
+        detail,
+    };
+    let steps = match scoped_steps(op, rows) {
+        Ok(steps) if steps.is_empty() => return execute_one(vfs, roots, op, opts).await,
+        Ok(steps) => steps,
+        Err(e) => return result(OpStatus::Failed, Some(e)),
+    };
+    // 整项预检（含子文件身份），失败时 Move 不得进入删源阶段。
+    for step in &steps {
+        if let Some(done) = completed.get(&step.op) {
+            if done.status == OpStatus::Failed {
+                return result(done.status, done.detail.clone());
+            }
+        } else if let Err(e) = validate_scoped_step(vfs, roots, step, rows).await {
+            return result(OpStatus::Failed, Some(e));
+        }
+    }
+    let mut retained = Vec::new();
+    let mut root_retained = false;
+    for step in &steps {
+        let done = if let Some(done) = completed.get(&step.op) {
+            done.clone()
+        } else {
+            let done = execute_scoped_step(vfs, roots, step, opts, completed).await;
+            completed.insert(step.op.clone(), done.clone());
+            done
+        };
+        if done.status == OpStatus::Failed {
+            return result(done.status, done.detail);
+        }
+        if done.status == OpStatus::Skipped && step.op.path() == op.path() {
+            root_retained = true;
+        }
+        if let Some(note) = done.detail {
+            retained.push(note);
+        }
+    }
+    result(
+        if root_retained {
+            OpStatus::Skipped
+        } else {
+            OpStatus::Succeeded
+        },
+        (!retained.is_empty()).then(|| retained.join("; ")),
+    )
+}
+
+async fn execute_scoped_step(
+    vfs: &dyn VfsProvider,
+    roots: &(VfsPath, VfsPath),
+    step: &ScopedStep,
+    opts: &ExecuteOptions,
+    completed: &std::collections::HashMap<FileOp, OpResult>,
+) -> OpResult {
+    let result = |status, detail| OpResult {
+        op: step.op.clone(),
+        status,
+        detail,
+    };
+    // 与预检共用同一展开清单，执行期间绝不调用递归 copy/remove。
+    let action = async {
+        match &step.op {
+            FileOp::Copy { path, from, to, .. } => {
+                let src = resolve(roots, *from, path);
+                let dst = resolve(roots, *to, step.op.target_rel());
+                validate_copy_pair(vfs, &src, &dst).await?;
+                if !opts.dry_run {
+                    mkdir_parents(vfs, roots, *to, step.op.target_rel()).await?;
+                    if step.directory {
+                        vfs.mkdir_all(&dst).await.map_err(|e| e.to_string())?;
+                    } else {
+                        copy_file_via(vfs, &src, &dst, step.op.target_rel()).await?;
+                    }
+                }
+            }
+            FileOp::Delete { path, side } => {
+                let target = resolve(roots, *side, path);
+                if step.directory {
+                    let remaining = vfs.list_dir(&target).await.map_err(|e| e.to_string())?;
+                    let has_remaining = remaining.iter().any(|entry| {
+                        let child = FileOp::Delete {
+                            path: format!("{path}/{}", entry.name),
+                            side: *side,
+                        };
+                        !opts.dry_run
+                            || !completed
+                                .get(&child)
+                                .is_some_and(|r| r.status == OpStatus::Succeeded)
+                    });
+                    if has_remaining {
+                        return Ok(Some(format!(
+                            "保留含范围外条目的目录: {path}（仅清理允许子项）"
+                        )));
+                    }
+                }
+                if !opts.dry_run {
+                    vfs.remove(&target, false)
+                        .await
+                        .map_err(|e| format!("非递归删除失败: {path}: {e}"))?;
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok::<Option<String>, String>(None)
+    }
+    .await;
+    match action {
+        Ok(Some(note)) => result(OpStatus::Skipped, Some(note)),
+        Ok(None) => result(OpStatus::Succeeded, None),
+        Err(e) => result(OpStatus::Failed, Some(e)),
+    }
+}
+
 /// 执行带独立根对的操作批次（P8 文件夹合并输出侧复用：
-/// 每个 op 携带自己的 (源根, 目标根) 对，进度/取消语义与 [`execute_ops`] 一致）。
+/// 每个 op 携带自己的 (逻辑左根, 逻辑右根)，进度/取消语义与 [`execute_ops`] 一致）。
 pub async fn execute_ops_with_roots(
     vfs: &dyn VfsProvider,
     items: &[(FileOp, VfsPath, VfsPath)],
@@ -359,7 +632,7 @@ pub async fn execute_ops_with_roots(
         dry_run: opts.dry_run,
         ..Default::default()
     };
-    for (i, (op, src_root, dst_root)) in items.iter().enumerate() {
+    for (i, (op, left_root, right_root)) in items.iter().enumerate() {
         if let Some(cb) = progress.as_deref_mut() {
             cb(i + 1, total, op);
         }
@@ -372,7 +645,7 @@ pub async fn execute_ops_with_roots(
             });
             continue;
         }
-        let result = execute_one(vfs, &(src_root.clone(), dst_root.clone()), op, opts).await;
+        let result = execute_one(vfs, &(left_root.clone(), right_root.clone()), op, opts).await;
         match result.status {
             OpStatus::Succeeded => report.succeeded.push(result),
             OpStatus::Failed => report.failed.push(result),
@@ -634,18 +907,16 @@ async fn validate(
         } => {
             let dst_rel = target_path.as_deref().unwrap_or(path);
             let src = resolve(roots, *from, path);
-            let src_stat = vfs
-                .stat(&src)
-                .await
-                .map_err(|e| format!("源不存在或不可读（{from}）: {path}: {e}"))?;
             let dst = resolve(roots, *to, dst_rel);
-            match vfs.stat(&dst).await {
-                Ok(dst_stat) => {
-                    type_conflict(&src_stat, &dst_stat, dst_rel)?;
-                    Ok(Some(format!("将覆盖目标（{to}）: {dst_rel}")))
-                }
-                Err(_) => Ok(None),
+            let src_stat = validate_copy_pair(vfs, &src, &dst).await?;
+            if src_stat.kind == EntryKind::Dir {
+                validate_copy_tree(vfs, &src, &dst).await?;
             }
+            Ok(vfs
+                .stat(&dst)
+                .await
+                .ok()
+                .map(|_| format!("将覆盖目标（{to}）: {dst_rel}")))
         }
         FileOp::Rename {
             path,
@@ -705,6 +976,76 @@ async fn validate(
             Ok(None)
         }
     }
+}
+
+async fn reject_same_object(
+    vfs: &dyn VfsProvider,
+    src: &VfsPath,
+    dst: &VfsPath,
+) -> Result<(), String> {
+    if vfs
+        .same_object(src, dst)
+        .await
+        .map_err(|e| format!("文件身份检查失败: {e}"))?
+    {
+        return Err(format!("拒绝复制/移动到同一物理对象: {src} → {dst}"));
+    }
+    Ok(())
+}
+
+/// 浅层校验，供整树预检与快照展开共用；目标尚不存在时也检查其祖先身份。
+async fn validate_copy_pair(
+    vfs: &dyn VfsProvider,
+    src: &VfsPath,
+    dst: &VfsPath,
+) -> Result<StatInfo, String> {
+    let st = vfs
+        .stat(src)
+        .await
+        .map_err(|e| format!("源不存在或不可读: {src}: {e}"))?;
+    reject_same_object(vfs, src, dst).await?;
+    if let Ok(dest) = vfs.stat(dst).await {
+        if dest.kind == EntryKind::Symlink {
+            return Err(format!("拒绝写入符号链接目标: {dst}"));
+        }
+        type_conflict(&st, &dest, dst.as_str())?;
+    }
+    if st.kind == EntryKind::Dir {
+        let mut parent = dst.as_str();
+        while let Some((p, _)) = parent.rsplit_once('/') {
+            if p.is_empty() || p.ends_with(':') {
+                break;
+            }
+            reject_same_object(vfs, src, &VfsPath::from(p))
+                .await
+                .map_err(|e| format!("拒绝目录复制到自身子树: {e}"))?;
+            parent = p;
+        }
+    }
+    Ok(st)
+}
+
+/// dry_run 与真实复制均先检查整树，避免子文件硬链接在执行时才被截断。
+fn validate_copy_tree<'a>(
+    vfs: &'a dyn VfsProvider,
+    src: &'a VfsPath,
+    dst: &'a VfsPath,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    Box::pin(async move {
+        for entry in vfs
+            .list_dir(src)
+            .await
+            .map_err(|e| format!("读源目录失败: {src}: {e}"))?
+        {
+            let child_src = src.join(&entry.name);
+            let child_dst = dst.join(&entry.name);
+            let st = validate_copy_pair(vfs, &child_src, &child_dst).await?;
+            if st.kind == EntryKind::Dir {
+                validate_copy_tree(vfs, &child_src, &child_dst).await?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// 文件↔目录类型冲突
@@ -779,6 +1120,7 @@ async fn copy_file_via(
     dst: &VfsPath,
     rel: &str,
 ) -> Result<(), String> {
+    reject_same_object(vfs, src, dst).await?;
     let copyable = |p: &VfsPath| vfs.capabilities_for(p).has(VfsCaps::COPY);
     if copyable(src) && copyable(dst) {
         return vfs
@@ -811,6 +1153,7 @@ async fn copy_tree_inner(
     dst_dir: &VfsPath,
     rel_prefix: &str,
 ) -> Result<(), String> {
+    validate_copy_pair(vfs, src_dir, dst_dir).await?;
     vfs.mkdir_all(dst_dir)
         .await
         .map_err(|e| format!("创建目录失败: {rel_prefix}: {e}"))?;
@@ -1002,6 +1345,179 @@ mod tests {
             operation_path: None,
             display_path: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn regression_copy_move_reject_physical_aliases() {
+        for routed in [false, true] {
+            for alias in [
+                "same",
+                "root_symlink",
+                "ancestor_symlink",
+                "hardlink",
+                "case",
+            ] {
+                for moving in [false, true] {
+                    for directory in [false, true] {
+                        if directory && alias == "hardlink" {
+                            continue;
+                        }
+                        let d = tempfile::tempdir().unwrap();
+                        let l = d.path().join("L");
+                        let r = d.path().join("R");
+                        std::fs::create_dir(&l).unwrap();
+                        if directory {
+                            std::fs::create_dir(l.join("f")).unwrap();
+                        } else {
+                            std::fs::write(l.join("f"), b"PRECIOUS").unwrap();
+                        }
+                        let dest = match alias {
+                            "same" => l.clone(),
+                            "root_symlink" => {
+                                std::os::unix::fs::symlink(&l, &r).unwrap();
+                                r
+                            }
+                            "ancestor_symlink" => {
+                                let link = d.path().join("alias");
+                                std::os::unix::fs::symlink(d.path(), &link).unwrap();
+                                link.join("L")
+                            }
+                            "hardlink" => {
+                                std::fs::create_dir(&r).unwrap();
+                                std::fs::hard_link(l.join("f"), r.join("f")).unwrap();
+                                r
+                            }
+                            _ => {
+                                let lower = d.path().join("l");
+                                if !lower.exists() {
+                                    continue;
+                                } // case-sensitive volume
+                                lower
+                            }
+                        };
+                        let roots = (
+                            VfsPath::parse(l.to_str().unwrap()).unwrap(),
+                            VfsPath::parse(dest.to_str().unwrap()).unwrap(),
+                        );
+                        let vfs: Box<dyn VfsProvider> = if routed {
+                            Box::new(ai_vfs::RouteFs::new())
+                        } else {
+                            Box::new(LocalFs::new())
+                        };
+                        let op = if moving {
+                            FileOp::Move {
+                                path: "f".into(),
+                                target_path: None,
+                                from: Side::Left,
+                                to: Side::Right,
+                            }
+                        } else {
+                            copy_l2r("f")
+                        };
+                        for dry_run in [true, false] {
+                            let report = execute_ops(
+                                vfs.as_ref(),
+                                &roots,
+                                std::slice::from_ref(&op),
+                                &opts(dry_run),
+                                None,
+                                &CancelFlag::new(),
+                            )
+                            .await;
+                            assert_eq!(
+                                report.failed.len(),
+                                1,
+                                "{alias} moving={moving} dir={directory} dry={dry_run}: {report:?}"
+                            );
+                            assert!(l.join("f").exists());
+                            if !directory {
+                                assert_eq!(std::fs::read(l.join("f")).unwrap(), b"PRECIOUS");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn regression_recursive_copy_move_reject_child_hardlink() {
+        for moving in [false, true] {
+            let (d, l, r) = make_trees().await;
+            std::fs::create_dir(d.path().join("R/tree")).unwrap();
+            std::fs::hard_link(d.path().join("L/tree/a.txt"), d.path().join("R/tree/a.txt"))
+                .unwrap();
+            let op = if moving {
+                FileOp::Move {
+                    path: "tree".into(),
+                    target_path: None,
+                    from: Side::Left,
+                    to: Side::Right,
+                }
+            } else {
+                copy_l2r("tree")
+            };
+            for dry_run in [true, false] {
+                let report = execute_ops(
+                    &LocalFs::new(),
+                    &(l.clone(), r.clone()),
+                    std::slice::from_ref(&op),
+                    &opts(dry_run),
+                    None,
+                    &CancelFlag::new(),
+                )
+                .await;
+                assert_eq!(report.failed.len(), 1, "{report:?}");
+                assert_eq!(
+                    std::fs::read(d.path().join("L/tree/a.txt")).unwrap(),
+                    b"a-L"
+                );
+                assert_eq!(
+                    std::fs::read(d.path().join("R/tree/a.txt")).unwrap(),
+                    b"a-L"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn regression_directory_copy_rejects_own_subtree_but_allows_siblings() {
+        let (d, l, _) = make_trees().await;
+        let roots = (l.clone(), l.join("tree"));
+        for dry_run in [true, false] {
+            let report = execute_ops(
+                &LocalFs::new(),
+                &roots,
+                &[copy_l2r("tree")],
+                &opts(dry_run),
+                None,
+                &CancelFlag::new(),
+            )
+            .await;
+            assert_eq!(report.failed.len(), 1, "{report:?}");
+            assert!(!d.path().join("L/tree/tree").exists());
+        }
+        let op = FileOp::Copy {
+            path: "tree".into(),
+            target_path: Some("sibling".into()),
+            from: Side::Left,
+            to: Side::Right,
+        };
+        let report = execute_ops(
+            &LocalFs::new(),
+            &(l.clone(), l),
+            &[op],
+            &opts(false),
+            None,
+            &CancelFlag::new(),
+        )
+        .await;
+        assert_eq!(report.succeeded.len(), 1, "{report:?}");
+        assert_eq!(
+            std::fs::read(d.path().join("L/sibling/a.txt")).unwrap(),
+            b"a-L"
+        );
     }
 
     #[tokio::test]

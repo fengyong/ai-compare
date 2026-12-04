@@ -807,14 +807,15 @@ try {
     JSON.stringify(edRightLines?.lines),
   );
 
-  // 末尾新增空行（编辑器里在最后一行按 Enter）：text 必须带行尾符
+  // 编辑器末尾 Enter 通过 EOF 标记表达，不是额外插入一个完整空行。
   const edEdit = await client.request('text/edit', {
     sessionId: 'e2e-edit-1',
-    edits: [{ side: 'left', start: 2, text: '\n' }],
+    edits: [],
+    leftTrailingEol: true,
   });
   ok(
     Number(edEdit?.rev) === 1 &&
-      edEdit?.leftLineCount === 3 &&
+      edEdit?.leftLineCount === 2 &&
       edEdit?.sectionCount === 0 &&
       Array.isArray(edEdit?.sections) &&
       edEdit.sections.length === 0,
@@ -825,7 +826,7 @@ try {
   const edSave = await client.request('text/save', { sessionId: 'e2e-edit-1', side: 'left' });
   const edEntry = (edSave?.saved ?? [])[0];
   ok(
-    edEntry?.side === 'left' && edEntry?.path === edFile && edEntry?.lineCount === 3,
+    edEntry?.side === 'left' && edEntry?.path === edFile && edEntry?.lineCount === 2,
     'D2 保存只写左侧并回传真实目标',
     JSON.stringify([edEntry?.side, edEntry?.path, edEntry?.lineCount]),
   );
@@ -854,9 +855,6 @@ try {
     start: 0,
     count: 10,
   });
-  // 已知边界（协议表达力）：行数组无法表达"末行为空且无行尾符"，因此
-  // "在最后一行按 Enter"落盘后是"补一个行尾符"，重开时引擎解析为 2 行
-  // （文件字节已由上面的精确断言钉住）。编辑器不在 UI 层遮掩这一点。
   ok(
     edReopen?.leftLineCount === 2 &&
       JSON.stringify(edReopenLines?.lines) === JSON.stringify(['alpha', 'beta']),
@@ -999,8 +997,8 @@ try {
   await client.request('text/save', { sessionId: 'e2e-blank-1', side: 'left', backup: false });
   await client.request('text/save', { sessionId: 'e2e-blank-1', side: 'right', backup: false });
   ok(
-    readFileSync(a1Left, 'utf8') === 'a\r\n\r\n\r\nb\r\nc\r\n',
-    'A1 左侧落盘：中间 2 空行 + 末尾补行尾符，全部 CRLF（空行不丢）',
+    readFileSync(a1Left, 'utf8') === 'a\r\n\r\n\r\nb\r\nc\r\n\r\n',
+    'A1 左侧落盘：中间 2 空行 + 末尾 1 空行，全部 CRLF（空行不丢）',
     JSON.stringify(readFileSync(a1Left, 'utf8')),
   );
   ok(
@@ -1014,8 +1012,8 @@ try {
     right: a1Right,
   });
   ok(
-    a1Re?.leftLineCount === 5 && a1Re?.rightLineCount === 4,
-    'A1 重开行数与落盘一致（末行空行受行数组表达力限制少 1 行，字节已对上）',
+    a1Re?.leftLineCount === 6 && a1Re?.rightLineCount === 4,
+    'A1 重开行数与编辑回执一致（末尾空行完整保留）',
     `${a1Re?.leftLineCount}/${a1Re?.rightLineCount}`,
   );
   await client.request('session/close', { sessionId: 'e2e-blank-2' });
@@ -1227,6 +1225,80 @@ try {
   await client.request('session/close', { sessionId: 'e2e-eol-2' });
   await client.request('session/close', { sessionId: 'e2e-eol-3' });
   await client.request('session/close', { sessionId: 'e2e-eol-4' });
+
+  for (const [name, original, expected] of [
+    ['lf', 'a', 'a\nb'],
+    ['crlf', 'head\r\na', 'head\r\na\r\nb'],
+  ]) {
+    const path = join(A3, `append-${name}.txt`);
+    const sessionId = `e2e-append-${name}`;
+    writeFileSync(path, original);
+    const opened = await client.request('text/open', { sessionId, left: path });
+    await client.request('text/edit', {
+      sessionId,
+      edits: [{ side: 'left', start: opened.leftLineCount, end: opened.leftLineCount, text: 'b' }],
+    });
+    const saved = await client.request('text/save', { sessionId, side: 'left', backup: false });
+    ok(
+      readFileSync(path, 'utf8') === expected &&
+        saved.saved[0].lineCount === opened.leftLineCount + 1,
+      `无尾换行 ${name} 文件追加行后落盘不粘连`,
+    );
+    await client.request('session/close', { sessionId });
+  }
+
+  const insertionTarget = join(A3, 'insertion.txt');
+  writeFileSync(insertionTarget, 'a\nb\n');
+  const insertionPatch = '--- a/insertion.txt\n+++ b/insertion.txt\n@@ -1,0 +2 @@\n+X\n';
+  const insertionDry = await client.request('text/patch/apply', {
+    root: A3,
+    patch: insertionPatch,
+    dryRun: true,
+    fuzz: 0,
+  });
+  ok(
+    insertionDry.allApplied && readFileSync(insertionTarget, 'utf8') === 'a\nb\n',
+    '零上下文插入补丁预演不修改文件',
+  );
+  const insertionApplied = await client.request('text/patch/apply', {
+    root: A3,
+    patch: insertionPatch,
+    dryRun: false,
+    fuzz: 0,
+  });
+  ok(
+    insertionApplied.allApplied && readFileSync(insertionTarget, 'utf8') === 'a\nX\nb\n',
+    '零上下文插入补丁按声明位置落盘',
+  );
+
+  const manualPaths = ['base', 'left', 'right'].map((side) => join(A3, `manual-${side}.txt`));
+  for (const [index, prefix] of ['B', 'L', 'R'].entries()) {
+    writeFileSync(manualPaths[index], `${prefix}1\r\n${prefix}2\r\n`);
+  }
+  await client.request('text/merge3/open', {
+    sessionId: 'e2e-manual-crlf',
+    base: manualPaths[0],
+    left: manualPaths[1],
+    right: manualPaths[2],
+  });
+  const manualSections = await client.request('text/merge3/sections', {
+    sessionId: 'e2e-manual-crlf',
+    offset: 0,
+    count: 10,
+  });
+  const manualConflict = manualSections.chunks.find((chunk) => chunk.unresolved);
+  await client.request('text/merge3/decide', {
+    sessionId: 'e2e-manual-crlf',
+    decisions: [{ chunkId: manualConflict.id, action: 'manual', text: 'L1\nL2' }],
+  });
+  const manualTarget = join(A3, 'manual-output.txt');
+  await client.request('text/merge3/save', {
+    sessionId: 'e2e-manual-crlf',
+    path: manualTarget,
+    backup: false,
+  });
+  ok(readFileSync(manualTarget, 'utf8') === 'L1\r\nL2\r\n', '三向合并手动提交保留 CRLF 内部行尾');
+  await client.request('session/close', { sessionId: 'e2e-manual-crlf' });
 
   // 4. P7：三向文本合并四方法（text/merge3/open|sections|decide|output）
   const m3 = await client.request('text/merge3/open', {
@@ -1630,6 +1702,36 @@ try {
     count: 10,
   });
   ok(tblSecs.rows.length > 0, 'reopen 后 table/sections 可取数据', `rows=${tblSecs.rows.length}`);
+
+  const keyedLeft = join(dir, 'keyed-left.csv');
+  const keyedRight = join(dir, 'keyed-right.csv');
+  writeFileSync(keyedLeft, 'id,value\n1,before\n2,stable\n');
+  writeFileSync(keyedRight, 'value,id\nafter,1\nstable,2\n');
+  for (const [columnAlign, keyColumn] of [
+    ['byLeftName', 0],
+    ['byRightName', 1],
+  ]) {
+    const sessionId = `e2e-keyed-${columnAlign}`;
+    const opened = await client.request('table/open', {
+      sessionId,
+      left: keyedLeft,
+      right: keyedRight,
+      options: { keyColumns: [keyColumn], columnAlign, skewTolerance: 0 },
+    });
+    const sections = await client.request('table/sections', { sessionId, offset: 0, count: 10 });
+    ok(
+      opened.summary.changedRows === 1 &&
+        opened.summary.sameRows === 1 &&
+        opened.summary.addedRows === 0 &&
+        opened.summary.removedRows === 0 &&
+        sections.rows[0].left === 0 &&
+        sections.rows[0].right === 0 &&
+        sections.rows[0].cells[keyColumn].left === '1' &&
+        sections.rows[0].cells[keyColumn].right === '1',
+      `表格 ${columnAlign} 键列随比较列映射`,
+    );
+    await client.request('session/close', { sessionId });
+  }
 
   const hexArgs = { sessionId: 'e2e-hex-1', left: binL, right: binR, options: null };
   const hexFirst = await client.request('hex/open', hexArgs);

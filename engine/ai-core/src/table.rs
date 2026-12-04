@@ -624,7 +624,7 @@ pub struct TableDiffModel {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableDiffOptions {
     pub parse: TableParseOptions,
-    /// 键列集（FR-TBL-003 键列；物理列下标，0 起；空 = 无键）
+    /// 键列集（FR-TBL-003 键列；对齐后的比较列下标，0 起；空 = 无键）
     pub key_columns: Vec<usize>,
     pub column_align: ColumnAlign,
     pub row_align: RowAlign,
@@ -681,47 +681,35 @@ fn diff_table_data_with_deadline(
     let columns = align_columns(left, right, opts.column_align);
     let imp = &opts.importance;
 
-    // 行比较键（对齐骨架用）：比较列视角拼接
-    let row_key = |side: &TableData, row: usize, which: Side| -> String {
-        let mut key = String::new();
-        for (ci, col) in columns.iter().enumerate() {
-            let idx = match which {
-                Side::Left => col.left,
-                Side::Right => col.right,
-            };
-            let v = idx.map(|i| side.cell(row, i)).unwrap_or("");
-            let ty = col.ty;
-            if ci > 0 {
-                key.push('\u{1}');
-            }
-            key.push_str(&cell_importance_key(v, ty, imp));
-        }
-        key
+    let row_key = |side: &TableData, row: usize, which: Side| -> Vec<Option<String>> {
+        columns
+            .iter()
+            .map(|col| {
+                let idx = match which {
+                    Side::Left => col.left,
+                    Side::Right => col.right,
+                };
+                idx.map(|i| cell_importance_key(side.cell(row, i), col.ty, imp))
+            })
+            .collect()
     };
 
-    // 键列键（键匹配用；键列按物理列取值，未命中列取空）
-    let key_col_key = |side: &TableData, row: usize, which: Side| -> String {
-        let mut key = String::new();
-        for (i, &kc) in opts.key_columns.iter().enumerate() {
-            if i > 0 {
-                key.push('\u{1}');
-            }
-            let v = match which {
-                Side::Left => side
-                    .rows
-                    .get(row)
-                    .and_then(|r| r.get(kc))
-                    .map(String::as_str),
-                Side::Right => side
-                    .rows
-                    .get(row)
-                    .and_then(|r| r.get(kc))
-                    .map(String::as_str),
-            }
-            .unwrap_or("");
-            key.push_str(&cell_importance_key(v, ColumnType::Text, imp));
-        }
-        key
+    let key_col_key = |side: &TableData, row: usize, which: Side| -> Vec<Option<String>> {
+        opts.key_columns
+            .iter()
+            .map(|&kc| {
+                let col = columns.get(kc)?;
+                let idx = match which {
+                    Side::Left => col.left,
+                    Side::Right => col.right,
+                }?;
+                Some(cell_importance_key(
+                    side.cell(row, idx),
+                    ColumnType::Text,
+                    imp,
+                ))
+            })
+            .collect()
     };
 
     let pairs: Vec<Option<usize>> = if !opts.key_columns.is_empty() {
@@ -916,15 +904,15 @@ fn push_single(
 fn key_pair_rows(
     left: &TableData,
     right: &TableData,
-    key_of: impl Fn(&TableData, usize, Side) -> String,
+    key_of: impl Fn(&TableData, usize, Side) -> Vec<Option<String>>,
 ) -> Vec<Option<usize>> {
-    let mut queues: std::collections::HashMap<String, VecDeque<usize>> =
+    let mut queues: std::collections::HashMap<Vec<Option<String>>, VecDeque<usize>> =
         std::collections::HashMap::new();
     for ri in 0..right.row_count() {
-        queues
-            .entry(key_of(right, ri, Side::Right))
-            .or_default()
-            .push_back(ri);
+        let key = key_of(right, ri, Side::Right);
+        if key.iter().all(Option::is_some) {
+            queues.entry(key).or_default().push_back(ri);
+        }
     }
     let mut pairs = vec![None; left.row_count()];
     let mut last_right: isize = -1;
@@ -956,7 +944,7 @@ fn emit_keyed_rows(
     pairs: &[Option<usize>],
     columns: &[ComparisonColumn],
     opts: &TableDiffOptions,
-    row_key: &impl Fn(&TableData, usize, Side) -> String,
+    row_key: &impl Fn(&TableData, usize, Side) -> Vec<Option<String>>,
     rows: &mut Vec<TableDiffRow>,
     push_pair: &impl Fn(
         &mut Vec<TableDiffRow>,
@@ -1068,7 +1056,7 @@ fn emit_keyed_rows(
 fn emit_myers_rows(
     left: &TableData,
     right: &TableData,
-    row_key: &impl Fn(&TableData, usize, Side) -> String,
+    row_key: &impl Fn(&TableData, usize, Side) -> Vec<Option<String>>,
     columns: &[ComparisonColumn],
     imp: &TableImportance,
     rows: &mut Vec<TableDiffRow>,
@@ -1084,10 +1072,10 @@ fn emit_myers_rows(
     ),
     deadline: Instant,
 ) {
-    let lkeys: Vec<String> = (0..left.row_count())
+    let lkeys: Vec<_> = (0..left.row_count())
         .map(|i| row_key(left, i, Side::Left))
         .collect();
-    let rkeys: Vec<String> = (0..right.row_count())
+    let rkeys: Vec<_> = (0..right.row_count())
         .map(|i| row_key(right, i, Side::Right))
         .collect();
     let (ops, _degraded) = diff_seq_deadline(&lkeys, &rkeys, Some(deadline));
@@ -1597,6 +1585,54 @@ mod tests {
         assert_eq!(kinds(&m), vec!["same"], "列序打乱按名对齐后全同: {m:?}");
         assert_eq!(m.columns[0].name, "id");
         assert_eq!(m.columns[0].right, Some(1));
+    }
+
+    #[test]
+    fn keyed_columns_follow_comparison_column_mapping() {
+        for (align, key_column) in [(ColumnAlign::ByLeftName, 0), (ColumnAlign::ByRightName, 1)] {
+            let m = diff_tables(
+                "id,value\n1,before\n2,stable\n",
+                "value,id\nafter,1\nstable,2\n",
+                &TableDiffOptions {
+                    key_columns: vec![key_column],
+                    column_align: align,
+                    skew_tolerance: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(kinds(&m), vec!["changed", "same"], "{align:?}: {m:?}");
+            assert_eq!((m.rows[0].left, m.rows[0].right), (Some(0), Some(0)));
+        }
+    }
+
+    #[test]
+    fn composite_keys_preserve_cell_boundaries() {
+        let m = diff_tables(
+            "first,second,value\na\u{1}b,c,before\n",
+            "first,second,value\na,b\u{1}c,after\n",
+            &TableDiffOptions {
+                key_columns: vec![0, 1],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(kinds(&m), vec!["removed", "added"], "{m:?}");
+    }
+
+    #[test]
+    fn missing_key_column_does_not_match_an_empty_key() {
+        let m = diff_tables(
+            "id,value\n,before\n",
+            "value\nafter\n",
+            &TableDiffOptions {
+                key_columns: vec![0],
+                column_align: ColumnAlign::ByLeftName,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(kinds(&m), vec!["removed", "added"], "{m:?}");
     }
 
     #[test]

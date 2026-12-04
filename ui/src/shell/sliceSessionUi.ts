@@ -4,13 +4,14 @@ import { S } from '../strings';
 import type { SessionSlice, ShellStore } from './shellState';
 import { sessionIdOfTab } from '../views/report/reportModel';
 import { nextToolbarLayout } from './menuModel';
-import { closeGuardKind, firstPendingGuard, hasContentEdits, remainingSides } from './closeGuard';
-import { applySavedEntries, runTextSave, saveRequestsFor } from '../views/text-compare/textSave';
-import { getTextSession } from '../views/text-compare/textModel';
+import { closeGuardKind, firstPendingGuard, hasContentEdits } from './closeGuard';
+import { saveTextSession, saveRequestsFor } from '../views/text-compare/textSave';
+import { getTextSession, isTextModified } from '../views/text-compare/textModel';
 import { getEditDoc, isDocDirty } from '../views/text-edit/editModel';
 import { saveEditDoc, savedNotice } from '../views/text-edit/textEditSave';
 import { sessionKindOfTab, specsOfTab } from './sessionSpecs';
 import * as engine from '../ipc/engineProcess';
+import { saveMergeOutputForTab } from '../views/merge3/mergeSave';
 
 /** 会话 slice（SES-001~006）：打开已保存会话 / 保存 / 另存 / 锁定 / 关闭确认 */
 export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> = (set, get) => ({
@@ -245,6 +246,12 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
           return;
         }
         const tab = get().findTab(tabId)?.tab;
+        // 保存回执后、关闭续跑前仍可能有新输入；统一清脏会静默丢弃。
+        if (tab && hasContentEdits(tab)) {
+          get().setNotice(S.edit.saveStillDirty);
+          set({ closeGuard: null, pendingClose: null });
+          return;
+        }
         if (tab && closeGuardKind(tab) === 'session') {
           set({ closeGuard: { tabId, kind: 'session' } });
           return;
@@ -276,6 +283,12 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
 
   async saveContentForTab(tabId) {
     const tab = get().findTab(tabId)?.tab;
+    if (tab?.kind === 'merge3' && tab.merge3) {
+      // 交接给路径/覆盖对话框，避免旧守卫仍能重复点击「保存/丢弃」。
+      // pendingClose 保留，只有真正保存成功且无新修改才由原流程续跑。
+      if (get().closeGuard?.tabId === tabId) set({ closeGuard: null });
+      return saveMergeOutputForTab(tabId, get);
+    }
     // D2：独立文本编辑（单文件）——先收敛引擎再落盘，失败保留编辑内容
     if (tab?.kind === 'edit' && tab.edit) {
       const doc = getEditDoc(tab.edit.sessionId);
@@ -298,9 +311,13 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
     const sessionId = tab?.text?.sessionId;
     const dirty = tab?.contentDirty;
     if (!tab || !sessionId || !dirty) return true;
-    const out = await runTextSave(sessionId, saveRequestsFor(dirty), { save: engine.saveText });
-    applySavedEntries(getTextSession(sessionId), out.saved);
-    get().markContentDirty(tabId, remainingSides(dirty, out.saved));
+    const model = getTextSession(sessionId);
+    if (!model) {
+      get().setNotice(S.text.rediffResyncFailed);
+      return false;
+    }
+    const out = await saveTextSession(model, saveRequestsFor(dirty), { save: engine.saveText });
+    get().markContentDirty(tabId, model.modifiedSides);
     if (out.unsupported) {
       get().setNotice(S.text.saveUnsupported);
       return false;
@@ -309,8 +326,14 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
       get().setNotice(`${S.text.saveFail}: ${out.error}`);
       return false;
     }
-    get().setNotice(`${S.text.saved}：${out.saved.map((e) => e.path).join('、')}`);
-    return true;
+    const stillDirty = isTextModified(model);
+    get().setNotice(
+      stillDirty
+        ? S.edit.saveStillDirty
+        : `${S.text.saved}：${out.saved.map((e) => e.path).join('、')}`,
+    );
+    // 保存期间可能又有输入：落盘成功不等于可以关闭并丢弃最新编辑。
+    return !stillDirty;
   },
 
   async requestAppExit() {

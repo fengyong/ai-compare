@@ -129,7 +129,9 @@ describe('R3-05 关闭守卫：文件编辑链路', () => {
   });
 
   it('落盘失败 → 不关闭标签，编辑保留（不得静默丢弃）', async () => {
-    addTabs(textTab('t1'));
+    const tab = textTab('t1');
+    addTabs(tab);
+    seedModel(tab, { left: true, right: false });
     useShell.getState().markContentDirty('t1', { left: true, right: false });
     vi.spyOn(engine, 'saveText').mockRejectedValue(new Error('磁盘只读'));
 
@@ -146,7 +148,9 @@ describe('R3-05 关闭守卫：文件编辑链路', () => {
   });
 
   it('引擎无 text/save 能力 → 提示未保存且不关闭', async () => {
-    addTabs(textTab('t1'));
+    const tab = textTab('t1');
+    addTabs(tab);
+    seedModel(tab, { left: false, right: true });
     useShell.getState().markContentDirty('t1', { left: false, right: true });
     vi.spyOn(engine, 'saveText').mockResolvedValue(null);
 
@@ -155,6 +159,20 @@ describe('R3-05 关闭守卫：文件编辑链路', () => {
 
     expect(useShell.getState().findTab('t1')).toBeDefined();
     expect(useShell.getState().notice).toContain('text/save');
+  });
+
+  it('脏标签缺少缓存模型时拒绝保存旧引擎内容，不绕过关闭守卫', async () => {
+    const tab = textTab('missing-model');
+    addTabs(tab);
+    useShell.getState().markContentDirty(tab.id, { left: true, right: false });
+    const save = vi
+      .spyOn(engine, 'saveText')
+      .mockResolvedValue(saveResult(tab.text!.sessionId, ['left']));
+    expect(await useShell.getState().saveContentForTab(tab.id)).toBe(false);
+    await useShell.getState().closeTab(tab.id);
+    await useShell.getState().resolveCloseGuard('save');
+    expect(save).not.toHaveBeenCalled();
+    expect(useShell.getState().findTab(tab.id)?.tab.contentDirty?.left).toBe(true);
   });
 
   it('「不保存关闭」丢弃编辑并关闭；「取消」保留标签与脏标记', async () => {
@@ -180,6 +198,7 @@ describe('R3-05 关闭守卫：文件编辑链路', () => {
       dirty: true,
     });
     addTabs(tab);
+    seedModel(tab, { left: true, right: false });
     useShell.getState().markContentDirty('t1', { left: true, right: false });
     vi.spyOn(engine, 'saveText').mockImplementation(async (p: TextSaveParams) =>
       saveResult(p.sessionId, ['left']),
@@ -232,7 +251,11 @@ describe('R3-05 关闭守卫：批量动作必须续跑', () => {
   });
 
   it('关闭其他标签：确认后继续关闭剩余脏标签，保留指定标签', async () => {
-    addTabs(textTab('keep'), textTab('t1'), textTab('t2'));
+    const t1 = textTab('t1');
+    const t2 = textTab('t2');
+    addTabs(textTab('keep'), t1, t2);
+    seedModel(t1, { left: true, right: false });
+    seedModel(t2, { left: true, right: false });
     useShell.getState().markContentDirty('t1', { left: true, right: false });
     useShell.getState().markContentDirty('t2', { left: true, right: false });
 

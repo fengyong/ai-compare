@@ -7,7 +7,7 @@
  * 互补：这里验证**组件真实渲染 + 真实交互**（下拉改写、按钮点击）后，
  * 送进引擎的执行载荷确实是换向后的真实侧地址。
  */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as MockedModule from '../../ipc/engineProcess';
 import type { DirDelta, DirExecuteParams, DirRow, PlannedOperation } from '../../protocol/types';
@@ -60,11 +60,15 @@ function pairedRow(): DirRow {
 
 function seedRows(rows: DirRow[]): void {
   releaseDirCache(SID);
+  applyRows(rows);
+}
+
+function applyRows(rows: DirRow[], removals: string[] = []): void {
   const delta: DirDelta = {
     sessionId: SID,
-    rev: 1,
+    rev: getDirCache(SID).getSnapshot() + 1,
     upserts: rows,
-    removals: [],
+    removals,
     stats: {
       total: rows.length,
       same: 0,
@@ -110,6 +114,31 @@ function pairedPlan(): PlannedOperation[] {
   ];
 }
 
+function orphanRow(): DirRow {
+  return {
+    ...pairedRow(),
+    id: 'orphan.txt',
+    name: 'orphan.txt',
+    left: undefined,
+    leftPath: undefined,
+    rightPath: 'right/orphan.txt',
+    status: 'rightOnly',
+  };
+}
+
+function mirrorPlan(): PlannedOperation[] {
+  return [
+    ...pairedPlan(),
+    {
+      op: 'deleteRight',
+      path: 'orphan.txt',
+      reason: 'preset:MirrorLeftToRight',
+      operationPath: 'right/orphan.txt',
+      displayPath: 'right/orphan.txt',
+    },
+  ];
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   mockOpenFolder.mockResolvedValue({
@@ -140,6 +169,127 @@ afterEach(() => {
 });
 
 describe('文件夹同步组件（3B：异名目录 → 预览 → 改写 → 落盘）', () => {
+  it('空缓存挂载后，delta 增删及隐藏状态变化更新已加载行数', async () => {
+    expect(getDirCache(SID).getRows()).toEqual([]);
+    render(<FolderSyncView tab={syncTab()} />);
+    await screen.findByText('0 行已加载');
+
+    act(() => applyRows([pairedRow(), { ...orphanRow(), hidden: true }]));
+    expect(screen.getByText('1 行已加载')).toBeTruthy();
+
+    act(() => applyRows([orphanRow()]));
+    expect(screen.getByText('2 行已加载')).toBeTruthy();
+
+    act(() => applyRows([], ['a.txt']));
+    expect(screen.getByText('1 行已加载')).toBeTruthy();
+  });
+
+  it.each([true, false])(
+    '空缓存收到 delta 后，保留孤立项=%s 时预览和执行遵循删除策略',
+    async (keepOrphans) => {
+      mockPlanOperations.mockResolvedValue({ sessionId: SID, plan: mirrorPlan(), total: 2 });
+      expect(getDirCache(SID).getRows()).toEqual([]);
+      render(<FolderSyncView tab={syncTab()} />);
+      await screen.findByText('0 行已加载');
+
+      act(() => applyRows([pairedRow(), orphanRow()]));
+      if (keepOrphans) {
+        fireEvent.click(screen.getByRole('checkbox', { name: '保留孤立项（不删除）' }));
+      }
+      fireEvent.click(screen.getByRole('button', { name: '生成计划' }));
+      await screen.findByText('同步计划预览');
+
+      const orphan = screen.getByText('right/orphan.txt').closest('.aic-sync-tr')!;
+      expect(orphan.firstElementChild?.textContent).toContain(
+        keepOrphans ? '保持不变' : '删除右侧',
+      );
+      expect(orphan.classList.contains('warn')).toBe(!keepOrphans);
+      expect(orphan.textContent?.includes('strategy:keepOrphans')).toBe(keepOrphans);
+
+      fireEvent.click(screen.getByRole('button', { name: `立即同步（${keepOrphans ? 1 : 2}）` }));
+      await waitFor(() => expect(mockExecuteOperations).toHaveBeenCalledTimes(1));
+      expect(mockExecuteOperations.mock.calls[0][0]).toEqual({
+        sessionId: SID,
+        ops: [
+          { kind: 'copy', path: 'a.txt', side: 'left', targetSide: 'right', targetPath: 'b.txt' },
+          ...(keepOrphans ? [] : [{ kind: 'delete', path: 'right/orphan.txt', side: 'right' }]),
+        ],
+      });
+    },
+  );
+
+  it('计划等待期间的 delta 参与保留孤立项策略，不发送右侧删除载荷', async () => {
+    let finishPlan!: () => void;
+    mockPlanOperations.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishPlan = () => resolve({ sessionId: SID, plan: mirrorPlan(), total: 2 });
+        }),
+    );
+    expect(getDirCache(SID).getRows()).toEqual([]);
+    render(<FolderSyncView tab={syncTab()} />);
+    await screen.findByText('0 行已加载');
+    fireEvent.click(screen.getByRole('checkbox', { name: '保留孤立项（不删除）' }));
+    fireEvent.click(screen.getByRole('button', { name: '生成计划' }));
+    expect(mockPlanOperations).toHaveBeenCalledTimes(1);
+
+    act(() => applyRows([pairedRow(), orphanRow()]));
+    await act(async () => finishPlan());
+    await screen.findByText('同步计划预览');
+
+    const orphan = screen.getByText('right/orphan.txt').closest('.aic-sync-tr')!;
+    expect(orphan.firstElementChild?.textContent).toContain('保持不变');
+    expect(orphan.classList.contains('warn')).toBe(false);
+    expect(orphan.textContent).toContain('strategy:keepOrphans');
+    fireEvent.click(screen.getByRole('button', { name: '立即同步（1）' }));
+    await waitFor(() => expect(mockExecuteOperations).toHaveBeenCalledTimes(1));
+    expect(mockExecuteOperations.mock.calls[0][0]).toEqual({
+      sessionId: SID,
+      ops: [
+        { kind: 'copy', path: 'a.txt', side: 'left', targetSide: 'right', targetPath: 'b.txt' },
+      ],
+    });
+  });
+
+  it('逐项改写复用计划返回时的行快照，不混用发起时或后续 delta 的地址', async () => {
+    seedRows([pairedRow()]);
+    let finishPlan!: () => void;
+    mockPlanOperations.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishPlan = () => resolve({ sessionId: SID, plan: pairedPlan(), total: 1 });
+        }),
+    );
+    render(<FolderSyncView tab={syncTab()} />);
+    await screen.findByText('1 行已加载');
+    fireEvent.click(screen.getByRole('button', { name: '生成计划' }));
+    expect(mockPlanOperations).toHaveBeenCalledTimes(1);
+
+    act(() =>
+      applyRows([{ ...pairedRow(), leftPath: 'snapshot/a.txt', rightPath: 'snapshot/b.txt' }]),
+    );
+    await act(async () => finishPlan());
+    await screen.findByText('同步计划预览');
+
+    act(() => applyRows([{ ...pairedRow(), leftPath: 'later/a.txt', rightPath: 'later/b.txt' }]));
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'copyRightToLeft' } });
+    expect(screen.getByText('snapshot/a.txt')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '立即同步（1）' }));
+    await waitFor(() => expect(mockExecuteOperations).toHaveBeenCalledTimes(1));
+    expect(mockExecuteOperations.mock.calls[0][0]).toEqual({
+      sessionId: SID,
+      ops: [
+        {
+          kind: 'copy',
+          path: 'snapshot/b.txt',
+          side: 'right',
+          targetSide: 'left',
+          targetPath: 'snapshot/a.txt',
+        },
+      ],
+    });
+  });
+
   it('异名配对行：预览显示右侧真实地址，执行载荷按左→右真实路径', async () => {
     seedRows([pairedRow()]);
     render(<FolderSyncView tab={syncTab()} />);

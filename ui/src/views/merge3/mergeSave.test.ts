@@ -1,6 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import { runMergeSave, type MergeSaveIO, type MergeSaveOptions } from './mergeSave';
-import type { MergeSaveParams, MergeSaveResult } from '../../protocol/types';
+import {
+  runMergeSave,
+  openMergeSession,
+  submitMergeDecisions,
+  deleteMergeSession,
+  type MergeSaveIO,
+  type MergeSaveOptions,
+} from './mergeSave';
+import type {
+  MergeDecideResult,
+  MergeOpenParams,
+  MergeOpenResult,
+  MergeOutputResult,
+  MergeSectionsResult,
+  MergeSaveParams,
+  MergeSaveResult,
+} from '../../protocol/types';
+import { MockEngine } from '../../ipc/mockEngine';
+import { MockTransport } from '../../ipc/mockTransport';
+import { RpcClient } from '../../protocol/client';
 
 /**
  * 合并输出落盘控制器（R3-20，FR-TMRG-006）：覆盖警示先于写入、
@@ -40,6 +58,41 @@ function recorder(impl?: (p: MergeSaveParams) => Promise<MergeSaveResult | null>
   };
   return { calls, confirmed, order, io };
 }
+
+it('会话打开缓存保护真实 MockEngine 的手动决策，不触发重复 open 的 411', async () => {
+  const sessionId = 'merge-open-cache';
+  const client = new RpcClient(new MockTransport(new MockEngine()));
+  await client.ready;
+  const params: MergeOpenParams = { sessionId, base: '/base', left: '/left', right: '/right' };
+  const open = (p: MergeOpenParams) => client.request<MergeOpenResult>('text/merge3/open', p);
+  try {
+    const first = openMergeSession(params, open);
+    expect(openMergeSession(params, open)).toBe(first); // StrictMode 同时挂载
+    await first;
+    const chunks = await client.request<MergeSectionsResult>('text/merge3/sections', {
+      sessionId,
+      offset: 0,
+      count: 200,
+    });
+    const chunkId = chunks.chunks.find((chunk) => chunk.unresolved)!.id;
+    await submitMergeDecisions(
+      sessionId,
+      [{ chunkId, action: 'manual', text: 'keep manual output' }],
+      (p) => client.request<MergeDecideResult>('text/merge3/decide', p),
+    );
+    await openMergeSession(params, open); // 标签重挂载：MockEngine 的原始 open 此时会 411
+    const output = await client.request<MergeOutputResult>('text/merge3/output', {
+      sessionId,
+      mode: 'plain',
+      markerStyle: 'merge',
+    });
+    expect(output.text).toContain('keep manual output');
+    expect(output.decidedCount).toBe(1);
+  } finally {
+    deleteMergeSession(sessionId);
+    await client.close();
+  }
+});
 
 describe('runMergeSave：覆盖警示与写入顺序', () => {
   it('先警示后写入，目标路径 trim 后传给引擎', async () => {

@@ -211,6 +211,13 @@ impl VfsProvider for RouteFs {
         self.route(path)?.read_range(path, offset, len).await
     }
 
+    async fn same_object(&self, from: &VfsPath, to: &VfsPath) -> Result<bool, VfsError> {
+        match (scheme_of(from.as_str()), scheme_of(to.as_str())) {
+            (None, None) => self.local.same_object(from, to).await,
+            _ => Ok(from == to),
+        }
+    }
+
     async fn stat(&self, path: &VfsPath) -> Result<StatInfo, VfsError> {
         self.route(path)?.stat(path).await
     }

@@ -181,8 +181,9 @@ impl LineTable {
     /// 行区间替换（编辑增量重 diff 的行表落盘）：
     /// `[start, end)` 行被 `new_text` 按行分割后的内容替换。
     ///
-    /// 行尾修正：拼接结果若不在文件末尾且新内容末行缺行尾符，则继承被替换
-    /// 首行的行尾风格（缺省 LF），保证文件仍可无损还原为规整文本。
+    /// 行尾修正：非空新内容前的旧行若缺行尾符，补原表主导行尾；新内容末行
+    /// 后若仍有旧行且缺行尾符，则继承被替换首行的行尾风格（缺省 LF）。
+    /// 文件末行本身不补尾换行，保证文件仍可无损还原为规整文本。
     pub fn replace_lines(&mut self, start: usize, end: usize, new_text: &str) {
         let entries = LineTable::from_text(new_text).lines;
         self.replace_lines_entries(start, end, entries);
@@ -199,6 +200,10 @@ impl LineTable {
             start <= end && end <= self.lines.len(),
             "replace_lines 区间越界"
         );
+        // 旧末行成为非空新内容的前驱时补分隔；空插入不改变原 EOF 语义。
+        if !new_lines.is_empty() && start > 0 && self.lines[start - 1].ending == LineEnding::None {
+            self.lines[start - 1].ending = self.dominant_eol();
+        }
         // 行尾修正：中段拼接时末行必须带行尾
         if end < self.lines.len() {
             if let Some(last) = new_lines.last_mut() {
@@ -444,6 +449,54 @@ mod tests {
         let mut lt = t("a\r\nb\r\nc\r\n");
         lt.replace_lines(1, 2, "X"); // 缺行尾
         assert_eq!(lt.to_text(), "a\r\nX\r\nc\r\n");
+    }
+
+    #[test]
+    fn replace_lines_append_separates_unterminated_predecessor() {
+        for (original, expected) in [
+            ("a", "a\nb"),
+            ("head\na", "head\na\nb"),
+            ("head\r\na", "head\r\na\r\nb"),
+            ("head\ra", "head\ra\rb"),
+            ("h1\nh2\r\nh3\r\na", "h1\nh2\r\nh3\r\na\r\nb"),
+        ] {
+            let mut lt = t(original);
+            let end = lt.len();
+            lt.replace_lines(end, end, "b");
+            assert_eq!(lt.to_text(), expected, "original={original:?}");
+            assert_eq!(lt.len(), end + 1);
+            assert!(!lt.ends_with_eol(), "新末行仍无尾换行");
+            assert_eq!(t(&lt.to_text()), lt, "序列化不能把相邻行粘连");
+        }
+    }
+
+    #[test]
+    fn replace_lines_entries_append_keeps_new_endings() {
+        let mut lt = t("head\r\na");
+        lt.replace_lines_entries(2, 2, t("X\nY\n").lines);
+        assert_eq!(lt.to_text(), "head\r\na\r\nX\nY\n");
+        assert_eq!(lt.len(), 4);
+        assert!(lt.ends_with_eol());
+        assert_eq!(t(&lt.to_text()), lt);
+    }
+
+    #[test]
+    fn replace_lines_does_not_add_unneeded_final_newline() {
+        for (original, start, end, new_text, expected) in [
+            ("", 0, 0, "", ""),
+            ("", 0, 0, "b", "b"),
+            ("a", 1, 1, "", "a"),
+            ("head\r\na", 2, 2, "", "head\r\na"),
+            ("head\r\na", 0, 1, "X", "X\r\na"),
+            ("head\r\na", 0, 1, "", "a"),
+            ("a", 0, 1, "b", "b"),
+            ("a\n", 1, 1, "b", "a\nb"),
+        ] {
+            let mut lt = t(original);
+            lt.replace_lines(start, end, new_text);
+            assert_eq!(lt.to_text(), expected, "original={original:?}");
+            assert!(!lt.ends_with_eol());
+        }
     }
 
     #[test]

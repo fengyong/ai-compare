@@ -2603,10 +2603,27 @@ async fn dir_execute(
         }
     }
 
-    let report = ai_dir::execute::execute_ops(
+    // 受限执行只触碰快照里的路径：惰性会话若只扫到顶层，目录操作会漏掉未展开的后代。
+    if let Some(model) = &model {
+        for op in &ops {
+            for rel in op.all_rels() {
+                model.expand_for_execute(rel).await;
+            }
+        }
+    }
+
+    let rows = if let Some(model) = &model {
+        model.rows_snapshot().await
+    } else if let Some(scan) = &scan {
+        ai_dir::rows_from_arena(&scan.arena)
+    } else {
+        return Err(bad_params("会话缺少目录路径快照"));
+    };
+    let report = ai_dir::execute::execute_ops_scoped(
         ctx.vfs.as_ref(),
         &roots,
         &ops,
+        &rows,
         &ai_dir::ExecuteOptions { dry_run },
         None,
         cancel,
@@ -2659,7 +2676,26 @@ async fn dir_execute(
                 ctx.vfs.as_ref(),
                 &roots.0,
                 &roots.1,
-                &ai_dir::DirScanOptions::default(),
+                &ai_dir::DirScanOptions {
+                    // 保持已展开的扫描深度，否则首批操作后的默认 depth=1
+                    // 会丢失子项快照，让下一批目录操作只剩目录壳。
+                    depth: Some(
+                        old_scan
+                            .arena
+                            .iter()
+                            .filter(|n| n.expanded)
+                            .map(|n| {
+                                if n.rel_path.is_empty() {
+                                    1
+                                } else {
+                                    n.rel_path.split('/').count() as u32 + 1
+                                }
+                            })
+                            .max()
+                            .unwrap_or(1),
+                    ),
+                    ..Default::default()
+                },
                 &ai_dir::ByNameAligner,
                 cancel,
             )
@@ -2677,7 +2713,6 @@ async fn dir_execute(
             if let Some(Session::Dir(data)) = sessions.get_mut(&session_id) {
                 data.scan = Some(rescanned);
             }
-            let _ = old_scan;
         }
     }
 
@@ -6356,8 +6391,8 @@ mod p10_tests {
         .await;
         assert_eq!(
             std::fs::read(&left).unwrap(),
-            b"a\r\n\r\n\r\nb\r\nc\r\n".to_vec(),
-            "左侧：中间 2 空行 + 末尾补的行尾符，全部 CRLF"
+            b"a\r\n\r\n\r\nb\r\nc\r\n\r\n".to_vec(),
+            "左侧：中间 2 空行 + 末尾完整空行，全部 CRLF"
         );
         assert_eq!(
             std::fs::read(&right).unwrap(),
@@ -6365,7 +6400,7 @@ mod p10_tests {
             "右侧：a 之后插入的空行 + 原文按 CRLF 归一"
         );
 
-        // 5) 重开：行表与落盘一致（末尾空行因无行尾符表达力少 1 行，字节已对上）
+        // 重开必须保留实际插入的末尾空行。
         let reopen = value_of(
             text_open(
                 Some(json!({"sessionId":"blank-2","left":lpath,"right":rpath})),
@@ -6374,7 +6409,7 @@ mod p10_tests {
             .await,
         )
         .await;
-        assert_eq!(reopen["leftLineCount"], 5, "重开：a/空/空/b/c");
+        assert_eq!(reopen["leftLineCount"], 6, "重开：a/空/空/b/c/空");
         assert_eq!(reopen["rightLineCount"], 4, "重开：空/a/b/c");
         drop(dir);
     }
@@ -9650,6 +9685,241 @@ mod r3_03_rpc_tests {
             Handled::Value(v) => v,
             Handled::WithNotifications { response, .. } => response,
         }
+    }
+
+    #[tokio::test]
+    async fn regression_rpc_directory_scope_preserves_filtered_and_unseen_data() {
+        for reverse in [false, true] {
+            for action in ["copy", "delete", "move"] {
+                let d = tempfile::tempdir().unwrap();
+                let source = d.path().join("source");
+                let target = d.path().join("target");
+                for root in [&source, &target] {
+                    std::fs::create_dir_all(root.join("d/excluded")).unwrap();
+                    std::fs::write(
+                        root.join("d/visible.txt"),
+                        if root == &source { b"NEW" } else { b"old" },
+                    )
+                    .unwrap();
+                    std::fs::write(
+                        root.join("d/secret.log"),
+                        if root == &source {
+                            b"SOURCE"
+                        } else {
+                            b"TARGET"
+                        },
+                    )
+                    .unwrap();
+                    std::fs::write(root.join("d/excluded/s"), b"KEEP").unwrap();
+                }
+                let c = ctx();
+                let (tx, _rx) = chan();
+                let (l, r) = if reverse {
+                    (&target, &source)
+                } else {
+                    (&source, &target)
+                };
+                call(
+                    &c,
+                    "dir/open",
+                    json!({
+                        "sessionId": "scope", "left": l, "right": r, "depth": 16,
+                        "criteria": {"contentCompare": "always"},
+                        "nameFilter": {"excludeFiles": ["*.log"], "excludeDirs": ["excluded"]}
+                    }),
+                    &tx,
+                )
+                .await;
+                let planned = call(&c, "dir/operate", json!({"sessionId": "scope", "preset": if reverse { "mirrorRightToLeft" } else { "mirrorLeftToRight" }, "paths": ["d"]}), &tx).await;
+                assert_eq!(planned["total"], 1);
+                assert_eq!(planned["plan"][0]["sourcePath"], "d");
+                // 扫描后新增项不在快照中，复制和删除都不能触及。
+                std::fs::write(source.join("d/after-scan.txt"), b"UNSEEN").unwrap();
+                let op = json!({"kind": action, "path": "d", "side": if reverse { "right" } else { "left" }});
+                for dry_run in [true, false] {
+                    let response = call(
+                        &c,
+                        "dir/execute",
+                        json!({"sessionId": "scope", "ops": [op.clone()], "dryRun": dry_run}),
+                        &tx,
+                    )
+                    .await;
+                    assert_eq!(response["total"], 1, "{response}");
+                    assert!(
+                        response["failed"].as_array().unwrap().is_empty(),
+                        "{response}"
+                    );
+                    let results: Vec<_> = ["succeeded", "skipped"]
+                        .iter()
+                        .flat_map(|k| response[k].as_array().unwrap())
+                        .collect();
+                    assert_eq!(
+                        results.len(),
+                        1,
+                        "expanded children must not replace the original result"
+                    );
+                    assert_eq!(results[0]["op"]["path"], "d", "{response}");
+                    assert_eq!(
+                        std::fs::read(source.join("d/secret.log")).unwrap(),
+                        b"SOURCE"
+                    );
+                    assert_eq!(std::fs::read(source.join("d/excluded/s")).unwrap(), b"KEEP");
+                    assert_eq!(
+                        std::fs::read(source.join("d/after-scan.txt")).unwrap(),
+                        b"UNSEEN"
+                    );
+                    assert_eq!(
+                        std::fs::read(target.join("d/secret.log")).unwrap(),
+                        b"TARGET"
+                    );
+                    assert!(!target.join("d/after-scan.txt").exists());
+                    assert_eq!(
+                        source.join("d/visible.txt").exists(),
+                        dry_run || action == "copy"
+                    );
+                    assert_eq!(
+                        std::fs::read(target.join("d/visible.txt")).unwrap(),
+                        if dry_run || action == "delete" {
+                            b"old"
+                        } else {
+                            b"NEW"
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    /// UI 真实配置（depth=1 + lazyScan）下，目录操作必须先把目标子树纳入快照：
+    /// 否则受限执行只看到顶层行，复制会静默产出空壳目录却报成功。
+    ///
+    /// 边界：从未展开过的子树在执行时才第一次列目录，因此扫描之后新增的条目也会
+    /// 纳入（用户只看到折叠行，等同于要求"按当前磁盘状态操作该目录"）；已经展开过
+    /// 的目录不重扫，扫描之后新增的条目仍在范围之外。名称过滤始终生效。
+    #[tokio::test]
+    async fn regression_rpc_lazy_shallow_scan_directory_copy_is_complete() {
+        for expand_first in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let source = d.path().join("source");
+            let target = d.path().join("target");
+            for root in [&source, &target] {
+                std::fs::create_dir_all(root.join("d/excluded")).unwrap();
+                std::fs::create_dir_all(root.join("d/sub")).unwrap();
+                std::fs::write(
+                    root.join("d/visible.txt"),
+                    if root == &source { b"NEW" } else { b"old" },
+                )
+                .unwrap();
+                std::fs::write(
+                    root.join("d/sub/deep.txt"),
+                    if root == &source { b"DEEP" } else { b"old!" },
+                )
+                .unwrap();
+                std::fs::write(
+                    root.join("d/secret.log"),
+                    if root == &source {
+                        b"SOURCE"
+                    } else {
+                        b"TARGET"
+                    },
+                )
+                .unwrap();
+                std::fs::write(root.join("d/excluded/s"), b"KEEP").unwrap();
+            }
+            let c = ctx();
+            let (tx, _rx) = chan();
+            let session = if expand_first {
+                "lazy-expanded"
+            } else {
+                "lazy"
+            };
+            call(
+                &c,
+                "dir/open",
+                json!({
+                    "sessionId": session, "left": source, "right": target,
+                    "depth": 1, "lazyScan": true,
+                    "criteria": {"contentCompare": "always"},
+                    "nameFilter": {"excludeFiles": ["*.log"], "excludeDirs": ["excluded"]}
+                }),
+                &tx,
+            )
+            .await;
+            if expand_first {
+                call(
+                    &c,
+                    "dir/expand",
+                    json!({"sessionId": session, "path": "d", "depth": 1}),
+                    &tx,
+                )
+                .await;
+            }
+            std::fs::write(source.join("d/after-scan.txt"), b"UNSEEN").unwrap();
+
+            let response = call(
+                &c,
+                "dir/execute",
+                json!({"sessionId": session, "ops": [{"kind": "copy", "path": "d", "side": "left"}]}),
+                &tx,
+            )
+            .await;
+
+            assert_eq!(response["total"], 1, "{response}");
+            assert!(
+                response["failed"].as_array().unwrap().is_empty(),
+                "{response}"
+            );
+            assert_eq!(std::fs::read(target.join("d/visible.txt")).unwrap(), b"NEW");
+            assert_eq!(
+                std::fs::read(target.join("d/sub/deep.txt")).unwrap(),
+                b"DEEP"
+            );
+            // 名称过滤项永远不在范围内
+            assert_eq!(
+                std::fs::read(target.join("d/secret.log")).unwrap(),
+                b"TARGET"
+            );
+            assert_eq!(std::fs::read(target.join("d/excluded/s")).unwrap(), b"KEEP");
+            assert_eq!(
+                target.join("d/after-scan.txt").exists(),
+                !expand_first,
+                "已展开目录不重扫；未展开子树按执行时磁盘状态处理"
+            );
+            assert_eq!(std::fs::read(source.join("d/visible.txt")).unwrap(), b"NEW");
+            assert_eq!(
+                std::fs::read(source.join("d/after-scan.txt")).unwrap(),
+                b"UNSEEN"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn regression_rpc_p0_orphan_directory_copy_and_delete() {
+        let d = tempfile::tempdir().unwrap();
+        let l = d.path().join("L");
+        let r = d.path().join("R");
+        std::fs::create_dir_all(l.join("d/sub/empty")).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(l.join("d/sub/f"), b"DATA").unwrap();
+        let c = ctx();
+        let (tx, _rx) = chan();
+        call(
+            &c,
+            "dir/open",
+            json!({"sessionId": "p0-scope", "left": l, "right": r, "depth": null}),
+            &tx,
+        )
+        .await;
+        for kind in ["copy", "delete"] {
+            let response = call(&c, "dir/execute", json!({"sessionId": "p0-scope", "ops": [{"kind": kind, "path": "d", "side": "left"}]}), &tx).await;
+            assert!(
+                response["failed"].as_array().unwrap().is_empty(),
+                "{response}"
+            );
+        }
+        assert!(!l.join("d").exists());
+        assert_eq!(std::fs::read(r.join("d/sub/f")).unwrap(), b"DATA");
+        assert!(r.join("d/sub/empty").is_dir());
     }
 
     /// 原黑盒场景走完整 RPC 链路：平铺重名 → 镜像左→右 → 真实磁盘终态。

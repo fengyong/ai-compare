@@ -7,7 +7,7 @@
  * UI 内容/脏标记保留，且经 text/edit 整侧重放重新收敛进新会话。
  * 引擎被 mock（协议形状同真实引擎），窗格是真实 CM6 实例。
  */
-import { act, cleanup, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { EditorView } from '@codemirror/view';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as MockedModule from '../../ipc/engineProcess';
@@ -37,6 +37,7 @@ import {
   loadSideLines,
   openText,
   requestInlineDiff,
+  saveText,
   trackSession,
   untrackSession,
 } from '../../ipc/engineProcess';
@@ -48,6 +49,7 @@ import {
   putTextSession,
 } from './textModel';
 import { TextCompareView } from './TextCompareView';
+import { S } from '../../strings';
 
 const mockOpenText = vi.mocked(openText);
 const mockSections = vi.mocked(getTextSections);
@@ -301,6 +303,255 @@ describe('TextCompareView 崩溃认领（UI-01）', () => {
     expect(mockEditText).not.toHaveBeenCalled();
     expect(useShell.getState().findTab(TAB_ID)!.tab.contentDirty).toBeUndefined();
   });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+/** 真 CM 输入 → 生产同步/保存/关闭流程；只替换引擎 IO，记录实际写盘快照。 */
+async function savingFixture() {
+  const tables = installFakeEngine();
+  const disk = { left: [...FILE_LEFT], right: [...FILE_RIGHT] };
+  const saveGate = { current: null as Promise<void> | null };
+  vi.mocked(saveText).mockImplementation(async (p) => {
+    const side = p.side as 'left' | 'right';
+    disk[side] = [...tables[side]];
+    if (saveGate.current) await saveGate.current;
+    return {
+      sessionId: NEW_SID,
+      rev: 1,
+      leftModified: false,
+      rightModified: false,
+      saved: [{ side, path: side === 'left' ? L_PATH : R_PATH, bytes: 3, lineCount: 2 }],
+    };
+  });
+  const tab = compareTab();
+  seedTab(tab);
+  const view = render(<TextCompareView tab={tab} />);
+  await waitFor(() => expect(cmDocs(view.container).length).toBe(2));
+  await act(async () => {}); // 初始 handle 补重建完成，不让它消费后面的 adopt 闸门
+  const type = async (text: string, side = 0) => {
+    await act(async () => {
+      const cm = cmDocs(view.container)[side];
+      const line = cm.state.doc.line(1);
+      cm.dispatch({ changes: { from: line.from, to: line.to, insert: text } });
+    });
+  };
+  const toolbarSave = async () => {
+    await act(async () => {
+      fireEvent.click(view.getByTitle(S.text.saveFileHint));
+    });
+  };
+  return { ...view, tables, disk, saveGate, type, toolbarSave };
+}
+
+describe('TextCompareView 保存与编辑队列竞态', () => {
+  it.each(['toolbar', 'inactive-close'] as const)(
+    '%s：A 已进引擎但 adopt 等待，同行数 B 入队后必须保存 B',
+    async (via) => {
+      const f = await savingFixture();
+      const adopt = deferred<null>();
+      mockInline.mockReturnValueOnce(adopt.promise);
+      await f.type('A');
+      expect(f.tables.left[0]).toBe('A');
+      await f.type('B');
+      expect(getTextSession(NEW_SID)!.leftLines[0]).toBe('B');
+      expect(f.tables.left[0]).toBe('A');
+      let closing: Promise<void> | undefined;
+      if (via === 'toolbar') await f.toolbarSave();
+      else {
+        f.unmount();
+        useShell.getState().activate('home-w-1-main');
+        await useShell.getState().closeTab(TAB_ID);
+        closing = useShell.getState().resolveCloseGuard('save');
+        await act(async () => {});
+      }
+      // 先收尾再断言，红测试也不遗留悬挂任务污染后续用例。
+      const savedBeforeDrain = vi.mocked(saveText).mock.calls.length;
+      await act(async () => {
+        adopt.resolve(null);
+        await closing;
+      });
+      await waitFor(() => expect(vi.mocked(saveText)).toHaveBeenCalled());
+      expect(savedBeforeDrain).toBe(0);
+      expect(f.disk.left[0]).toBe('B');
+      if (via === 'toolbar') {
+        expect(getTextSession(NEW_SID)!.modifiedSides.left).toBe(false);
+        expect(cmDocs(f.container)[0].state.doc.line(1).text).toBe('B');
+      } else {
+        expect(useShell.getState().findTab(TAB_ID)).toBeUndefined();
+        expect(getTextSession(NEW_SID)).toBeUndefined();
+      }
+    },
+  );
+
+  it('并发保存先入锁、新输入后入队：锁内直接 drain，不等待排在自己后面的任务', async () => {
+    const f = await savingFixture();
+    await f.type('A');
+    const saved = deferred<void>();
+    f.saveGate.current = saved.promise;
+    await f.toolbarSave();
+    await waitFor(() => expect(f.disk.left[0]).toBe('A'));
+    // 第二次保存排在第一次后面；B 的 flush 再排在第二次保存后面。
+    const second = useShell.getState().saveContentForTab(TAB_ID);
+    await f.type('B');
+    f.unmount();
+    expect(f.tables.left[0]).toBe('A'); // 保存锁内不可穿插 text/edit
+    f.saveGate.current = null;
+    saved.resolve();
+    expect(await second).toBe(true);
+    expect(f.disk.left[0]).toBe('B');
+    expect(f.tables.left[0]).toBe('B');
+    expect(getTextSession(NEW_SID)!.modifiedSides.left).toBe(false);
+    expect(vi.mocked(saveText)).toHaveBeenCalledTimes(2);
+  });
+
+  it('在途 adopt 跨卸载/重挂载：新视图输入继续同一会话队列，不并发丢补丁', async () => {
+    const f = await savingFixture();
+    const adopt = deferred<null>();
+    mockInline.mockReturnValueOnce(adopt.promise);
+    await f.type('A');
+    await f.type('B');
+    const sync = getTextSession(NEW_SID)!.editSync;
+    f.unmount();
+    const next = render(<TextCompareView tab={compareTab()} />);
+    await waitFor(() => expect(cmDocs(next.container).length).toBe(2));
+    await act(async () => {
+      const cm = cmDocs(next.container)[0];
+      const line = cm.state.doc.line(1);
+      cm.dispatch({ changes: { from: line.from, to: line.to, insert: 'C' } });
+    });
+    expect(getTextSession(NEW_SID)!.editSync).toBe(sync);
+    expect(f.tables.left[0]).toBe('A');
+    await act(async () => {
+      adopt.resolve(null);
+      expect(await useShell.getState().saveContentForTab(TAB_ID)).toBe(true);
+    });
+    expect(f.disk.left[0]).toBe('C');
+    expect(cmDocs(next.container)[0].state.doc.line(1).text).toBe('C');
+    expect(mockEditText).toHaveBeenCalledTimes(2);
+  });
+
+  it('同步失败后重试保存：完整重放恢复后才允许落盘，不丢上轮未同步输入', async () => {
+    const f = await savingFixture();
+    const edit = mockEditText.getMockImplementation()!;
+    mockEditText.mockRejectedValue(new Error('offline'));
+    await f.type('离线输入');
+    await f.toolbarSave();
+    expect(vi.mocked(saveText)).not.toHaveBeenCalled();
+    mockEditText.mockImplementation(edit);
+    await f.toolbarSave();
+    await waitFor(() => expect(f.disk.left[0]).toBe('离线输入'));
+    expect(getTextSession(NEW_SID)!.modifiedSides.left).toBe(false);
+  });
+
+  it('保存回执后、关闭续跑前的新输入仍保留标签与编辑', async () => {
+    const f = await savingFixture();
+    await f.type('A');
+    const unsubscribe = useShell.subscribe((state) => {
+      if (state.findTab(TAB_ID)?.tab.contentDirty?.left === false) {
+        unsubscribe();
+        queueMicrotask(() => {
+          const cm = cmDocs(f.container)[0];
+          const line = cm.state.doc.line(1);
+          cm.dispatch({ changes: { from: line.from, to: line.to, insert: 'B' } });
+        });
+      }
+    });
+    try {
+      await act(async () => {
+        await useShell.getState().closeTab(TAB_ID);
+        await useShell.getState().resolveCloseGuard('save');
+      });
+      expect(f.disk.left[0]).toBe('A');
+      expect(useShell.getState().findTab(TAB_ID)?.tab.contentDirty?.left).toBe(true);
+      expect(getTextSession(NEW_SID)?.leftLines[0]).toBe('B');
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('正常保存：两侧内容落盘，模型与标签同步清脏', async () => {
+    const f = await savingFixture();
+    await f.type('左新内容');
+    await f.type('右新内容', 1);
+    await f.toolbarSave();
+    await waitFor(() =>
+      expect(getTextSession(NEW_SID)!.modifiedSides).toEqual({ left: false, right: false }),
+    );
+    expect(f.disk).toEqual({ left: ['左新内容', '左二'], right: ['右新内容', '右二'] });
+    expect(useShell.getState().findTab(TAB_ID)!.tab.contentDirty).toEqual({
+      left: false,
+      right: false,
+    });
+  });
+
+  it.each(['rpc', 'mismatch', 'unsupported'] as const)(
+    '%s：同步失败不能保存陈旧引擎内容，inactive 关闭也必须保留编辑',
+    async (failure) => {
+      const f = await savingFixture();
+      if (failure === 'rpc') mockEditText.mockRejectedValue(new Error('edit disconnected'));
+      else if (failure === 'unsupported') mockCaps.mockReturnValue(caps({ textEdit: false }));
+      else
+        mockEditText.mockResolvedValue({
+          sessionId: NEW_SID,
+          rev: 1,
+          leftLineCount: 99,
+          rightLineCount: 99,
+          sectionCount: 0,
+          sections: [],
+          summary: ZERO_SUMMARY,
+        });
+      await f.type('未同步的新输入');
+      await f.toolbarSave();
+      f.unmount();
+      await useShell.getState().closeTab(TAB_ID);
+      await useShell.getState().resolveCloseGuard('save');
+      expect(vi.mocked(saveText)).not.toHaveBeenCalled();
+      expect(f.disk.left).toEqual(FILE_LEFT);
+      expect(getTextSession(NEW_SID)!.leftLines[0]).toBe('未同步的新输入');
+      expect(useShell.getState().findTab(TAB_ID)!.tab.contentDirty?.left).toBe(true);
+      expect(useShell.getState().notice).toBeTruthy();
+    },
+  );
+
+  it.each(['toolbar', 'close'] as const)(
+    '%s：保存 A 期间输入 B，保留 dirty、不关闭，后续同步 B 仍可收敛',
+    async (via) => {
+      const f = await savingFixture();
+      await f.type('A');
+      const saved = deferred<void>();
+      f.saveGate.current = saved.promise;
+      let closing: Promise<void> | undefined;
+      if (via === 'toolbar') await f.toolbarSave();
+      else {
+        await useShell.getState().closeTab(TAB_ID);
+        closing = useShell.getState().resolveCloseGuard('save');
+      }
+      await waitFor(() => expect(f.disk.left[0]).toBe('A'));
+      await f.type('B');
+      await act(async () => {
+        saved.resolve();
+        await closing;
+      });
+      await waitFor(() => expect(f.tables.left[0]).toBe('B'));
+      expect(f.disk.left[0]).toBe('A');
+      expect(useShell.getState().findTab(TAB_ID)).toBeDefined();
+      expect(getTextSession(NEW_SID)!.modifiedSides.left).toBe(true);
+      expect(useShell.getState().findTab(TAB_ID)!.tab.contentDirty?.left).toBe(true);
+      f.saveGate.current = null;
+      // 再保存一次才能关闭，证明没有锁内递归等待或永久挂起。
+      await act(async () => {
+        expect(await useShell.getState().saveContentForTab(TAB_ID)).toBe(true);
+      });
+      expect(f.disk.left[0]).toBe('B');
+    },
+  );
 });
 
 describe('TextCompareView 底部比较栏', () => {

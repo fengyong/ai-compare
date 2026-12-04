@@ -1870,7 +1870,7 @@ pub struct TableOptionsSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub has_header: Option<bool>,
-    /// 键列集（0 起物理列下标；空 = 无键）
+    /// 键列集（0 起对齐后的比较列下标；空 = 无键）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub key_columns: Option<Vec<u32>>,

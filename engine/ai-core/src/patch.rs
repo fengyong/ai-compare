@@ -79,7 +79,7 @@ pub struct PatchLine {
 /// 单个 hunk
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchHunk {
-    /// 旧文件起始行号（1 起，unified diff 语义）
+    /// 旧文件起始行号（1 起；old_count == 0 时为插入点前置行数）
     pub old_start: u32,
     pub old_count: u32,
     pub new_start: u32,
@@ -605,7 +605,13 @@ pub fn apply_file(
             .map(|l| (l.text.clone(), l.had_cr))
             .collect();
 
-        let base_pos = (h.old_start as i64 - 1 + offset).max(0) as usize;
+        // 空旧区间的起点表示插入点前置行数，不是从 1 起的待替换行号。
+        let old_pos = if h.old_count == 0 {
+            h.old_start as i64
+        } else {
+            h.old_start as i64 - 1
+        };
+        let base_pos = (old_pos + offset).max(0) as usize;
 
         // 已应用检测：新内容在期望位置（偏移校正后）精确命中 -> AlreadyApplied。
         // 纯删除 hunk（新内容 == 期望旧内容去掉删除行 -> 仅为上下文）时该检测无意义
@@ -1317,6 +1323,81 @@ index bbbb..0000000\n\
             }
             _ => panic!("应成功"),
         }
+    }
+
+    #[test]
+    fn apply_zero_context_insertions_at_declared_positions() {
+        for (orig, header, expected) in [
+            ("", "@@ -0,0 +1 @@", "X\n"),
+            ("a\nb\n", "@@ -0,0 +1 @@", "X\na\nb\n"),
+            ("a\nb\n", "@@ -1,0 +2 @@", "a\nX\nb\n"),
+            ("a\nb\n", "@@ -2,0 +3 @@", "a\nb\nX\n"),
+        ] {
+            let patch = format!("--- a/x\n+++ b/x\n{header}\n+X\n");
+            let f = &parse_patch(&patch).unwrap().files[0];
+            assert_eq!(
+                apply_file(orig, f, &OPTS).unwrap(),
+                ApplyOutcome::Applied {
+                    text: expected.into(),
+                    fuzz_used: 0,
+                    offset: 0,
+                },
+                "header={header} orig={orig:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_zero_context_insertions_follow_positive_hunk_offsets() {
+        let patch = concat!(
+            "--- a/x\n+++ b/x\n",
+            "@@ -0,0 +1 @@\n+HEAD\n",
+            "@@ -1,0 +3,2 @@\n+X\n+Y\n",
+            "@@ -3 +6 @@\n-c\n+C\n",
+            "@@ -5,0 +9 @@\n+TAIL\n",
+        );
+        let f = &parse_patch(patch).unwrap().files[0];
+        assert_eq!(
+            apply_file("a\nb\nc\nd\ne\n", f, &OPTS).unwrap(),
+            ApplyOutcome::Applied {
+                text: "HEAD\na\nX\nY\nb\nC\nd\ne\nTAIL\n".into(),
+                fuzz_used: 0,
+                offset: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn apply_zero_context_insertions_follow_negative_hunk_offsets() {
+        let patch = concat!(
+            "--- a/x\n+++ b/x\n",
+            "@@ -1,2 +0,0 @@\n-a\n-b\n",
+            "@@ -3,0 +2 @@\n+X\n",
+            "@@ -5 +4 @@\n-e\n+E\n",
+        );
+        let f = &parse_patch(patch).unwrap().files[0];
+        assert_eq!(
+            apply_file("a\nb\nc\nd\ne\n", f, &OPTS).unwrap(),
+            ApplyOutcome::Applied {
+                text: "c\nX\nd\nE\n".into(),
+                fuzz_used: 0,
+                offset: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn apply_zero_context_replacement_keeps_one_based_start() {
+        let patch = "--- a/x\n+++ b/x\n@@ -2 +2 @@\n-b\n+B\n";
+        let f = &parse_patch(patch).unwrap().files[0];
+        assert_eq!(
+            apply_file("a\nb\nb\n", f, &OPTS).unwrap(),
+            ApplyOutcome::Applied {
+                text: "a\nB\nb\n".into(),
+                fuzz_used: 0,
+                offset: 0,
+            }
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ delimiter?: string,
  */
 hasHeader?: boolean, 
 /**
- * 键列集（0 起物理列下标；空 = 无键）
+ * 键列集（0 起对齐后的比较列下标；空 = 无键）
  */
 keyColumns?: Array<number>, columnAlign?: TableColumnAlign, rowAlign?: TableRowAlign, 
 /**

@@ -87,11 +87,17 @@ describe('flushEdits：编辑 → 引擎权威重 diff（R3-18）', () => {
     const first = flushEdits(st, [op(0, 'X')], h.io);
     await Promise.resolve();
     expect(st.flushing).toBe(true);
-    // 第二批在第一批飞行中入队：应立即返回，不新起循环
-    await flushEdits(st, [op(1, 'Y')], h.io);
+    // 第二批也必须等到共同 drain 完成，不能因已在 flushing 就提前报成功。
+    let secondDone = false;
+    const second = flushEdits(st, [op(1, 'Y')], h.io).then(() => {
+      secondDone = true;
+    });
+    await Promise.resolve();
+    const completedEarly = secondDone;
     expect(h.calls).toHaveLength(1);
     release(result(2, 2));
-    await first;
+    await Promise.all([first, second]);
+    expect(completedEarly).toBe(false);
     expect(h.calls).toHaveLength(2);
     expect(h.calls[1]).toEqual([op(1, 'Y')]);
     expect(h.adopted).toHaveLength(2);

@@ -936,7 +936,8 @@ pub struct MergeRoots {
     pub output: Option<VfsPath>,
 }
 
-/// 计划 -> (FileOp, 源根, 目标根) 批次项（输出侧借 execute 双根形态）
+/// 计划 -> (FileOp, 逻辑左根, 逻辑右根)；取侧由 FileOp 决定，不能再次换根。
+/// 输出侧借双根形态：权威源映射为逻辑左，输出映射为逻辑右。
 fn plan_to_exec(
     roots: &MergeRoots,
     target: MergeTarget,
@@ -960,8 +961,8 @@ fn plan_to_exec(
                 from: Side::Right,
                 to: Side::Left,
             },
-            roots.right.clone(),
             roots.left.clone(),
+            roots.right.clone(),
         )),
         (MergeTarget::Right, MergeOpKind::DeleteTarget) => Ok((
             FileOp::Delete {
@@ -1674,6 +1675,94 @@ mod tests {
     }
 
     // ---- 端到端执行（tempdir 落盘） ----
+
+    #[tokio::test]
+    async fn regression_merge_target_preserves_authoritative_source() {
+        for (target, right_changed) in [
+            (MergeTarget::Left, true),
+            (MergeTarget::Right, false),
+            (MergeTarget::Output, true),
+            (MergeTarget::Output, false),
+        ] {
+            let left_bytes: &[u8] = if right_changed { b"old" } else { b"NEW" };
+            let right_bytes: &[u8] = if right_changed { b"NEW" } else { b"old" };
+            let (dir, b, l, r) = make3(
+                &[("f", b"old")],
+                &[("f", left_bytes)],
+                &[("f", right_bytes)],
+            )
+            .await;
+            let out = VfsPath::parse(dir.path().join("OUT").to_str().unwrap()).unwrap();
+            std::fs::create_dir(out.as_str()).unwrap();
+            let roots = MergeRoots {
+                base: b,
+                left: l,
+                right: r,
+                output: Some(out.clone()),
+            };
+            let scan = scan3(&roots.base, &roots.left, &roots.right).await;
+            let plan = plan_merge(
+                &scan.arena,
+                &MergePlanParams {
+                    target,
+                    decisions: &BTreeMap::new(),
+                },
+            );
+            let items: Vec<_> = plan
+                .ops
+                .iter()
+                .filter(|p| p.kind != MergeOpKind::Keep)
+                .map(|p| plan_to_exec(&roots, target, p).unwrap())
+                .collect();
+            let dry = crate::execute::execute_ops_with_roots(
+                &LocalFs::new(),
+                &items,
+                &ExecuteOptions { dry_run: true },
+                None,
+                &CancelFlag::new(),
+            )
+            .await;
+            assert_eq!(dry.succeeded.len(), 1, "{dry:?}");
+            assert_eq!(
+                std::fs::read(roots.left.join("f").as_str()).unwrap(),
+                left_bytes
+            );
+            assert_eq!(
+                std::fs::read(roots.right.join("f").as_str()).unwrap(),
+                right_bytes
+            );
+            assert!(!std::path::Path::new(out.join("f").as_str()).exists());
+            let report = run_folder_merge(
+                &LocalFs::new(),
+                &roots,
+                &plan.ops,
+                target,
+                None,
+                &CancelFlag::new(),
+            )
+            .await;
+            assert_eq!(report.stats.failed, 0, "{report:?}");
+            assert_eq!(
+                std::fs::read(roots.left.join("f").as_str()).unwrap(),
+                if target == MergeTarget::Output {
+                    left_bytes
+                } else {
+                    b"NEW"
+                }
+            );
+            assert_eq!(
+                std::fs::read(roots.right.join("f").as_str()).unwrap(),
+                if target == MergeTarget::Output {
+                    right_bytes
+                } else {
+                    b"NEW"
+                }
+            );
+            if target == MergeTarget::Output {
+                assert_eq!(std::fs::read(out.join("f").as_str()).unwrap(), b"NEW");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn run_merge_to_right_end_to_end() {
