@@ -24,6 +24,7 @@ interface MergeViewState {
 class MergeSession {
   released = false;
   scanPromise: Promise<void> | null = null;
+  scanGeneration = 0;
   private listeners = new Set<() => void>();
   private state: MergeViewState = {
     error: null,

@@ -72,6 +72,7 @@ export function FolderMergeView({ tab }: { tab: Tab }) {
   // ---- 扫描（dir/mergeScan；失败给引擎未开放提示） ----
   // 扫描幂等守卫（StrictMode 双调用安全）；手动刷新强制重扫
   const doScan = async (): Promise<void> => {
+    const generation = session.scanGeneration;
     setError(null);
     try {
       const result = await mergeScan({
@@ -80,12 +81,13 @@ export function FolderMergeView({ tab }: { tab: Tab }) {
         left: merge.left,
         right: merge.right,
       });
-      if (session.released) return;
+      if (session.released || generation !== session.scanGeneration) return;
       trackSession(sessionId, 'merge', { base: merge.base, left: merge.left, right: merge.right });
       setRows(result.rows);
       setExpanded(new Set(result.rows.filter((r) => r.kind === 'dir').map((r) => r.relPath)));
       setPhase('tree');
     } catch (err: unknown) {
+      if (session.released || generation !== session.scanGeneration) return;
       const isMethodNotFound =
         err instanceof Error && 'code' in err && (err as { code?: number }).code === -32601;
       setError(
@@ -99,7 +101,10 @@ export function FolderMergeView({ tab }: { tab: Tab }) {
   };
   const scan = (force = false): Promise<void> => {
     if (session.released) return Promise.resolve();
-    if (force) session.scanPromise = null;
+    if (force) {
+      session.scanPromise = null;
+      session.scanGeneration += 1;
+    }
     session.scanPromise ??= doScan();
     return session.scanPromise;
   };

@@ -98,3 +98,27 @@ it('扫描挂起时切走再切回，共用扫描且迟到结果水合新视图'
   await screen.findByRole('combobox');
   expect(engine.mergeScan).toHaveBeenCalledTimes(1);
 });
+
+it('强制重扫后旧扫描迟到不得覆盖新结果', async () => {
+  vi.mocked(engine.mergeScan).mockRejectedValueOnce(new Error('scan failed'));
+  render(<FolderMergeView tab={tab} />);
+  const refresh = await screen.findByRole('button', { name: S.mergeView.refresh });
+  const releases: Array<(rows: DirMergeRow[]) => void> = [];
+  vi.mocked(engine.mergeScan).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        releases.push((rows) => resolve({ sessionId: 'merge-cache', rows } as never));
+      }),
+  );
+  act(() => {
+    fireEvent.click(refresh);
+    fireEvent.click(refresh);
+  });
+  expect(engine.mergeScan).toHaveBeenCalledTimes(3);
+  const newerRow = { ...row, relPath: 'b.txt', name: 'b.txt' };
+  await act(async () => releases[1]([newerRow]));
+  await screen.findByText('b.txt');
+  await act(async () => releases[0]([row]));
+  expect(screen.queryByText('a.txt')).toBeNull();
+  expect(screen.getByText('b.txt')).toBeTruthy();
+});

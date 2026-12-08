@@ -1,0 +1,385 @@
+================================================================================
+ai-compare 深度评审与修复报告
+================================================================================
+工具 / 模型 : Qoder Desktop / qoder-default
+日期        : 2026-12-08
+基线 HEAD   : 0555272399ce6464e8d5660759eb36d8c38627db (main，评审起点为干净树)
+              复核修复基于 5f2cf2a8908f3371e8f4ff0a2767fb20af935e0e
+交付方式    : 独立提交，随后 push origin main（不使用强推）
+评审目标    : 高度还原 Beyond Compare 能力 —— 先保证"不误判、不误删、不丢编辑"，
+              再补比较口径与交互细节
+覆盖范围    : engine/ai-core(比较内核)、engine/ai-dir(目录扫描/会话/同步)、
+              engine/ai-vfs(本地/ZIP/FTP)、engine/ai-engine(RPC + stdio)、
+              cli/aic(脚本引擎)、ui/src(React 界面)、ui/src-tauri(Tauri 外壳)
+方法        : 逐模块读码 + 数据破坏路径推演 → 修复 → 每个修复写成对回归测试 →
+              隔离副本内做双向变异验证 → 全量测试 / 严格 Clippy / fmt /
+              真实引擎 NDJSON E2E
+
+本报告列出 34 项评审条目（33 项确认缺陷、1 项复核误报），新增回归测试 60 个
+（Rust 主干 35 + Tauri 5 + 界面测试声明 20；参数化声明展开后用例数更多）。
+所有位置均为提交时的实际行号，可用 `git show` 对照。
+
+================================================================================
+一、会导致数据损坏或误删的缺陷（最高优先级）
+================================================================================
+
+P0-1 FTP 目录列表部分解析失败被当成完整快照发布
+  位置 : engine/ai-vfs/src/ftp.rs:239
+  症状 : 旧实现只在"全部行都解析失败"时报错，只要有一行能解析就把其余坏行静默跳过。
+         镜像同步看到"这个文件不在列表里"→ 生成 Delete 计划，真删远端数据。
+  修复 : 任何候选条目解析失败即拒绝整份快照（fail-closed）；同时按 RFC 3659
+         正确豁免 MLSD 的 cdir/pdir 元数据行，LIST 只豁免格式合法的 `total <数字>` 行，
+         不再吞掉以 total 开头的畸形条目。
+  回归 : ftp::tests::partial_parse_is_error_not_partial_snapshot、
+         list_all_unparseable_is_error_not_empty
+
+P0-2 ZIP 非递归删除只看文件子项，漏判子目录 → 级联删除整棵子树
+  位置 : engine/ai-vfs/src/zip.rs:653
+  症状 : remove(dir, recursive=false) 用 entries 判断"非空"。若目录下只有空子目录
+         （zip 里以 dir 条目存在），判定为"空"并删除，其下目录条目被连带清掉。
+  修复 : entries 与 dirs 两个集合都按前缀检查，任一有子项即拒绝非递归删除。
+  回归 : zip::tests::mut_nonrecursive_remove_rejects_descendant_dirs_and_preserves_tree
+
+P0-3 ZIP 写文件 / 复制文件可覆盖目录条目，把目录的子项孤儿化
+  位置 : engine/ai-vfs/src/zip.rs:562（write_file）、zip.rs:690（copy_file）
+  症状 : 旧实现直接 dirs.remove(name) 再插文件条目：目录变成文件，原来挂在下面的
+         条目路径仍在但父目录消失，重新打开归档时结构错乱（比较/同步都会认错对象）。
+  修复 : 目标是目录时返回 AlreadyExists，类型冲突在写入前拒绝，不动任何已有条目。
+  回归 : zip::tests::mut_write_and_copy_reject_directory_type_conflicts_without_orphaning_children
+
+P0-4 目录"其他过滤器"的内容条件把读失败当成"不包含"
+  位置 : engine/ai-dir/src/filter.rs:431
+  症状 : OtherFilter 的 contains/not_contains 用 read_file_bytes(...).unwrap_or_default()，
+         读失败 = 空内容 = "不包含"，整对文件可能被错误排除；单侧过滤还会让隐藏侧
+         仍参与比较。旧链路是整对返回 None，并非把另一侧变成可删除的孤立项。
+  修复 : allows() 改为 Result<bool, VfsError>；只读前 CONTENT_SCAN_LIMIT(1MB) 且有界
+         （read_range）；读失败向上冒泡为"未知"，由会话标成 Unknown 并记入扫描错误。
+  回归 : filter::tests（全部改为显式 unwrap）、
+         session::tests::unreadable_content_filter_is_unknown_and_never_plans_sync
+
+P0-5 其他过滤器只按单侧评估，隐藏侧仍进同步计划
+  位置 : engine/ai-dir/src/session.rs:602（decide_pair 两侧独立过滤）
+  症状 : 配对文件只用左侧（或只用存在侧）判断过滤，右侧被过滤掉时仍按"两侧都有"比较，
+         同步会把用户明确排除的内容复制/覆盖到隐藏侧。
+  修复 : 两侧各自评估；只有一侧通过时保留为 Unknown（既不丢行、也不生成任何计划），
+         两侧都不通过才丢弃。
+  回归 : session::tests::paired_other_filter_is_applied_independently_and_hidden_side_is_not_mirrored
+
+P0-6 同名"文件 vs 目录"类型冲突被当成可展开的相同目录
+  位置 : engine/ai-dir/src/lib.rs:285、engine/ai-dir/src/session.rs:752
+  症状 : 左侧是文件、右侧是同名目录（或反之）时，is_dir 为真 → 状态 DirSame，
+         类型冲突被当成可展开的相同目录。
+  修复 : 类型冲突一律 DirDiff + scan_failed，禁止展开与聚合；同时写进扫描错误列表；
+         聚合处 DirDiff 不再被当作"未知"重复上推。冲突行仍可能出现在复制计划中，
+         但执行器会拒绝文件/目录类型冲突。
+  回归 : tests::file_dir_conflict_is_diff_at_child_and_root_and_never_expands、
+         session::tests::session_file_dir_conflict_is_not_same_at_child_or_root
+
+P0-7 非精确对齐时右侧真实路径丢失
+  位置 : engine/ai-dir/src/lib.rs:346（join_rel）、lib.rs:255、session.rs:565、
+         session.rs:307（后台队列）、session.rs:896
+  症状 : 大小写忽略 / 忽略扩展名 / 模式对齐把 `Sub/a.gif` 与 `sub/a.png` 配成一对后，
+         行只带左侧 rel。UI 拿这一个 rel 去开文件、改名、删除 → 操作到错误目标，
+         右侧真实文件原地不动，用户以为已同步。
+  修复 : DirNode.right_rel 贯通到扫描、会话决策、后台递归队列、展开与行输出；
+         异名配对时文件内容比较也分别用两侧真实名字与真实路径。
+  回归 : tests::nonexact_alignment_uses_real_right_name_and_checks_both_names、
+         session::tests::session_nonexact_alignment_keeps_real_paths_through_nested_work_items
+
+P0-8 MOVETO/COPYTO 可用符号链接 / 硬链接把源文件本身当目标覆盖
+  位置 : cli/aic/src/script.rs:2135（preflight）、script.rs:2063（路径规范化）
+  症状 : 目标只在字符串层面判断，指向同一 inode 的别名（源目录下的自指链接、
+         硬链接、多个源写同一目标）不会被发现；MOVETO 先写后删，
+         写坏目标后把"同一个文件"删掉，数据直接丢失。
+  修复 : 执行前一次性预检整个计划 —— 目标路径先解析真实路径（不存在的走最近存在父目录 +
+         名字，悬空链接与权限错误上抛而不是当作"不存在"）；再比对
+         same_file::is_same_file(目标, 每个源) 与目标两两身份；MOVETO 还检查目标重复，
+         并对大小写仅不同的目标名做保守拒绝（不存在文件没有 inode 可比，防止大小写
+         不敏感卷上首次写入后两个目标变成同一文件）。任一命中即拒绝执行、保留源文件、
+         记入 errors 并以非零码退出。
+  回归 : script.rs 新增 6 个 e2e：alias 自指目录 / 硬链接目标 / 目标与后续源同一文件 /
+         ALL 共享目标（写前拒绝）/ 大小写别名目标（写前拒绝）/ 源删除失败必须上报并非零退出
+
+================================================================================
+二、比较正确性缺陷
+================================================================================
+
+P1-1 比较键可被文本内容伪造（跨行同化）
+  位置 : engine/ai-core/src/lines.rs:276（key_with_eol）
+  症状 : 键形如 `{text}:{eol}`，文本里含 `:none`、`:lf` 之类的后缀时，
+         "x" + CRLF 与 "x:none" + 无换行可能算出同一个键；
+         含 NUL 的二进制文本还能造出与"编码后键"完全相同的串，让不同行被判相同。
+  修复 : 键改为 NUL 长度前缀框架 `"\0{len}:{text}{eol_tag}"`；借用快路径遇到 '\0' 不走；
+         大小写/忽略空白等归一化只作用于文本段，不再顺带改写 EOL 标签。
+  回归 : lines::tests::compare_key_cannot_collide_with_nul_text、
+         nul_prefixed_keys_keep_eol_normalization_and_cannot_spoof_encoded_keys、
+         nul_prefixed_importance_keys_respect_unimportant_eol
+
+P1-2 "忽略不重要差异"把行尾换行的有无也忽略掉
+  位置 : engine/ai-core/src/keys.rs（needs_eol）、merge.rs
+  症状 : 末行有换行 vs 无换行是结构性差异（会影响保存结果与文件字节），
+         却在不重要差异过滤中被判成相同 → 合并/比较丢掉 EOF 差异。
+  修复 : needs_eol 纳入 LineEnding::None；EOF 存在性保持"重要"。
+  回归 : keys::tests::eof_presence_stays_important、
+         merge::tests::ignore_unimportant_does_not_drop_eof_newline_change
+
+P1-3 增量对齐在"尾部追加"时漏算前一行
+  位置 : engine/ai-core/src/incremental.rs:91
+  症状 : 原末行没有换行时，追加文本会给它补上换行 —— 这一行本身变了，
+         但窗口从 a0 开始，前一行仍挂着旧的 Equal 段，差异段与真实字节不一致。
+  修复 : 检测 previous_unterminated，把窗口起点前移到原末行；右侧编辑时
+         (编辑侧, 对侧) 坐标顺序保持正确。
+  回归 : incremental::tests::append_after_unterminated_equal_recomputes_predecessor、
+         append_unterminated_with_offset_equal_keeps_both_side_coordinates
+
+P1-4 增量编辑丢弃配置与手工锚点
+  位置 : engine/ai-core/src/incremental.rs:137
+  症状 : apply_edit 克隆 cfg 后未写回 self.cfg，连续编辑时手工锚点/口径漂移，
+         同一段内容第二次编辑给出不同结果。
+  修复 : splice 成功后持久化 cfg。
+  回归 : incremental::tests::manual_anchors_follow_successive_edits
+
+P1-5 规则法内容比较被 size 快速判异短路
+  位置 : engine/ai-dir/src/quick.rs:70
+  症状 : 只要 size 不同就直接判"内容不同"。规则法（如忽略 CR/LF）下，
+         `a\r\nb\r\n` 与 `a\nb\n` 字节长度必然不同却被判成差异 —— BC 会把它们报成相同。
+  修复 : 规则法且允许内容比较时不再用 size 短路（大小写/属性/Unix 元数据仍先判），
+         交由内容比较决定。
+  回归 : quick::tests::rules_based_checks_case_attributes_and_unix_meta_before_content、
+         tests::rules_based_eol_only_size_difference_is_same_in_directory_scan
+
+P1-6 交错报告漏掉插入行的右侧内容
+  位置 : engine/ai-core/src/report.rs（InterleavedRenderer）
+  症状 : Insert 段只输出左侧占位，右侧新增行整段不见 → 报告与界面差异列表不一致。
+  修复 : Insert 段补输出右侧行。
+  回归 : report::tests::interleaved_report_includes_inserted_lines
+
+P1-7 上下文补丁对"没在这一侧输出"的条目误加无换行标记
+  位置 : engine/ai-core/src/report.rs:1149、1240、1268
+  症状 : patch_no_newline_marker 不区分条目实际出现在哪一侧，导致另一侧凭空多出
+         "\ No newline at end of file"，补丁无法应用。
+  修复 : 按输出侧选择 SameLeft|Left / SameLeft|Right。
+  回归 : report::tests::context_patch_preserves_missing_final_newlines
+
+P1-8 渐进式报告收尾不重编号
+  位置 : engine/ai-core/src/progressive.rs:345
+  症状 : done() 复用旧 summary，段号与最终结果不一致（跳号/重号）。
+  修复 : done() 用 renumber 重算 summary。
+  回归 : progressive 相关测试
+
+P1-9 图片比较缺少 JPEG 支持
+  位置 : engine/ai-core/Cargo.toml（image features）、picture.rs
+  症状 : 只开 png，BC 常见的 jpg 对比直接报错。
+  修复 : 启用 jpeg，补字节级往返测试 picture::tests::jpeg_bytes_roundtrip。
+
+================================================================================
+三、并发与协议顺序缺陷
+================================================================================
+
+P1-10 dir/open 的增量推送可先于响应到达
+  位置 : engine/ai-engine/src/handlers.rs:68（WithDeferredPump）、server.rs:564
+  症状 : 响应还在队列里，后台 pump 已把 dir/delta 通知推出去。客户端先收到
+         "某会话的增量"，再收到"会话创建成功"，首帧丢行或报未知会话。
+  修复 : 引入 PumpStart，process_request 先把响应与首批通知入队，再显式 start pump。
+  回归 : server::tests::dir_open_cannot_push_before_response_is_enqueued、
+         handlers::tests::dir_open_response_and_first_batch_precede_background_pump
+
+P1-11 stdout 阻塞时引擎无法退出
+  位置 : engine/ai-engine/src/server.rs（writer_task / EOF 分支）
+  症状 : 该防护在评审基线中已经存在，不属于 5f2cf2a 新修复；原报告误把它列为本轮改动。
+         真实风险仍是 write_all 阻塞时 shutdown 无法参与，以及 EOF 收尾误触发关闭。
+  修复 : 保留基线已有实现；本轮将 writer_task 泛型化，新增直接注入永远 Pending 的
+         AsyncWrite 的回归测试，证明 shutdown 能中断阻塞写入。EOF 的 stalled 分支未改动。
+  回归 : server::tests::writer_task_shutdown_interrupts_blocked_stdout；
+         真实引擎 NDJSON E2E 的"引擎随 shutdown 退出 exit=0"
+
+P1-12 text_save 的脏标记与标签不随单侧落盘即时清除
+  位置 : engine/ai-engine/src/handlers.rs（text_save）
+  症状 : 两侧一起收尾，先落盘那侧成功后另一侧失败 → 成功侧仍显示未保存，
+         用户重复保存或误判丢改。
+  修复 : 每侧落盘成功后立即更新该侧 modified 与标签名。
+
+P1-13 text/lines 先克隆整表再裁剪
+  位置 : engine/ai-engine/src/handlers.rs（text_lines）
+  症状 : 大文件每次取窗口都复制整张行表，滚动/定位时明显卡顿。
+  修复 : 先钳制区间，只克隆窗口内行。现有分页测试验证结果正确性，不构成性能回归基准。
+
+P1-14 merge3/open 幂等判定忽略合并选项
+  位置 : engine/ai-engine/src/handlers.rs（merge3_open）
+  症状 : 同三侧路径但 MergeOptions 不同 → 直接复用旧会话，用户拿到的还是旧口径结果。
+  修复 : 幂等比较纳入规范化后的 MergeOptions。
+
+P1-15 Tauri 引擎转发在全局状态锁里做阻塞写
+  位置 : ui/src-tauri/src/lib.rs（EngineState::send / stop_engine_state / EngineProc::Drop）
+  症状 : stdin 管道满时持全局锁阻塞写：其他命令全部排队（界面卡死）；
+         停止引擎时又可能在锁外 kill/wait 与并发写交叉，产生半行命令。
+  修复 : 锁内只克隆 stdin 的 Arc，写入放 spawn_blocking；EngineProc 记录 pid/path，
+         Drop 统一 kill+wait；stop 先取走对象再在锁外释放。
+  回归 : lib.rs 新增 5 个监督测试（空闲持有者 / 8MiB 阻塞写不等待状态锁 /
+         顺序不乱 / 并发不交错 / 停止后明确报错）
+
+================================================================================
+四、界面状态正确性
+================================================================================
+
+P2-16 编辑收敛把"当前内容"当成"引擎已确认内容"
+  位置 : ui/src/views/text-edit/editModel.ts:169（runSync）
+  症状 : RPC 在途时用户继续输入。若行数恰好相同，旧实现用 doc.lines 认领应答，
+         把没发送过的输入标成"已同步"，保存写盘内容与屏幕不一致（静默丢编辑）。
+  修复 : 每次 RPC 固定一份发送快照，应答只确认这份快照；行表分叉时整侧重放同一份快照；
+         仅真分叉才标 diverged，其余继续下一轮收敛。
+  回归 : editModel.test.ts「应答期间继续输入（行数不变）」、
+         textEditSave.test.ts「A0 收敛应答期间同长度输入：引擎最终为 B，保存也写 B」
+
+P2-17 关闭标签在 await 期间仍可产生新编辑
+  位置 : ui/src/shell/sliceWindowsTabs.ts:151（markTabsClosing）、shellState.ts:132
+  位置 : ui/src/views/text-compare/AlignedPane.tsx:119（transactionFilter）
+  症状 : closeTab 先跑异步清理再摘标签，期间 CodeMirror 仍可输入：
+         编辑进了一个即将被销毁的会话，界面看起来"关掉了"，内容其实丢了。
+  修复 : 在任何 await 之前同步置 tab.closing，编辑器用 transactionFilter 把文档改动
+         挡成只读；closeTab/closeOthers/closeWindow 全部走同一封锁。
+  回归 : closeGuardFlow.test.ts、editTabFlow.test.ts
+
+P2-18 保存应答可清掉更晚的脏标记
+  位置 : ui/src/shell/sliceSessionUi.ts:88（saveSessionForTab）、sliceSessionUi.ts:138
+  症状 : await saveSession 期间用户改了路径/交换左右，旧应答回来仍把 dirty 置 false，
+         关闭时不再提示保存 → 未保存修改直接丢失。
+  修复 : 只确认"保存前那一份规格"（sessionId + specs 序列化比对）；
+         另存为按规格差异决定新链接的 dirty；守卫流程在会话保存后重新检查 closeGuardKind。
+  回归 : closeGuardFlow.test.ts「文件编辑 + 命名会话同时脏」
+
+P2-19 差异文件导航可覆盖更新的导航结果
+  位置 : ui/src/shell/sliceWindowsTabs.ts:576（navigateDiffFile 代次）
+  症状 : 快速连点上一条/下一条：前一次 openText 迟到落地，把后一次跳转的标签内容
+         与光标位置整体回滚，还漏掉新会话句柄。
+  修复 : 导航代次 + 落地前重查标签、会话与脏状态；未被采用的新建句柄立即回收，
+         不误关较新导航已采用的会话；在途期间旧视图有未落盘编辑则拒绝替换。
+  回归 : diffFileNavFlow.test.ts 新增 3 例
+
+P2-20 编码切换破坏旧模型与撤销栈
+  位置 : ui/src/views/text-compare/TextCompareView.tsx:1018、textModel.ts:31
+  症状 : 原地复用同一 sessionId 并先关旧会话，切换失败时既回不去旧内容，
+         undo 也丢；切换途中还能继续输入，产生"半新半旧"的行表。
+  修复 : 开新会话装载成功后再采用，失败保留旧引擎/模型/undo；
+         用 encodingChanging 锁封锁输入（切标签重挂同样生效），保存路径也检查该锁。
+
+P2-21 文本编辑的 CodeMirror 状态与历史未随文档保留
+  位置 : ui/src/views/text-edit/editablePane.ts
+  症状 : 切换标签再切回，撤销栈与光标位置被重建清空，Ctrl+Z 撤回引擎侧内容。
+  修复 : 按 EditDoc 持久化 EditorState/历史，重挂时复用。
+
+P2-22 文件夹比较"全部展开"只展开第一层
+  位置 : ui/src/views/folder-compare/FolderCompareView.tsx:389（expandAllLazy）
+  症状 : 懒加载目录的子项要用户逐层点，与 BC 的 Expand All 行为不符；
+         且展开在途时收起/关标签，迟到的应答仍会把展开状态回灌进去。
+  修复 : 递归展开并把 delta 合并进行缓存；collapse/unmount 后停止递归与回灌。
+  回归 : 新增 FolderCompareView.dom.test.tsx（含 3 层 lazy 链与两种取消时机）
+
+P2-23 文件夹合并的状态挂在 React 视图上
+  位置 : ui/src/views/folder-merge/mergeSession.ts（新增）
+  症状 : 切走标签即卸载组件：扫描在途的 Promise、已做的决策、计划与进度全部清零，
+         回来必须重扫，扫描中的执行结果还可能落到已销毁的视图。
+  修复 : 决策/扫描/执行状态迁到会话级 MergeSession（订阅式），共享 scanPromise，
+         标签清理时显式 release 并从登记表删除；强制重扫递增代次，迟到应答不得覆盖新结果。
+  回归 : 新增 FolderMergeView.dom.test.tsx（切走再切回、挂起期取消、强制重扫逆序应答）
+
+P2-24 文本比较的编辑入口未统一校验"可编辑"
+  位置 : ui/src/views/text-compare/TextCompareView.tsx:194（canEdit）
+  症状 : 编辑/撤销/重做/替换/换行/保存各自只看 editing 布尔值，
+         关闭中或编码切换中仍可写 → 写进正在销毁或正在重载的会话。
+  修复 : 统一 canEdit()（closing + editing + encodingChanging）；
+         所有 useCallback 依赖收敛（0 条 eslint 警告，含 exhaustive-deps）。
+
+P2-25 三向合并视图的会话生命周期与只读态
+  位置 : ui/src/views/merge3/Merge3View.tsx
+  症状 : 与 P2-17/P2-20 同族的收尾与只读判定缺口。
+  修复 : 并入统一守卫；Merge3View.dom.test.tsx 补断言。
+
+P2-26 目录行缓存载荷字段（复核误报，未改代码）
+  结论 : 5f2cf2a 没有修改 dirRowCache 或协议类型；父提交测试夹具已有 stats/scanErrors，
+         DirDelta 中相关字段本就是可选字段。原"夹具缺字段导致构建 TS 报错"缺乏提交证据，
+         本轮不将其计为确认缺陷。
+
+================================================================================
+五、验证证据
+================================================================================
+Rust（主干，全部为集成后的最终代码）
+  cargo fmt --all -- --check                                   通过
+  cargo test --workspace                                        31 个测试目标全绿，1167 用例
+  cargo clippy --workspace --all-targets -- -D warnings         干净
+  cargo test --manifest-path ui/src-tauri/Cargo.toml --lib       24 通过
+  cargo build -p ai-engine && pnpm --dir ui e2e:engine          真实引擎 NDJSON 全通过，
+                                                                引擎随 shutdown 退出 exit=0
+界面（主干）
+  pnpm --dir ui test                                            94 文件 / 983 用例全通过
+  pnpm --dir ui build                                           tsc + vite 通过
+  pnpm --dir ui lint                                            0 error 0 warning
+  pnpm --dir ui format:check                                    通过
+其他
+  git diff --check                                              通过（无空白错误）
+  工作区全量测试与 Clippy 均在不同阶段独立复跑，未出现跳过/忽略增加
+
+================================================================================
+六、变异验证（初轮记录；隔离副本 /private/tmp/aic-mut-* 已清理）
+================================================================================
+做法：逐个还原一处防线，要求配对的回归测试必须失败（KILLED）；
+     若测试仍全绿，再判定是"等价变异（防线冗余）"还是"测试没守住"。
+
+被杀死的变异（15 个单点 + 1 个组合；以下为初轮记录，非本轮独立复跑）
+  内核：nul-raw-eol、nul-importance-eol、right-window-swapped
+  目录/VFS：ftp-partial-snapshot、zip-nonrecursive-remove-descendant-dirs、
+           zip-write-over-directory、dir-rules-based-size-shortcircuit、
+           dir-two-sided-other-filter、dir-filter-read-error-is-unknown、
+           dir-right-rel-uses-left-name、dir-filter-bounded-read、
+           dir-rules-based-need-content-line
+  命令行：cli-moveto-target-is-source、cli-moveto-duplicate-target、
+          cli-if-exists-retokenize
+  每项均先确认隔离副本基线全绿，变异→失败→还原→再全绿。
+
+存活的 5 个单点变异及其裁定（均在 scan_failed 这一条不变量上）
+  dir-type-conflict-scan-failed（session.rs:752）
+  dir-scan-arena-type-conflict-scan-failed（lib.rs:326）
+  dir-aggregate-scan-failed-unknown（lib.rs:395）
+  dir-can-expand-dir-ignores-scan-failed（lib.rs:146）
+  aggregate-dir-scan-failed（lib.rs:383）
+  逐个移除时全量 ai-dir 测试仍绿。原因是同一状态转移会同时写入
+  scan_failed=true 与 status=Unknown，五条防线互为冗余保险：任留一条即可保住结论。
+  为确认这不是测试缺口，把五处同时移除重跑：
+    scan_failed-COMBINED => KILLED
+    （session::tests::unreadable_subdir_is_unknown_not_same_and_error_is_surfaced 失败）
+  结论：不变量"读不到 ≠ 相同"确实有测试守护，单点存活属等价变异；
+       冗余防线保留（属防御性设计），本轮不再改动。
+
+================================================================================
+七、已知限制
+================================================================================
+1. 界面 GUI 人工验收未能在本轮完成：应用内 Browser 面板未打开，
+   指针操作与截图返回 NATIVE_BROWSER_VIEWPORT_UNAVAILABLE（viewport=0x0, visible=false）。
+   按规则未使用脚本点击绕过，因此 P2-17 ~ P2-25 的验收目前只有 DOM 级测试与
+   无控制台报错（0 error / 0 warning）这一层证据，缺少真实鼠标操作的确认。
+   （此前一轮在面板可见时完成过文件夹比较黄金路径：填充示例路径 → 开始比较 →
+   38 相同 / 29 内容不同 / 6 疑似不同 / 10 仅左侧 / 10 仅右侧 / 27 目录相同，扫描完成。）
+2. 性能类改动（P1-13 窗口裁剪、P0-4 有界读取）只做了实现层面的修正，
+   没有给出前后耗时对比数字；如需量化，建议用 tests/pb_bench.rs 单独跑基线。
+3. FTP 改为 fail-closed 后，遇到畸形 LIST 输出的服务器会整目录报错而不是部分展示。
+   这是"宁可停下也不误删"的取舍；若实际环境出现，需要按方言补充解析而不是放回跳过。
+4. 未跑真机 macOS 安装包（DMG/签名），Tauri 外壳的 5 个新测试是进程级监督测试。
+5. MOVETO 对大小写仅不同的目标名采取保守拒绝策略；在大小写敏感文件系统上，
+   这会拒绝本可安全区分的 A.txt/a.txt 计划，但可避免大小写不敏感卷上的静默覆盖。
+6. 本轮不新增功能开发，未处理项保持原状：README/文档未改，
+   review_code/ 下此前其他工具的评审报告与仓库里既有未跟踪文档一概未动。
+
+================================================================================
+八、复核修复（2026-12-08，基于 5f2cf2a）
+================================================================================
+1. P0-8 补充大小写别名预检：MOVETO 对规范化父目录下的目标文件名做小写比较，
+   大小写仅不同的多个目标在写入前拒绝。已用真实 aic 复现并复验：
+   左 A.txt、右 a.txt、MOVETO ALL 现在返回非零，两源保留，目标目录为空。
+2. P2-23 补充扫描代次：强制重扫递增 scanGeneration，旧扫描的成功或失败应答
+   均不得覆盖新结果。新增逆序应答 DOM 回归测试。
+3. P1-11 修正归属并补测试：基线已有 stdout 关闭防护，本轮只新增
+   writer_task_shutdown_interrupts_blocked_stdout，直接验证阻塞写可被 shutdown 中断。
+4. 报告校正：缺陷编号实际 34 项（P2-26 为复核误报）；新增测试计数改为
+   Rust 主干 35 + Tauri 5 + 界面声明 20；初轮单点变异列表实际为 15 个。
+5. 本轮新增 3 个回归测试，全量结果：Rust 1167、界面 983、Tauri 24 均通过；
+   fmt、严格 Clippy、界面 build/lint/format:check、真实引擎 NDJSON E2E 全部通过。

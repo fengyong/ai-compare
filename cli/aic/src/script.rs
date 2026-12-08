@@ -2138,10 +2138,25 @@ async fn exec_to_path(
                 .map_err(|e| format!("{command} 目标路径预检失败 {target:?}: {e}"))?;
         }
         let mut targets = std::collections::BTreeMap::new();
+        let mut target_aliases = std::collections::BTreeMap::new();
         let mut existing_targets = Vec::new();
         for (_, target, rel, s) in &planned {
             if is_move {
                 if let Some((first_rel, first_side)) = targets.insert(target, (rel, *s)) {
+                    return Err(format!(
+                        "MOVETO 目标路径冲突: {rel}（{s}）与 {first_rel}（{first_side}）写入同一目标 {target:?}"
+                    ));
+                }
+                // 不存在的文件没有 inode 可比；大小写不敏感卷上 A/a 会在首次写入后
+                // 变成同一目标。宁可拒绝大小写仅不同的计划，也不先移动再发现覆盖。
+                let alias_key = (
+                    target.parent().unwrap_or(Path::new("")).to_path_buf(),
+                    target
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_lowercase())
+                        .unwrap_or_default(),
+                );
+                if let Some((first_rel, first_side)) = target_aliases.insert(alias_key, (rel, *s)) {
                     return Err(format!(
                         "MOVETO 目标路径冲突: {rel}（{s}）与 {first_rel}（{first_side}）写入同一目标 {target:?}"
                     ));
@@ -4052,6 +4067,37 @@ mod tests {
         );
         assert!(!Path::new(&format!("{l}/lonly.txt")).exists());
         assert!(Path::new(&format!("{r}/ronly.txt")).exists());
+    }
+
+    #[test]
+    fn e2e_moveto_all_rejects_case_only_target_alias_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = dir.path().join("L");
+        let r = dir.path().join("R");
+        let dest = dir.path().join("out");
+        for path in [&l, &r, &dest] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::write(l.join("A.txt"), "LEFT").unwrap();
+        std::fs::write(r.join("a.txt"), "RIGHT").unwrap();
+        let out = run(
+            &format!(
+                "load {} {}\nselect all.files\nmoveto all \"{}\"\n",
+                l.display(),
+                r.display(),
+                dest.display()
+            ),
+            &[],
+        );
+        assert_eq!(out.exit_code, EXIT_ERROR, "{out:?}");
+        assert!(
+            out.errors.iter().any(|e| e.contains("目标路径冲突")),
+            "{out:?}"
+        );
+        assert_eq!(std::fs::read_to_string(l.join("A.txt")).unwrap(), "LEFT");
+        assert_eq!(std::fs::read_to_string(r.join("a.txt")).unwrap(), "RIGHT");
+        assert!(!dest.join("A.txt").exists());
+        assert!(!dest.join("a.txt").exists());
     }
 
     #[cfg(unix)]

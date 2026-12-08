@@ -573,14 +573,15 @@ async fn process_request(
     }
 }
 
-async fn writer_task(
+async fn writer_task<W>(
     mut rx: mpsc::Receiver<Outbound>,
-    stdout: tokio::io::Stdout,
+    mut out: W,
     recorder: Arc<Recorder>,
     mut shutdown_rx: watch::Receiver<bool>,
-) {
+) where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     use tokio::io::AsyncWriteExt;
-    let mut out = stdout;
     while let Some(msg) = rx.recv().await {
         // 录制点：录制文件顺序 == stdout 写出顺序
         let (value, line) = match &msg {
@@ -624,6 +625,70 @@ async fn send_outbound(tx: &OutboundTx, msg: Outbound) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn writer_task_shutdown_interrupts_blocked_stdout() {
+        use std::io;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::AsyncWrite;
+
+        struct BlockingWriter(Arc<AtomicBool>);
+
+        impl AsyncWrite for BlockingWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.0.store(true, Ordering::SeqCst);
+                Poll::Pending
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let shutdown = Arc::new(Shutdown::new());
+        let (tx, rx) = OutboundTx::new(1, Arc::clone(&shutdown));
+        let entered = Arc::new(AtomicBool::new(false));
+        let mut writer = Arc::new(tokio::spawn(writer_task(
+            rx,
+            BlockingWriter(Arc::clone(&entered)),
+            Arc::new(Recorder::open(None).0),
+            shutdown.subscribe(),
+        )));
+        tx.send(Outbound::Response(RpcResponse::success(
+            ai_protocol::RequestId::Number(1),
+            serde_json::json!({ "pending": true }),
+        )))
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !entered.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("writer 必须进入阻塞写入");
+        shutdown.fire();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            Arc::get_mut(&mut writer).unwrap(),
+        )
+        .await;
+        if result.is_err() {
+            writer.abort();
+        }
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "shutdown 必须中断阻塞的 stdout 写入"
+        );
+    }
 
     #[test]
     fn cancel_registry_request_lifecycle() {
