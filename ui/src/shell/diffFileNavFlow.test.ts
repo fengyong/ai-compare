@@ -5,6 +5,7 @@ import { commandEnabled, groupCommands } from './menuModel';
 import * as engine from '../ipc/engineProcess';
 import { getDirCache, releaseDirCache } from '../views/folder-compare/dirRowCache';
 import {
+  deleteTextSession,
   getTextSession,
   newTextSessionModel,
   putTextSession,
@@ -164,6 +165,7 @@ function childText() {
 describe('navigateDiffFile（FR-DIR-071）', () => {
   beforeEach(() => {
     resetShellForTest();
+    deleteTextSession(CHILD_SID);
     vi.restoreAllMocks();
     // resetShellForTest 不清 notice：留着上一用例的提示会让"未提示"断言假绿
     useShell.setState({ notice: null });
@@ -377,6 +379,76 @@ describe('navigateDiffFile（FR-DIR-071）', () => {
     expect(childText().left.path).toBe('/L/a.txt');
   });
 
+  it('openText 在途期间产生编辑：保留旧模型与旧会话，不静默切换', async () => {
+    seedChildModel();
+    const model = getTextSession(CHILD_SID)!;
+    let release: (value: never) => void = () => {};
+    vi.spyOn(engine, 'openText').mockImplementation(
+      () => new Promise<never>((resolve) => (release = resolve)),
+    );
+    const pending = useShell.getState().navigateDiffFile('c1', 'next');
+    await vi.waitFor(() => expect(engine.openText).toHaveBeenCalled());
+    model.modifiedSides.left = true;
+    model.leftLines = ['在途输入'];
+    release({} as never);
+    await pending;
+    expect(childText().sessionId).toBe(CHILD_SID);
+    expect(childText().left.path).toBe('/L/a.txt');
+    expect(getTextSession(CHILD_SID)).toBe(model);
+    expect(model.leftLines).toEqual(['在途输入']);
+    const newId = vi.mocked(engine.openText).mock.calls[0][0].sessionId;
+    expect(engine.closeSession).toHaveBeenCalledExactlyOnceWith({ sessionId: newId });
+    expect(engine.closeSession).not.toHaveBeenCalledWith({ sessionId: CHILD_SID });
+    expect(useShell.getState().notice).toBe(S.text.navDirty);
+  });
+
+  it('重入导航逆序应答：回收迟到新会话，不关闭已被采用的会话', async () => {
+    const releases: Array<() => void> = [];
+    vi.mocked(engine.openText).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releases.push(() => resolve({} as never));
+        }),
+    );
+    const first = useShell.getState().navigateDiffFile('c1', 'next');
+    const second = useShell.getState().navigateDiffFile('c1', 'prev');
+    const [firstId, secondId] = vi.mocked(engine.openText).mock.calls.map(([p]) => p.sessionId);
+    releases[1]();
+    await second;
+    releases[0]();
+    await first;
+    expect(childText().sessionId).toBe(secondId);
+    expect(engine.closeSession).toHaveBeenCalledWith({ sessionId: firstId });
+    expect(engine.closeSession).not.toHaveBeenCalledWith({ sessionId: secondId });
+  });
+
+  it('关闭 cleanup 在途：导航应答不得替换或复活标签', async () => {
+    let opened: () => void = () => {};
+    let closed: () => void = () => {};
+    vi.mocked(engine.openText).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          opened = () => resolve({} as never);
+        }),
+    );
+    vi.mocked(engine.closeSession).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          closed = () => resolve(null);
+        }),
+    );
+    const nav = useShell.getState().navigateDiffFile('c1', 'next');
+    const close = useShell.getState().closeTab('c1');
+    opened();
+    await nav;
+    expect(childText().sessionId).toBe(CHILD_SID);
+    const newId = vi.mocked(engine.openText).mock.calls[0][0].sessionId;
+    expect(engine.closeSession).toHaveBeenCalledWith({ sessionId: newId });
+    closed();
+    await close;
+    expect(useShell.getState().findTab('c1')).toBeUndefined();
+  });
+
   it('新会话打开失败：保留当前标签与旧会话，只提示', async () => {
     vi.spyOn(engine, 'openText').mockRejectedValue(new Error('文件不可读'));
 
@@ -412,6 +484,7 @@ function ctx(
 describe('search.* 差异文件遍历命令（FR-DIR-071 / 附录 F）', () => {
   beforeEach(() => {
     resetShellForTest();
+    deleteTextSession(CHILD_SID);
     vi.restoreAllMocks();
     useShell.setState({ notice: null });
     seedRows([row('a.txt'), row('b.txt')]);

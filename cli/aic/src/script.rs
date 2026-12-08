@@ -539,8 +539,13 @@ fn parse_side_sel(v: &str) -> Option<SideSel> {
 /// 逻辑行 -> 命令（大小写不敏感；未知命令 = 语法错误 106）
 fn parse_command(line: &LogicalLine) -> Result<Cmd, String> {
     let tokens = tokenize(&line.text);
+    parse_command_tokens(line.no, &tokens)
+}
+
+/// 从已解析 token 构造命令，供 IF-EXISTS 复用，避免 join 后二次分词丢失引号语义。
+fn parse_command_tokens(no: usize, tokens: &[String]) -> Result<Cmd, String> {
     let Some(verb) = tokens.first() else {
-        return Err(parse_err(line.no, "空命令"));
+        return Err(parse_err(no, "空命令"));
     };
     let v = verb.to_ascii_lowercase();
     let rest = &tokens[1..];
@@ -548,7 +553,7 @@ fn parse_command(line: &LogicalLine) -> Result<Cmd, String> {
         if cond {
             Ok(())
         } else {
-            Err(parse_err(line.no, msg))
+            Err(parse_err(no, msg))
         }
     };
     match v.as_str() {
@@ -647,14 +652,12 @@ fn parse_command(line: &LogicalLine) -> Result<Cmd, String> {
         }),
         "copy" => {
             need(rest.len() == 1, "copy 需要 (left->right|right->left)")?;
-            let dir =
-                parse_side_word(&rest[0]).ok_or_else(|| parse_err(line.no, "copy 方向不合法"))?;
+            let dir = parse_side_word(&rest[0]).ok_or_else(|| parse_err(no, "copy 方向不合法"))?;
             Ok(Cmd::Copy { dir })
         }
         "move" => {
             need(rest.len() == 1, "move 需要 (left->right|right->left)")?;
-            let dir =
-                parse_side_word(&rest[0]).ok_or_else(|| parse_err(line.no, "move 方向不合法"))?;
+            let dir = parse_side_word(&rest[0]).ok_or_else(|| parse_err(no, "move 方向不合法"))?;
             Ok(Cmd::Move { dir })
         }
         "copyto" | "moveto" => {
@@ -759,20 +762,20 @@ fn parse_command(line: &LogicalLine) -> Result<Cmd, String> {
                 }
             }
             Err(parse_err(
-                line.no,
+                no,
                 "touch 需要 (left->right|right->left) 或 (left|right|all):(now|时间戳)",
             ))
         }
         "attrib" => {
             let Some(t0) = rest.first() else {
-                return Err(parse_err(line.no, "attrib 需要 (+|-)<属性集>"));
+                return Err(parse_err(no, "attrib 需要 (+|-)<属性集>"));
             };
             let (set, letters) = if let Some(l) = t0.strip_prefix('+') {
                 (true, l.to_string())
             } else if let Some(l) = t0.strip_prefix('-') {
                 (false, l.to_string())
             } else {
-                return Err(parse_err(line.no, "attrib 属性集须以 +/- 开头"));
+                return Err(parse_err(no, "attrib 属性集须以 +/- 开头"));
             };
             Ok(Cmd::Attrib {
                 set,
@@ -796,7 +799,7 @@ fn parse_command(line: &LogicalLine) -> Result<Cmd, String> {
                             all = true;
                         } else {
                             return Err(parse_err(
-                                line.no,
+                                no,
                                 "sync 方向不合法（left->right|right->left|all）",
                             ));
                         }
@@ -807,7 +810,7 @@ fn parse_command(line: &LogicalLine) -> Result<Cmd, String> {
                             Some(d) => kind = d,
                             None => {
                                 return Err(parse_err(
-                                    line.no,
+                                    no,
                                     "mirror 需要明确方向（left->right|right->left）",
                                 ))
                             }
@@ -851,7 +854,7 @@ fn parse_command(line: &LogicalLine) -> Result<Cmd, String> {
                     }
                 }
             }
-            let output = output.ok_or_else(|| parse_err(line.no, "snapshot 需要 output:<目标>"))?;
+            let output = output.ok_or_else(|| parse_err(no, "snapshot 需要 output:<目标>"))?;
             Ok(Cmd::Snapshot {
                 side,
                 path,
@@ -860,35 +863,35 @@ fn parse_command(line: &LogicalLine) -> Result<Cmd, String> {
             })
         }
         "folder-report" => Ok(Cmd::FolderReport {
-            spec: parse_report_spec(line.no, "folder-report", rest)?,
+            spec: parse_report_spec(no, "folder-report", rest)?,
         }),
         "text-report" => Ok(Cmd::TextReport {
-            spec: parse_report_spec(line.no, "text-report", rest)?,
+            spec: parse_report_spec(no, "text-report", rest)?,
         }),
         "hex-report" => Ok(Cmd::HexReport {
-            spec: parse_report_spec(line.no, "hex-report", rest)?,
+            spec: parse_report_spec(no, "hex-report", rest)?,
         }),
         "table-report" | "data-report" => Ok(Cmd::TableReport {
-            spec: parse_report_spec(line.no, "table-report", rest)?,
+            spec: parse_report_spec(no, "table-report", rest)?,
         }),
         "file-report" => Ok(Cmd::FileReport {
-            spec: parse_report_spec(line.no, "file-report", rest)?,
+            spec: parse_report_spec(no, "file-report", rest)?,
         }),
         "media-report" => Ok(Cmd::ViewReport {
             kind: "media",
-            spec: parse_report_spec(line.no, "media-report", rest)?,
+            spec: parse_report_spec(no, "media-report", rest)?,
         }),
         "picture-report" => Ok(Cmd::ViewReport {
             kind: "picture",
-            spec: parse_report_spec(line.no, "picture-report", rest)?,
+            spec: parse_report_spec(no, "picture-report", rest)?,
         }),
         "registry-report" => Ok(Cmd::ViewReport {
             kind: "registry",
-            spec: parse_report_spec(line.no, "registry-report", rest)?,
+            spec: parse_report_spec(no, "registry-report", rest)?,
         }),
         "version-report" => Ok(Cmd::ViewReport {
             kind: "version",
-            spec: parse_report_spec(line.no, "version-report", rest)?,
+            spec: parse_report_spec(no, "version-report", rest)?,
         }),
         "log" => {
             let mut level = LogWord::Normal;
@@ -949,7 +952,7 @@ fn parse_command(line: &LogicalLine) -> Result<Cmd, String> {
                 rest: rest[idx..].to_vec(),
             })
         }
-        _ => Err(parse_err(line.no, format!("未知命令: {verb}"))),
+        _ => Err(parse_err(no, format!("未知命令: {verb}"))),
     }
 }
 
@@ -1544,12 +1547,7 @@ async fn exec_cmd(
             if rest.is_empty() {
                 return Ok(());
             }
-            let sub = tokenize(&rest.join(" "));
-            let sub_line = LogicalLine {
-                no: 0,
-                text: sub.join(" "),
-            };
-            let sub_cmd = parse_command(&sub_line).map_err(ScriptError::Syntax)?;
+            let sub_cmd = parse_command_tokens(0, &rest).map_err(ScriptError::Syntax)?;
             Box::pin(exec_cmd(state, sub_cmd, opts, outcome)).await
         }
     }
@@ -2060,6 +2058,28 @@ async fn exec_cross_ops(
     run_ops(state, &ops, outcome).await
 }
 
+/// 已有目标解析真实路径；尚不存在的目标解析最近的已有父目录后再拼接。
+/// 不做词法折叠 `..`（其前方可能是符号链接），也不把权限错误视为不存在。
+fn normalized_target_path(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    match std::fs::canonicalize(&absolute) {
+        Ok(resolved) => Ok(resolved),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(&absolute) {
+                // 悬空链接无法确定写入身份，保守拒绝，而非当作普通新文件。
+                Ok(_) => return Err(e),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            match (absolute.parent(), absolute.file_name()) {
+                (Some(parent), Some(name)) => Ok(normalized_target_path(parent)?.join(name)),
+                _ => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 async fn exec_to_path(
     state: &mut ScriptState,
     side: SideSel,
@@ -2077,9 +2097,7 @@ async fn exec_to_path(
     };
     let selected = selected_indices(state, &arena);
     let dst = PathBuf::from(path);
-    std::fs::create_dir_all(&dst)
-        .map_err(|e| ScriptError::Runtime(format!("创建目标目录失败 {path}: {e}")))?;
-    let mut errors = 0usize;
+    let mut planned = Vec::new();
     for &i in &selected {
         let row = &arena[i];
         if row.kind != EntryKind::File || row.rel_path.is_empty() {
@@ -2102,55 +2120,135 @@ async fn exec_to_path(
                 ai_dir::execute::Side::Left => dir_left_path(state, row),
                 ai_dir::execute::Side::Right => dir_right_path(state, row),
             };
-            let Ok(src) = std::fs::read(src.as_str()) else {
-                errors += 1;
-                continue;
-            };
-            // 保持相对层级
-            let rel = row.rel_path.rsplit_once('/').map(|(d, _)| d.to_string());
-            let target_dir = match &rel {
+            let name = row.rel_path.rsplit('/').next().unwrap_or(&row.rel_path);
+            let target_dir = match row.rel_path.rsplit_once('/').map(|(d, _)| d) {
                 Some(d) => dst.join(d),
                 None => dst.clone(),
             };
-            if std::fs::create_dir_all(&target_dir).is_err() {
-                errors += 1;
-                continue;
-            }
-            let name = row.rel_path.rsplit('/').next().unwrap_or(&row.rel_path);
-            let target = target_dir.join(name);
-            if std::fs::write(&target, &src).is_err() {
-                errors += 1;
-                continue;
-            }
-            outcome
-                .status
-                .push(format!("OK 复制到 {path}: {}", row.rel_path));
+            planned.push((src, target_dir.join(name), row.rel_path.clone(), s));
+        }
+    }
+
+    // 在创建目录/写入/删源之前检查整个计划，而不是仅检查当前项的源。
+    // COPYTO 保留同名目标后写覆盖的语义，但也不能覆盖自身或其它待复制源。
+    let command = if is_move { "MOVETO" } else { "COPYTO" };
+    let preflight = (|| -> Result<(), String> {
+        for (_, target, _, _) in &mut planned {
+            *target = normalized_target_path(target)
+                .map_err(|e| format!("{command} 目标路径预检失败 {target:?}: {e}"))?;
+        }
+        let mut targets = std::collections::BTreeMap::new();
+        let mut existing_targets = Vec::new();
+        for (_, target, rel, s) in &planned {
             if is_move {
-                // MOVETO 语义：复制后删源
-                let del = execute_ops(
-                    &state.vfs,
-                    &dir_roots(state),
-                    &[FileOp::Delete {
-                        path: row.rel_path.clone(),
-                        side: s,
-                    }],
-                    &ExecuteOptions { dry_run: false },
-                    None,
-                    &CancelFlag::new(),
-                )
-                .await;
-                if del.failed.is_empty() {
-                    outcome
-                        .status
-                        .push(format!("OK 移动（源已删）: {}", row.rel_path));
+                if let Some((first_rel, first_side)) = targets.insert(target, (rel, *s)) {
+                    return Err(format!(
+                        "MOVETO 目标路径冲突: {rel}（{s}）与 {first_rel}（{first_side}）写入同一目标 {target:?}"
+                    ));
                 }
+            }
+            // 仅目标确实不存在才跳过文件身份比较；打开文件/读取身份的错误必须上抛。
+            if !target
+                .try_exists()
+                .map_err(|e| format!("{command} 目标身份预检失败 {target:?}: {e}"))?
+            {
+                continue;
+            }
+            for (src, _, source_rel, source_side) in &planned {
+                if same_file::is_same_file(target, src.as_str())
+                    .map_err(|e| format!("{command} 文件身份预检失败 {target:?} 与 {src:?}: {e}"))?
+                {
+                    return Err(format!(
+                        "{command} 目标与源文件冲突: {rel}（{s}）的目标 {target:?} 与 {source_rel}（{source_side}）是同一文件"
+                    ));
+                }
+            }
+            if is_move {
+                for previous in &existing_targets {
+                    if same_file::is_same_file(target, previous).map_err(|e| {
+                        format!("MOVETO 目标身份预检失败 {target:?} 与 {previous:?}: {e}")
+                    })? {
+                        return Err(format!(
+                            "MOVETO 目标路径冲突: {target:?} 与 {previous:?} 是同一文件"
+                        ));
+                    }
+                }
+                existing_targets.push(target);
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = preflight {
+        let msg = format!("{error}；拒绝执行，源文件保留");
+        outcome.errors.push(msg.clone());
+        outcome.exit_code = EXIT_ERROR;
+        return Err(ScriptError::Runtime(msg));
+    }
+
+    std::fs::create_dir_all(&dst)
+        .map_err(|e| ScriptError::Runtime(format!("创建目标目录失败 {path}: {e}")))?;
+    let mut copy_errors = 0usize;
+    let mut delete_errors = 0usize;
+    for (src, target, rel, s) in planned {
+        let Ok(src) = std::fs::read(src.as_str()) else {
+            copy_errors += 1;
+            continue;
+        };
+        // 保持相对层级
+        let parent = target.parent().unwrap_or(&dst);
+        if std::fs::create_dir_all(parent).is_err() {
+            copy_errors += 1;
+            continue;
+        }
+        // target 已解析真实路径，复用本地原子替换：保留符号链接本身，
+        // 且不再截断该目标在计划之外的硬链接。预检拒绝的别名不会靠原子写绕过。
+        // 父路径由 LocalFs 原样持有，避免 VfsPath 规范化破坏 Windows UNC/扩展路径。
+        let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+            copy_errors += 1;
+            continue;
+        };
+        let writer = LocalFs::with_base(parent);
+        let target_name = VfsPath::from(name);
+        if writer.to_fs_path(&target_name) != target
+            || writer.write_file_bytes(&target_name, &src).await.is_err()
+        {
+            copy_errors += 1;
+            continue;
+        }
+        outcome.status.push(format!("OK 复制到 {path}: {rel}"));
+        if is_move {
+            // MOVETO 语义：复制后删源
+            let del = execute_ops(
+                &state.vfs,
+                &dir_roots(state),
+                &[FileOp::Delete {
+                    path: rel.clone(),
+                    side: s,
+                }],
+                &ExecuteOptions { dry_run: false },
+                None,
+                &CancelFlag::new(),
+            )
+            .await;
+            for failure in del.failed.iter().chain(&del.skipped) {
+                delete_errors += 1;
+                outcome.errors.push(format!(
+                    "移动失败 {rel}（{s}）: 目标已复制，但源未删除: {}",
+                    failure.detail.as_deref().unwrap_or("未知原因")
+                ));
+            }
+            if del.failed.is_empty() && del.skipped.is_empty() {
+                outcome.status.push(format!("OK 移动（源已删）: {rel}"));
             }
         }
     }
-    if errors > 0 {
-        Err(ScriptError::Runtime(format!("{errors} 项复制失败")))
+    rescan_dir(state).await;
+    if copy_errors > 0 || delete_errors > 0 {
+        outcome.exit_code = EXIT_ERROR;
+        Err(ScriptError::Runtime(format!(
+            "{copy_errors} 项复制失败；{delete_errors} 项源文件删除失败（目标已复制）"
+        )))
     } else {
-        rescan_dir(state).await;
         Ok(())
     }
 }
@@ -3831,6 +3929,183 @@ mod tests {
         let h = std::fs::read_to_string("h.txt").unwrap();
         let _ = std::fs::remove_file("h.txt");
         assert!(h.contains("changedBytes=2"), "{h}");
+    }
+
+    fn to_path_corpus() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let l = dir.path().join("L");
+        let r = dir.path().join("R");
+        let dest = dir.path().join("out");
+        for path in [&l, &r, &dest] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::write(l.join("a"), "A").unwrap();
+        std::fs::write(l.join("b"), "B").unwrap();
+        (dir, l, r, dest)
+    }
+
+    fn assert_to_path_rejected(out: &ScriptOutcome, l: &Path) {
+        assert_eq!(out.exit_code, EXIT_ERROR, "{out:?}");
+        assert_eq!(std::fs::read_to_string(l.join("a")).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(l.join("b")).unwrap(), "B");
+        assert!(
+            !out.status.iter().any(|s| s.starts_with("OK 复制到")),
+            "预检失败不得先写入任何目标: {out:?}"
+        );
+    }
+
+    #[test]
+    fn e2e_moveto_alias_rejects_own_source_directory() {
+        let (_dir, l, r, _dest) = to_path_corpus();
+        let out = run(
+            &format!(
+                "load \"{}\" \"{}\"\nselect all.files\nmoveto left \"{}\"\n",
+                l.display(),
+                r.display(),
+                l.display()
+            ),
+            &[],
+        );
+        assert_to_path_rejected(&out, &l);
+    }
+
+    #[test]
+    fn e2e_moveto_alias_rejects_hardlinked_targets() {
+        let (_dir, l, r, dest) = to_path_corpus();
+        std::fs::write(dest.join("a"), "OLD").unwrap();
+        std::fs::hard_link(dest.join("a"), dest.join("b")).unwrap();
+        let out = run(
+            &format!(
+                "load \"{}\" \"{}\"\nselect all.files\nmoveto left \"{}\"\n",
+                l.display(),
+                r.display(),
+                dest.display()
+            ),
+            &[],
+        );
+        assert_to_path_rejected(&out, &l);
+        for name in ["a", "b"] {
+            assert_eq!(std::fs::read_to_string(dest.join(name)).unwrap(), "OLD");
+        }
+    }
+
+    #[test]
+    fn e2e_moveto_alias_rejects_target_linked_to_later_source() {
+        let (_dir, l, r, dest) = to_path_corpus();
+        std::fs::hard_link(l.join("b"), dest.join("a")).unwrap();
+        let out = run(
+            &format!(
+                "load \"{}\" \"{}\"\nselect all.files\nmoveto left \"{}\"\n",
+                l.display(),
+                r.display(),
+                dest.display()
+            ),
+            &[],
+        );
+        assert_to_path_rejected(&out, &l);
+        assert_eq!(std::fs::read_to_string(dest.join("a")).unwrap(), "B");
+        assert!(!dest.join("b").exists());
+    }
+
+    #[test]
+    fn e2e_moveto_all_rejects_shared_target_before_writing() {
+        let (_d, l, r) = corpus();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let dest_s = dest.to_string_lossy();
+        let out = run(
+            &format!("load {l} {r}\nselect all.files\nmoveto all \"{dest_s}\"\n"),
+            &[],
+        );
+        assert_eq!(out.exit_code, EXIT_ERROR, "{out:?}");
+        assert!(
+            out.errors.iter().any(|e| e.contains("目标路径冲突")),
+            "{out:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{l}/same.txt")).unwrap(),
+            "x\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{r}/same.txt")).unwrap(),
+            "x\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{l}/lonly.txt")).unwrap(),
+            "L\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{r}/ronly.txt")).unwrap(),
+            "R\n"
+        );
+        assert!(!dest.exists(), "预检失败不得写入任何目标");
+
+        // ALL 只有一侧存在时不是冲突，仍应正常移动。
+        let out = run(
+            &format!("load {l} {r}\nselect left.orphan.files\nmoveto all \"{dest_s}\"\n"),
+            &[],
+        );
+        assert_eq!(out.exit_code, EXIT_SAME, "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("lonly.txt")).unwrap(),
+            "L\n"
+        );
+        assert!(!Path::new(&format!("{l}/lonly.txt")).exists());
+        assert!(Path::new(&format!("{r}/ronly.txt")).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn e2e_moveto_delete_failure_is_reported_and_nonzero() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, l, r) = corpus();
+        let left_dir = Path::new(&l);
+        std::fs::set_permissions(left_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        let out = run(
+            &format!(
+                "load {l} {r}\nselect all.files\nmoveto left {}\n",
+                dest.to_string_lossy()
+            ),
+            &[],
+        );
+        std::fs::set_permissions(left_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            out.exit_code, EXIT_ERROR,
+            "无需 stop-on-error 也必须非零: {out:?}"
+        );
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| e.contains("目标已复制") && e.contains("源未删除")),
+            "{out:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("same.txt")).unwrap(),
+            "x\n"
+        );
+        assert!(left_dir.join("same.txt").exists(), "删除失败时源必须保留");
+        assert!(Path::new(&format!("{r}/same.txt")).exists());
+    }
+
+    #[test]
+    fn e2e_if_exists_preserves_quoted_subcommand_arguments() {
+        let (_d, l, r) = corpus();
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("exists with spaces.txt");
+        std::fs::write(&marker, "yes").unwrap();
+        let out = run(
+            &format!(
+                "load {l} {r}\nif-exists \"{}\" mkdir left \"made with spaces\"\n",
+                marker.to_string_lossy()
+            ),
+            &[],
+        );
+        assert_eq!(out.exit_code, EXIT_SAME, "{out:?}");
+        assert!(Path::new(&format!("{l}/made with spaces")).is_dir());
+        assert!(!Path::new(&format!("{l}/with")).exists());
+        assert!(!Path::new(&format!("{l}/spaces")).exists());
     }
 
     #[test]

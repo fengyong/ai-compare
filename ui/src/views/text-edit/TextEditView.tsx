@@ -77,6 +77,11 @@ function offsetOf(lines: readonly string[], line: number, col: number): number {
 
 export function TextEditView({ tab }: { tab: Tab }) {
   const edit = tab.edit;
+  const closing = useShell((st) => st.findTab(tab.id)?.tab.closing ?? tab.closing);
+  const canEdit = useCallback(() => {
+    const current = useShell.getState().findTab(tab.id)?.tab;
+    return !!current && !current.closing;
+  }, [tab.id]);
   const setNotice = useShell((st) => st.setNotice);
   const markContentDirty = useShell((st) => st.markContentDirty);
   const retargetEditPath = useShell((st) => st.retargetEditPath);
@@ -176,6 +181,11 @@ export function TextEditView({ tab }: { tab: Tab }) {
         // A3：已知 EOF 标记时按它构建文档（末行之后是否还有一个空行），
         // 否则退回旧语义（join，不假设末尾换行）
         docText: docTextOf(doc),
+        editorState: doc.editorState,
+        onStateChange: (state) => {
+          doc.editorState = state;
+        },
+        canEdit,
         onChange: (text) => {
           const cur = docRef.current;
           if (!cur) return;
@@ -185,7 +195,7 @@ export function TextEditView({ tab }: { tab: Tab }) {
           scheduleSync();
         },
         onCursor: (line, col) => setCursor({ line: line + 1, col: col + 1 }),
-        readOnly: !editable,
+        readOnly: !editable || !canEdit(),
         wrap,
       });
       paneRef.current = pane;
@@ -294,6 +304,10 @@ export function TextEditView({ tab }: { tab: Tab }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [edit?.sessionId, edit?.path, tab.id]);
 
+  useEffect(() => {
+    paneRef.current?.setReadOnly(readOnly || !!closing);
+  }, [readOnly, closing]);
+
   // 卸载时清掉防抖（引擎同步队列自行收敛）
   useEffect(() => {
     return () => {
@@ -304,7 +318,7 @@ export function TextEditView({ tab }: { tab: Tab }) {
   const doSave = useCallback(
     async (target?: string): Promise<void> => {
       const doc = docRef.current;
-      if (!doc) return;
+      if (!doc || !canEdit()) return;
       setSaving(true);
       try {
         await flushSync();
@@ -323,7 +337,7 @@ export function TextEditView({ tab }: { tab: Tab }) {
         setSaving(false);
       }
     },
-    [backup, flushSync, markContentDirty, retargetEditPath, setNotice, tab.id],
+    [backup, canEdit, flushSync, markContentDirty, retargetEditPath, setNotice, tab.id],
   );
 
   const doSaveAs = useCallback((): void => {

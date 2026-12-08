@@ -38,7 +38,6 @@ import {
 import { displayFilterPreset, parseMaskInput, SHOW_ALL_DISPLAY_FILTER } from './dirFilters';
 import {
   buildTreeIndex,
-  expandAll,
   orderedFlatRows,
   orderedTreeRows,
   toggleExpanded,
@@ -380,6 +379,34 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
   };
 
   // ---- 展开/折叠（dir/expand；mock/真实引擎 upsert 幂等） ----
+  const expandGeneration = useRef(0);
+  useEffect(
+    () => () => {
+      expandGeneration.current++;
+    },
+    [cache],
+  );
+  const expandAllLazy = async (): Promise<void> => {
+    const generation = ++expandGeneration.current;
+    const current = () =>
+      generation === expandGeneration.current && !useShell.getState().findTab(tab.id)?.tab.closing;
+    const visited = new Set<string>();
+    try {
+      while (current()) {
+        // delta 在 expand 应答前合入缓存；每轮重新取目录，直至没有新目录。
+        const next = cache.getRows().find((r) => r.kind === 'dir' && !visited.has(r.id));
+        if (!next) break;
+        visited.add(next.id);
+        setExpanded((prev) => new Set([...prev, next.id]));
+        const path = next.leftPath ?? next.rightPath;
+        if (path && next.hasChildren)
+          await expandDir({ sessionId: cache.sessionId, path, depth: 1 });
+      }
+    } catch (err) {
+      if (current())
+        setNotice(S.folder.expandFailed(err instanceof Error ? err.message : String(err)));
+    }
+  };
   const toggleDir = (row: DirRow): void => {
     if (!row.hasChildren) return;
     // 展开地址取真实 rel（树形 id 恰好等于 rel，但地址模型以侧路径为准，R3-03）
@@ -1251,10 +1278,16 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
         {!flat && (
           <>
             <span className="sep" />
-            <button className="mini" onClick={() => setExpanded(expandAll(allRows))}>
+            <button className="mini" onClick={() => void expandAllLazy()}>
               {S.folder.expandAll}
             </button>
-            <button className="mini" onClick={() => setExpanded(collapseAll())}>
+            <button
+              className="mini"
+              onClick={() => {
+                expandGeneration.current++;
+                setExpanded(collapseAll());
+              }}
+            >
               {S.folder.collapseAll}
             </button>
           </>

@@ -540,6 +540,29 @@ async fn process_request(
                 send_outbound(&tx, Outbound::Notification(n)).await;
             }
         }
+        Ok(Handled::WithDeferredPump { handled, pump }) => {
+            // 严格顺序：先入队本次应答和首批 delta，再启动后台 pump。
+            // 入队失败（客户端断开/关闭）时不启动 pump。
+            match *handled {
+                Handled::WithNotifications {
+                    response,
+                    notifications,
+                } => {
+                    if !send_outbound(&tx, Outbound::Response(RpcResponse::success(id, response)))
+                        .await
+                    {
+                        return;
+                    }
+                    for n in notifications {
+                        if !send_outbound(&tx, Outbound::Notification(n)).await {
+                            return;
+                        }
+                    }
+                }
+                _ => unreachable!("WithDeferredPump 只包装 WithNotifications"),
+            }
+            pump.start();
+        }
         Err(err) => {
             log::warn(format!(
                 "{} {} 失败: code={} {}",
@@ -644,6 +667,121 @@ mod tests {
         );
         cancels.unregister_session("d1");
         assert!(cancels.is_empty(), "session/close 后不得残留注册表条目");
+    }
+
+    #[tokio::test]
+    async fn dir_open_response_and_first_batch_precede_background_pump() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(left.join(name), "same").unwrap();
+            std::fs::write(right.join(name), "same").unwrap();
+        }
+        let ctx = HandlerCtx::new(1);
+        let cancels = Arc::new(CancelRegistry::new());
+        let flag = cancels.register_request("n:1");
+        let (tx, mut rx) = OutboundTx::for_test(1);
+        let req = ai_protocol::RpcRequest {
+            jsonrpc: ai_protocol::JSONRPC_VERSION.to_string(),
+            id: ai_protocol::RequestId::Number(1),
+            method: ai_protocol::method::DIR_OPEN.to_string(),
+            params: Some(serde_json::json!({
+                "sessionId": "ordered", "left": left, "right": right,
+                "lazyScan": true
+            })),
+        };
+        let producer = tokio::spawn(process_request(
+            req,
+            clone_ctx(&ctx),
+            Arc::clone(&cancels),
+            flag,
+            tx,
+        ));
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, Outbound::Response(_)), "首条必须是响应");
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Outbound::Notification(n) = second else {
+            panic!("第二条必须是首批通知")
+        };
+        assert_eq!(n.method, ai_protocol::method::DIR_DELTA);
+        assert_eq!(n.params["upserts"].as_array().unwrap().len(), 1);
+        // 后台通知只允许出现在首批之后。
+        let third = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(third, Outbound::Notification(_)));
+        cancels.cancel_session("ordered");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), producer).await;
+    }
+
+    #[tokio::test]
+    async fn dir_open_cannot_push_before_response_is_enqueued() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), "same").unwrap();
+        std::fs::write(right.join("a.txt"), "same").unwrap();
+        let ctx = HandlerCtx::new(1);
+        let (tx, mut rx) = OutboundTx::for_test(1);
+        let handled = dispatch(
+            ai_protocol::method::DIR_OPEN,
+            Some(serde_json::json!({
+                "sessionId": "deferred", "left": left, "right": right,
+                "lazyScan": true, "depth": 1
+            })),
+            &ctx,
+            &ai_dir::CancelFlag::new(),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        // 超过 pump 的轮询周期：尚未入队响应时必须始终没有后台输出。
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(350), rx.recv())
+                .await
+                .is_err()
+        );
+        let Handled::WithDeferredPump { handled, pump } = handled else {
+            panic!("目录 pump 必须延后启动");
+        };
+        let Handled::WithNotifications {
+            response,
+            notifications,
+        } = *handled
+        else {
+            panic!("目录打开必须返回初始通知");
+        };
+        assert!(
+            tx.send(Outbound::Response(RpcResponse::success(
+                ai_protocol::RequestId::Number(1),
+                response,
+            )))
+            .await
+        );
+        assert!(matches!(rx.recv().await, Some(Outbound::Response(_))));
+        for note in notifications {
+            assert!(tx.send(Outbound::Notification(note)).await);
+            assert!(matches!(rx.recv().await, Some(Outbound::Notification(_))));
+        }
+        pump.start();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, Outbound::Notification(_)));
+        ctx.cancels.cancel_session("deferred");
     }
 
     #[test]

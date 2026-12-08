@@ -561,12 +561,14 @@ impl ZipState {
 
     fn write_file(&mut self, path: &VfsPath, data: &[u8]) -> Result<(), VfsError> {
         let name = Self::norm_rel(path)?;
+        if self.dirs.contains_key(&name) {
+            return Err(VfsError::AlreadyExists { path: name });
+        }
         self.ensure_parent_chain(&name)?;
         let (mtime, mode) = match self.entries.get(&name) {
             Some(e) => (e.mtime_ms, e.unix_mode), // 替换保留原 mtime/mode（对拍稳定语义）
             None => (0, Some(0o100644)),          // 新增 1980 元年 + 常规文件位
         };
-        self.dirs.remove(&name); // 同名显式目录条目被文件覆盖
         self.entries.insert(
             name,
             ZipEntryMut {
@@ -648,12 +650,9 @@ impl ZipState {
         }
         if self.dirs.contains_key(&name) {
             let prefix = format!("{name}/");
-            let entry_children = self
-                .entries
-                .keys()
-                .filter(|k| k.starts_with(&prefix))
-                .count();
-            if entry_children > 0 && !recursive {
+            let has_children = self.entries.keys().any(|k| k.starts_with(&prefix))
+                || self.dirs.keys().any(|k| k.starts_with(&prefix));
+            if has_children && !recursive {
                 return Err(VfsError::InvalidPath(format!(
                     "目录非空（需 recursive）: {name}"
                 )));
@@ -690,9 +689,11 @@ impl ZipState {
             .entries
             .get(&src)
             .ok_or(VfsError::NotAFile { path: src })?;
+        if self.dirs.contains_key(&dst) {
+            return Err(VfsError::AlreadyExists { path: dst });
+        }
         let (data, mtime, mode) = (e.data.clone(), e.mtime_ms, e.unix_mode);
         self.ensure_parent_chain(&dst)?;
-        self.dirs.remove(&dst);
         self.entries.insert(
             dst,
             ZipEntryMut {
@@ -1394,6 +1395,115 @@ mod tests {
                 .unwrap(),
             b"brand new content"
         );
+    }
+
+    #[tokio::test]
+    async fn mut_nonrecursive_remove_rejects_descendant_dirs_and_preserves_tree() {
+        // 只有空子目录，不能依赖文件 entries 检测非空。
+        let empty = ZipFsMut::empty();
+        empty.mkdir(&VfsPath::parse("/a/b").unwrap()).await.unwrap();
+        assert!(matches!(
+            empty.remove(&VfsPath::parse("/a").unwrap(), false).await,
+            Err(VfsError::InvalidPath(_))
+        ));
+        let reopened = ZipFs::from_bytes(&empty.to_bytes().unwrap()).unwrap();
+        for path in ["/a", "/a/b"] {
+            assert_eq!(
+                empty
+                    .stat(&VfsPath::parse(path).unwrap())
+                    .await
+                    .unwrap()
+                    .kind,
+                EntryKind::Dir
+            );
+            assert_eq!(
+                reopened
+                    .stat(&VfsPath::parse(path).unwrap())
+                    .await
+                    .unwrap()
+                    .kind,
+                EntryKind::Dir
+            );
+        }
+        let src = build_zip(&[("d/sub/f.txt", b"KEEP")]);
+        let fs = ZipFsMut::from_bytes_writable(&src).unwrap();
+        assert!(matches!(
+            fs.remove(&VfsPath::parse("/d").unwrap(), false).await,
+            Err(VfsError::InvalidPath(_))
+        ));
+        assert!(fs.stat(&VfsPath::parse("/d/sub").unwrap()).await.is_ok());
+        assert_eq!(
+            fs.read_file_bytes(&VfsPath::parse("/d/sub/f.txt").unwrap())
+                .await
+                .unwrap(),
+            b"KEEP"
+        );
+        let reopened = ZipFs::from_bytes(&fs.to_bytes().unwrap()).unwrap();
+        assert!(matches!(
+            reopened.stat(&VfsPath::parse("/d/sub").unwrap()).await,
+            Ok(s) if s.kind == EntryKind::Dir
+        ));
+        assert_eq!(
+            reopened
+                .read_file_bytes(&VfsPath::parse("/d/sub/f.txt").unwrap())
+                .await
+                .unwrap(),
+            b"KEEP"
+        );
+    }
+
+    #[tokio::test]
+    async fn mut_write_and_copy_reject_directory_type_conflicts_without_orphaning_children() {
+        for copy in [false, true] {
+            let empty = ZipFsMut::empty();
+            empty
+                .mkdir(&VfsPath::parse("/empty").unwrap())
+                .await
+                .unwrap();
+            empty
+                .write_file_bytes(&VfsPath::parse("/source").unwrap(), b"PAYLOAD")
+                .await
+                .unwrap();
+            let dst = VfsPath::parse("/empty").unwrap();
+            let result = if copy {
+                empty
+                    .copy_file(&VfsPath::parse("/source").unwrap(), &dst)
+                    .await
+            } else {
+                empty.write_file_bytes(&dst, b"PAYLOAD").await
+            };
+            assert!(matches!(result, Err(VfsError::AlreadyExists { .. })));
+            let reopened = ZipFs::from_bytes(&empty.to_bytes().unwrap()).unwrap();
+            assert_eq!(reopened.stat(&dst).await.unwrap().kind, EntryKind::Dir);
+            let src = build_zip(&[("source.txt", b"PAYLOAD"), ("d/sub/f.txt", b"KEEP")]);
+            let fs = ZipFsMut::from_bytes_writable(&src).unwrap();
+            let dst = VfsPath::parse("/d").unwrap();
+            let result = if copy {
+                fs.copy_file(&VfsPath::parse("/source.txt").unwrap(), &dst)
+                    .await
+            } else {
+                fs.write_file_bytes(&dst, b"PAYLOAD").await
+            };
+            assert!(
+                matches!(result, Err(VfsError::AlreadyExists { .. })),
+                "实际: {result:?}"
+            );
+            assert!(fs.stat(&dst).await.unwrap().kind == EntryKind::Dir);
+            assert!(fs.stat(&VfsPath::parse("/d/sub").unwrap()).await.is_ok());
+            let reopened = ZipFs::from_bytes(&fs.to_bytes().unwrap()).unwrap();
+            assert!(matches!(
+                reopened.stat(&VfsPath::parse("/d/sub").unwrap()).await,
+                Ok(s) if s.kind == EntryKind::Dir
+            ));
+            assert_eq!(
+                reopened
+                    .read_file_bytes(&VfsPath::parse("/d/sub/f.txt").unwrap())
+                    .await
+                    .unwrap(),
+                b"KEEP"
+            );
+            assert!(reopened.stat(&dst).await.unwrap().kind == EntryKind::Dir);
+        }
     }
 
     #[tokio::test]

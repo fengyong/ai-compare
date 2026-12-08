@@ -64,6 +64,42 @@ pub enum Handled {
         response: serde_json::Value,
         notifications: Vec<ai_protocol::RpcServerNotification>,
     },
+    /// dir/open 模型路径：响应及首批通知入队后，才允许后台 pump 推送。
+    WithDeferredPump {
+        handled: Box<Handled>,
+        pump: PumpStart,
+    },
+}
+
+/// 延迟启动的目录 pump；由 server 在 Handled 全部入队后调用 [`Self::start`]。
+pub struct PumpStart {
+    session_id: String,
+    model: Arc<ai_dir::DirModel>,
+    out: crate::outbound::OutboundTx,
+    max_batch_rows: usize,
+}
+
+impl std::fmt::Debug for PumpStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PumpStart")
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PumpStart {
+    pub fn start(self) {
+        pump::spawn(self.session_id, self.model, self.out, self.max_batch_rows);
+    }
+}
+
+#[cfg(test)]
+fn test_response(handled: Handled) -> serde_json::Value {
+    match handled {
+        Handled::Value(v) => v,
+        Handled::WithNotifications { response, .. } => response,
+        Handled::WithDeferredPump { handled, .. } => test_response(*handled),
+    }
 }
 
 /// 方法分发入口
@@ -427,9 +463,7 @@ async fn dir_open_model(
     ctx.cancels
         .bind_session_flag(&params.session_id, Arc::clone(&cancel.0));
 
-    // 常驻 pump：响应入队后推送后台 delta 与 dir/progress（会话关闭时退出）
-    pump::spawn(params.session_id.clone(), model, out, ctx.max_batch_rows);
-
+    // pump 由 server 在响应与首批通知成功入队后启动，避免后台通知抢先。
     let response = ai_protocol::DirOpenResult {
         session_id: params.session_id.clone(),
         row_count,
@@ -459,9 +493,17 @@ async fn dir_open_model(
             &annotations,
         ));
     }
-    Ok(Handled::WithNotifications {
-        response: serde_json::to_value(&response).expect("dir/open 结果可序列化"),
-        notifications,
+    Ok(Handled::WithDeferredPump {
+        handled: Box::new(Handled::WithNotifications {
+            response: serde_json::to_value(&response).expect("dir/open 结果可序列化"),
+            notifications,
+        }),
+        pump: PumpStart {
+            session_id: params.session_id.clone(),
+            model,
+            out,
+            max_batch_rows: ctx.max_batch_rows,
+        },
     })
 }
 
@@ -1158,7 +1200,8 @@ async fn text_save(
     })
     .await?;
 
-    // 2. 备份 + 写入（任一侧失败即中止；已写侧不回滚，与 BC 逐侧保存一致）
+    // 2. 逐侧备份、写入、提交状态。某侧失败时，之前成功侧的修改与标签必须
+    //    已提交；否则重试会把该侧 .bak 从原备份覆盖成已编辑内容。
     let backup = params.backup.unwrap_or(true);
     let mut saved = Vec::with_capacity(plan.len());
     for p in &plan {
@@ -1183,7 +1226,7 @@ async fn text_save(
             .write_file_bytes(&p.path, &p.bytes)
             .await
             .map_err(|e| mapping::vfs_error_to_rpc(&e))?;
-        saved.push(ai_protocol::TextSaveEntry {
+        let entry = ai_protocol::TextSaveEntry {
             side: if p.idx == 0 {
                 ai_protocol::DiffSide::Left
             } else {
@@ -1193,12 +1236,9 @@ async fn text_save(
             bytes: p.bytes.len() as u64,
             line_count: p.line_count,
             backup_path,
-        });
-    }
-
-    // 3. 清除已落盘侧的未保存标记（另存为同时改指标签）
-    let result = with_text_session(&ctx.sessions, &params.session_id, |data| {
-        for (p, entry) in plan.iter().zip(&saved) {
+        };
+        // 只在这一侧确实落盘后提交其成功状态（另存为同时改指标签）。
+        with_text_session(&ctx.sessions, &params.session_id, |data| {
             if p.idx == 0 {
                 data.modified.0 = false;
                 if p.retarget {
@@ -1210,7 +1250,14 @@ async fn text_save(
                     data.labels.1 = entry.path.clone();
                 }
             }
-        }
+            Ok(())
+        })
+        .await?;
+        saved.push(entry);
+    }
+
+    // 3. 读取最终 rev 与两侧未保存标记。
+    let result = with_text_session(&ctx.sessions, &params.session_id, |data| {
         Ok(ai_protocol::TextSaveResult {
             session_id: params.session_id.clone(),
             saved,
@@ -1586,34 +1633,23 @@ async fn text_lines(
 ) -> Result<Handled, RpcErrorObject> {
     let params: ai_protocol::TextLinesParams = parse_params(params)?;
     let result = with_text_session(&ctx.sessions, &params.session_id, |data| {
-        let (table_len, texts): (usize, Vec<String>) = match params.side {
-            ai_protocol::DiffSide::Left => {
-                let t = &data.left;
-                (
-                    t.len(),
-                    t.lines_range(0, t.len())
-                        .iter()
-                        .map(|e| e.text.clone())
-                        .collect(),
-                )
-            }
-            ai_protocol::DiffSide::Right => {
-                let t = &data.right;
-                (
-                    t.len(),
-                    t.lines_range(0, t.len())
-                        .iter()
-                        .map(|e| e.text.clone())
-                        .collect(),
-                )
-            }
+        let table = match params.side {
+            ai_protocol::DiffSide::Left => &data.left,
+            ai_protocol::DiffSide::Right => &data.right,
         };
+        let table_len = table.len();
         let start = (params.start as usize).min(table_len);
         let end = start.saturating_add(params.count as usize).min(table_len);
+        // 先钳制窗口，只克隆本页行；不得先复制整张行表。
+        let lines = table
+            .lines_range(start, end)
+            .iter()
+            .map(|e| e.text.clone())
+            .collect();
         Ok(ai_protocol::TextLinesResult {
             side: params.side,
             start: start as u32,
-            lines: texts[start..end].to_vec(),
+            lines,
             done: end >= table_len,
         })
     })
@@ -1707,18 +1743,26 @@ async fn merge3_open(
     if params.session_id.is_empty() {
         return Err(bad_params("sessionId 不能为空"));
     }
+    // 与存储的规范化选项比较，而不是比较可能含缺省值的原始 DTO。
+    let options = params
+        .options
+        .as_ref()
+        .map(mapping::merge_options_from_dto)
+        .unwrap_or_default();
 
-    // 幂等打开：同 sessionId + 同三路路径 → 直接返回既有会话统计。
+    // 幂等打开：同 sessionId + 同三路路径 + 同规范化 MergeOptions。
     //
     // 为什么必须幂等：标签重挂载与 React StrictMode 双挂载都会重复 open。
     // 若一律回 411 让调用方先 close 再重建，引擎侧已提交的冲突决策
     // （decisions 表）会被清空 —— 用户切走再切回标签就丢掉全部决策（FR-TMRG-004/005）。
+    // 选项不同（如 conflictDefault）必须 411，不能静默沿用旧策略。
     {
         let sessions = ctx.sessions.lock().await;
         if let Some(Session::Merge(data)) = sessions.get(&params.session_id) {
             if data.labels.0 == params.base
                 && data.labels.1 == params.left
                 && data.labels.2 == params.right
+                && data.options == options
             {
                 let result = ai_protocol::MergeOpenResult {
                     session_id: params.session_id.clone(),
@@ -1760,12 +1804,6 @@ async fn merge3_open(
     let base = LineTable::from_text(&base_dec.text);
     let left = LineTable::from_text(&left_text);
     let right = LineTable::from_text(&right_text);
-
-    let options = params
-        .options
-        .as_ref()
-        .map(mapping::merge_options_from_dto)
-        .unwrap_or_default();
 
     let model = ai_core::merge3(&base, &left, &right, &options);
     let conflict_count = model.conflict_count();
@@ -3333,8 +3371,18 @@ mod p2_tests {
         )
         .await
         .unwrap();
-        let resp = match &handled {
-            Handled::WithNotifications { response, .. } => response.clone(),
+        let (resp, notifications, pump) = match handled {
+            Handled::WithNotifications {
+                response,
+                notifications,
+            } => (response, notifications, None),
+            Handled::WithDeferredPump { handled, pump } => match *handled {
+                Handled::WithNotifications {
+                    response,
+                    notifications,
+                } => (response, notifications, Some(pump)),
+                _ => panic!("应答形态错误"),
+            },
             _ => panic!("应答形态错误"),
         };
         // depth=1 已被可视层覆盖 -> completed；纯惰性（depth=null）才是 running
@@ -3343,11 +3391,11 @@ mod p2_tests {
             "惰性+目标覆盖应答 scanState: {}",
             resp
         );
-        for n in match &handled {
-            Handled::WithNotifications { notifications, .. } => notifications.clone(),
-            _ => Vec::new(),
-        } {
+        for n in notifications {
             let _ = tx.send(Outbound::Notification(n)).await;
+        }
+        if let Some(pump) = pump {
+            pump.start();
         }
 
         // 2. dir/expand 展开 sub（先展开使 sub/inner.txt 进入可见集）
@@ -3611,6 +3659,7 @@ mod p2_tests {
         let v = match got {
             Handled::Value(v) => v,
             Handled::WithNotifications { response, .. } => response,
+            Handled::WithDeferredPump { handled, .. } => test_response(*handled),
         };
         assert_eq!(v["failed"].as_array().unwrap().len(), 0, "{v}");
         assert_eq!(v["succeeded"].as_array().unwrap().len(), 1, "{v}");
@@ -3681,6 +3730,7 @@ mod p2_tests {
         let v = match got {
             Handled::Value(v) => v,
             Handled::WithNotifications { response, .. } => response,
+            Handled::WithDeferredPump { handled, .. } => test_response(*handled),
         };
         assert_eq!(v["failed"].as_array().unwrap().len(), 0, "{v}");
         assert_eq!(std::fs::read(l.join("a.txt")).unwrap(), b"BBB");
@@ -3941,6 +3991,7 @@ mod p2_tests {
         let ev = match got {
             Handled::Value(v) => v,
             Handled::WithNotifications { response, .. } => response,
+            Handled::WithDeferredPump { handled, .. } => test_response(*handled),
         };
         assert_eq!(
             ev["failed"].as_array().unwrap().len(),
@@ -4690,6 +4741,58 @@ mod p7_tests {
             l.to_string_lossy().into_owned(),
             r.to_string_lossy().into_owned(),
         )
+    }
+
+    #[tokio::test]
+    async fn merge3_open_fingerprints_normalized_options_and_preserves_decisions() {
+        let c = ctx();
+        let (_d, b, l, r) = open_merge(&c, "m-options").await;
+        let open = |options: serde_json::Value| json!({"sessionId":"m-options","base":b,"left":l,"right":r,"options":options});
+        dispatch(
+            "text/merge3/decide",
+            Some(json!({"sessionId":"m-options","decisions":[{"chunkId":1,"action":"left"}]})),
+            &c,
+            &ai_dir::CancelFlag::new(),
+            chan().0,
+        )
+        .await
+        .unwrap();
+
+        // 显式默认值与省略 options 规范化后相同：幂等且不清除决策。
+        let same = dispatch(
+            "text/merge3/open",
+            Some(open(json!({"conflictDefault":"left"}))),
+            &c,
+            &ai_dir::CancelFlag::new(),
+            chan().0,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(same, Handled::Value(_)));
+        let err = dispatch(
+            "text/merge3/open",
+            Some(open(json!({"conflictDefault":"base"}))),
+            &c,
+            &ai_dir::CancelFlag::new(),
+            chan().0,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, codes::SESSION_EXISTS, "不同策略必须 411");
+        let reopened = dispatch(
+            "text/merge3/open",
+            Some(open(json!({}))),
+            &c,
+            &ai_dir::CancelFlag::new(),
+            chan().0,
+        )
+        .await
+        .unwrap();
+        let Handled::Value(v) = reopened else {
+            panic!("形态")
+        };
+        assert_eq!(v["rev"], 1, "冲突参数不得覆盖决策与 rev");
+        assert_eq!(v["conflictCount"], 2);
     }
 
     #[tokio::test]
@@ -5787,6 +5890,7 @@ mod p9_tests {
                 response,
                 notifications,
             } => (response, notifications),
+            Handled::WithDeferredPump { handled, .. } => (test_response(*handled), Vec::new()),
         };
         assert_eq!(v["failed"].as_array().unwrap().len(), 1, "ghost 失败: {v}");
         assert_eq!(v["succeeded"].as_array().unwrap().len(), 2, "部分成功语义");
@@ -6979,6 +7083,7 @@ mod p10_tests {
                 response,
                 notifications,
             } => (response, notifications),
+            Handled::WithDeferredPump { .. } => panic!("同步路径不应延迟 pump"),
         };
         let mut deltas: Vec<serde_json::Value> = notifications
             .iter()
@@ -7046,6 +7151,10 @@ mod p10_tests {
         let handled = dir_open(Some(params), &c, &ai_dir::CancelFlag::new(), tx)
             .await
             .unwrap();
+        let handled = match handled {
+            Handled::WithDeferredPump { handled, .. } => *handled,
+            other => other,
+        };
         assert!(matches!(handled, Handled::WithNotifications { .. }));
         let mut kinds = std::collections::HashMap::new();
         // 首批 delta 随应答通知返回（含注解）；后台 pump 增量经 tx
@@ -7468,6 +7577,7 @@ mod dir_merge_tests {
         match got.unwrap() {
             Handled::Value(v) => v,
             Handled::WithNotifications { response, .. } => response,
+            Handled::WithDeferredPump { handled, .. } => test_response(*handled),
         }
     }
 
@@ -8002,6 +8112,7 @@ mod text_edit_tests {
             .map(|h| match h {
                 Handled::Value(v) => v,
                 Handled::WithNotifications { response, .. } => response,
+                Handled::WithDeferredPump { handled, .. } => test_response(*handled),
             })
     }
 
@@ -8432,6 +8543,7 @@ mod text_edit_tests {
         fs: ai_vfs::LocalFs,
         read_only: bool,
         refuse_bak: bool,
+        refuse_path: Option<String>,
     }
 
     #[async_trait::async_trait]
@@ -8459,7 +8571,10 @@ mod text_edit_tests {
             self.fs.read_file_bytes(p).await
         }
         async fn write_file_bytes(&self, p: &VfsPath, data: &[u8]) -> Result<(), ai_vfs::VfsError> {
-            if self.read_only || (self.refuse_bak && p.as_str().ends_with(".bak")) {
+            if self.read_only
+                || (self.refuse_bak && p.as_str().ends_with(".bak"))
+                || self.refuse_path.as_deref() == Some(p.as_str())
+            {
                 return Err(ai_vfs::VfsError::Unsupported("test-vfs: 写文件".into()));
             }
             self.fs.write_file_bytes(p, data).await
@@ -8471,6 +8586,7 @@ mod text_edit_tests {
             fs: ai_vfs::LocalFs::new(),
             read_only,
             refuse_bak,
+            refuse_path: None,
         })
     }
 
@@ -8749,6 +8865,120 @@ mod text_edit_tests {
         assert!(!dir.path().join("L.txt.bak").exists());
     }
 
+    #[tokio::test]
+    async fn save_both_partial_failure_commits_left_retarget_label() {
+        let mut c = ctx();
+        let dir = open(&c, "sv-retarget", "left-old\n", "right-old\n", json!({})).await;
+        edit(
+            &c,
+            "sv-retarget",
+            json!([
+                {"side":"left","start":0,"end":1,"text":"left-new"},
+                {"side":"right","start":0,"end":1,"text":"right-new"}
+            ]),
+        )
+        .await
+        .unwrap();
+        let new_left = dir.path().join("new-left.txt");
+        let right = dir.path().join("R.txt").to_string_lossy().into_owned();
+        let mut failing = vfs(false, false);
+        Arc::get_mut(&mut failing).unwrap().refuse_path = Some(right);
+        c.vfs = failing;
+        let err = save(
+            &c,
+            "sv-retarget",
+            json!({"leftPath": new_left.to_string_lossy()}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("不支持的操作"), "{err:?}");
+        assert_eq!(std::fs::read(&new_left).unwrap(), b"left-new\n");
+        let sessions = c.sessions.lock().await;
+        let Session::Text(data) = &sessions["sv-retarget"] else {
+            panic!("形态")
+        };
+        assert_eq!(data.labels.0, new_left.to_string_lossy());
+        assert_eq!(data.modified, (false, true));
+    }
+
+    #[tokio::test]
+    async fn text_lines_pagination_clamps_before_window_copy() {
+        let c = ctx();
+        let _dir = open(&c, "lines-window", "l0\nl1\nl2\n", "r0\n", json!({})).await;
+        for (side, start, count, expected_start, lines, done) in [
+            ("left", 1, 1, 1, json!(["l1"]), false),
+            ("left", 1, u32::MAX, 1, json!(["l1", "l2"]), true),
+            ("left", u32::MAX, 2, 3, json!([]), true),
+            ("left", 0, 0, 0, json!([]), false),
+            ("right", 0, u32::MAX, 0, json!(["r0"]), true),
+            ("right", 1, u32::MAX, 1, json!([]), true),
+        ] {
+            let v = call(
+                &c,
+                "text/lines",
+                json!({"sessionId":"lines-window","side":side,"start":start,"count":count}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(v["start"], expected_start, "{v}");
+            assert_eq!(v["lines"], lines, "{v}");
+            assert_eq!(v["done"], done, "{v}");
+        }
+    }
+
+    /// both 左侧成功、右侧失败：左侧状态立即提交；重试不得覆盖原 .bak。
+    #[tokio::test]
+    async fn save_both_partial_failure_commits_left_and_retry_preserves_backup() {
+        let mut c = ctx();
+        let dir = open(&c, "sv-partial", "left-old\n", "right-old\n", json!({})).await;
+        edit(
+            &c,
+            "sv-partial",
+            json!([
+                {"side":"left","start":0,"end":1,"text":"left-new"},
+                {"side":"right","start":0,"end":1,"text":"right-new"}
+            ]),
+        )
+        .await
+        .unwrap();
+        let right_path = dir.path().join("R.txt").to_string_lossy().into_owned();
+        let mut failing = vfs(false, false);
+        Arc::get_mut(&mut failing).unwrap().refuse_path = Some(right_path.clone());
+        c.vfs = failing;
+
+        let err = save(&c, "sv-partial", json!({})).await.unwrap_err();
+        assert!(err.message.contains("不支持的操作"), "{err:?}");
+        assert_eq!(modified_flags(&c, "sv-partial").await, (false, true));
+        assert_eq!(
+            std::fs::read(dir.path().join("L.txt")).unwrap(),
+            b"left-new\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("R.txt")).unwrap(),
+            b"right-old\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("L.txt.bak")).unwrap(),
+            b"left-old\n"
+        );
+
+        // 恢复右侧写能力后重试：左侧已不在计划内，原备份必须保留。
+        c.vfs = vfs(false, false);
+        let retried = save(&c, "sv-partial", json!({})).await.unwrap();
+        assert_eq!(retried["saved"].as_array().unwrap().len(), 1);
+        assert_eq!(retried["saved"][0]["side"], "right");
+        assert_eq!(retried["leftModified"], false);
+        assert_eq!(retried["rightModified"], false);
+        assert_eq!(
+            std::fs::read(dir.path().join("R.txt")).unwrap(),
+            b"right-new\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("L.txt.bak")).unwrap(),
+            b"left-old\n"
+        );
+    }
+
     /// 未知会话 / 非文本会话：明确报错
     #[tokio::test]
     async fn save_rejects_unknown_and_non_text_session() {
@@ -8800,6 +9030,7 @@ mod merge3_save_tests {
             .map(|h| match h {
                 Handled::Value(v) => v,
                 Handled::WithNotifications { response, .. } => response,
+                Handled::WithDeferredPump { handled, .. } => test_response(*handled),
             })
     }
 
@@ -9135,6 +9366,7 @@ mod route_vfs_tests {
             .map(|h| match h {
                 Handled::Value(v) => v,
                 Handled::WithNotifications { response, .. } => response,
+                Handled::WithDeferredPump { handled, .. } => test_response(*handled),
             })
     }
 
@@ -9219,6 +9451,7 @@ mod route_vfs_tests {
         let mut notes = match handled {
             Handled::WithNotifications { notifications, .. } => notifications,
             Handled::Value(_) => Vec::new(),
+            Handled::WithDeferredPump { .. } => Vec::new(),
         };
         while let Ok(o) = rx.try_recv() {
             if let crate::server::Outbound::Notification(n) = o {
@@ -9392,6 +9625,7 @@ mod text_encoding_tests {
             .map(|h| match h {
                 Handled::Value(v) => v,
                 Handled::WithNotifications { response, .. } => response,
+                Handled::WithDeferredPump { handled, .. } => test_response(*handled),
             })
     }
 
@@ -9684,6 +9918,7 @@ mod r3_03_rpc_tests {
         match handled {
             Handled::Value(v) => v,
             Handled::WithNotifications { response, .. } => response,
+            Handled::WithDeferredPump { handled, .. } => test_response(*handled),
         }
     }
 
@@ -10236,6 +10471,7 @@ mod r3_22_cancel_tests {
             .map(|h| match h {
                 Handled::Value(v) => v,
                 Handled::WithNotifications { response, .. } => response,
+                Handled::WithDeferredPump { handled, .. } => test_response(*handled),
             })
     }
 

@@ -235,26 +235,35 @@ impl VfsProvider for FtpFs {
             })
             .await;
         let mut out = Vec::new();
-        // SEC-03：返回行全部解析失败时必须报错，绝不返回空集——空集会被
-        // 镜像同步判为「目录已空」生成 Delete 计划真删数据（未知不当相同）。
-        let all_unparseable = |kind: &str, n: usize| {
+        // 任何候选条目解析失败都不能发布部分快照，否则镜像可能删除遗漏项。
+        let unparseable = |kind: &str| {
             VfsError::Unsupported(format!(
-                "ftp: {kind} 返回 {n} 行全部无法解析，拒绝当空目录（SEC-03）"
+                "ftp: {kind} 含无法解析的候选条目，拒绝部分快照（SEC-03）"
             ))
         };
         match mlsd_lines {
             Ok(lines) => {
-                let mut parsed = 0usize;
                 for line in &lines {
+                    // RFC 3659 的 cdir/pdir 是目录自身/父目录元数据，不是子条目。
+                    if let Some((facts, name)) = line.split_once(' ') {
+                        if !name.is_empty()
+                            && facts.split(';').any(|fact| {
+                                fact.split_once('=').is_some_and(|(key, value)| {
+                                    key.eq_ignore_ascii_case("type")
+                                        && (value.eq_ignore_ascii_case("cdir")
+                                            || value.eq_ignore_ascii_case("pdir"))
+                                })
+                            })
+                        {
+                            continue;
+                        }
+                    }
                     // 12.2.1 的替代 API（FileParser）尚未落地，from_mlsx_line 为当前唯一入口
                     #[allow(deprecated)]
-                    if let Ok(f) = ListFile::from_mlsx_line(line) {
-                        parsed += 1;
+                    let f = ListFile::from_mlsx_line(line).map_err(|_| unparseable("MLSD"))?;
+                    if f.name() != "." && f.name() != ".." {
                         out.push(list_file_to_entry(&f));
                     }
-                }
-                if !lines.is_empty() && parsed == 0 {
-                    return Err(all_unparseable("MLSD", lines.len()));
                 }
             }
             Err(_) => {
@@ -264,29 +273,25 @@ impl VfsProvider for FtpFs {
                         Box::pin(async move { s.list(Some(&sp)).await })
                     })
                     .await?;
-                let mut candidates = 0usize;
-                let mut parsed = 0usize;
                 for line in &lines {
-                    // ls -l 总容量行不是条目，不计入「返回行数」
-                    if line.trim_start().starts_with("total ") {
+                    // 只豁免合法的 ls 总容量元数据，不能吞掉 total 开头的坏条目。
+                    let mut words = line.split_whitespace();
+                    if words.next() == Some("total")
+                        && words
+                            .next()
+                            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                        && words.next().is_none()
+                    {
                         continue;
                     }
-                    candidates += 1;
                     // 同上：from_posix_line 为 12.2.1 当前入口
                     #[allow(deprecated)]
-                    let f = match ListFile::from_posix_line(line) {
-                        Ok(f) => f,
-                        Err(_) => continue, // 无法识别的行（方言输出等）
-                    };
-                    parsed += 1;
+                    let f = ListFile::from_posix_line(line).map_err(|_| unparseable("LIST"))?;
                     let name = f.name().to_string();
                     if name == "." || name == ".." {
                         continue;
                     }
                     out.push(list_file_to_entry(&f));
-                }
-                if candidates > 0 && parsed == 0 {
-                    return Err(all_unparseable("LIST", candidates));
                 }
             }
         }
@@ -540,7 +545,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, VfsError::Unsupported(_)), "实际: {err:?}");
-        assert!(err.to_string().contains("2"), "应带返回行数: {err}");
+        assert!(
+            err.to_string().contains("拒绝部分快照"),
+            "应说明安全降级原因: {err}"
+        );
     }
 
     /// MLSD 全不可解析同样报错（不回退 LIST——MLSD 已成功返回）。
@@ -606,16 +614,23 @@ mod tests {
         }
     }
 
-    /// 部分行可解析时不得过度拦截：坏行跳过、好行保留。
+    /// 部分行畸形也必须拒绝整份快照：返回完整列表会让镜像误删坏行对应的文件。
     #[tokio::test]
-    async fn partial_parse_keeps_good_lines() {
-        let fs = fake_fs(
-            "JUNK DIALECT LINE\r\n-rw-r--r-- 1 u g 3 Nov 18 10:00 ok.txt\r\n",
+    async fn partial_parse_is_error_not_partial_snapshot() {
+        for mlsd in [
             None,
-        )
-        .await;
-        let entries = fs.list_dir(&VfsPath::parse("/").unwrap()).await.unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "ok.txt");
+            Some("type=file;size=3;modify=20261118100000; ok.txt\r\ntype=bogus; broken\r\n"),
+        ] {
+            let fs = fake_fs(
+                "JUNK DIALECT LINE\r\n-rw-r--r-- 1 u g 3 Nov 18 10:00 ok.txt\r\n",
+                mlsd,
+            )
+            .await;
+            let err = fs
+                .list_dir(&VfsPath::parse("/").unwrap())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, VfsError::Unsupported(_)), "实际: {err:?}");
+        }
     }
 }

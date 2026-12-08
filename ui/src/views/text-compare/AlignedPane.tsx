@@ -39,6 +39,7 @@ export interface PaneContentInput {
 }
 
 export interface AlignedPaneHooks {
+  canEdit?(): boolean;
   onUndo(): void;
   onRedo(): void;
   /** 用户编辑上报（side, 编辑前对齐行元数据, 编辑前文档行, 编辑后文档行） */
@@ -115,6 +116,13 @@ export function AlignedPane({ side, head, initial, hooks, registerHandle }: Alig
         doc: initial.docText,
         extensions: [
           ...statics,
+          EditorState.transactionFilter.of((tr) =>
+            tr.docChanged &&
+            !programmaticRef.current &&
+            (tr.startState.readOnly || hooksRef.current.canEdit?.() === false)
+              ? []
+              : tr,
+          ),
           decorComp.of(
             EditorView.decorations.of(buildPaneDecorations(toViewData(initial), initial.docText)),
           ),

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ai_protocol::{CompareCriteria, ContentCompareMode, DirEntryStatus, EntryKind, NameFilterSpec};
-use ai_vfs::LocalFs;
+use ai_vfs::{LocalFs, VfsProvider};
 
 use crate::align::ByNameAligner;
 use crate::session::{DirDeltaData, DirModel, DirSessionOptions};
@@ -1180,6 +1180,222 @@ async fn unreadable_subdir_is_unknown_not_same_and_error_is_surfaced() {
     );
     drop(ld);
     drop(rd);
+}
+
+/// 内容过滤读取失败必须保留为 Unknown，而不是把空内容参与 contains/not_contains。
+struct DenyReadFs {
+    inner: LocalFs,
+    deny_suffix: String,
+}
+
+#[async_trait::async_trait]
+impl ai_vfs::VfsProvider for DenyReadFs {
+    fn scheme(&self) -> &'static str {
+        "file"
+    }
+    fn capabilities(&self) -> ai_vfs::VfsCaps {
+        self.inner.capabilities()
+    }
+    async fn stat(&self, path: &ai_vfs::VfsPath) -> Result<ai_vfs::StatInfo, ai_vfs::VfsError> {
+        self.inner.stat(path).await
+    }
+    async fn list_dir(
+        &self,
+        path: &ai_vfs::VfsPath,
+    ) -> Result<Vec<ai_vfs::VfsDirEntry>, ai_vfs::VfsError> {
+        self.inner.list_dir(path).await
+    }
+    async fn read_file_bytes(&self, path: &ai_vfs::VfsPath) -> Result<Vec<u8>, ai_vfs::VfsError> {
+        if path.as_str().ends_with(&self.deny_suffix) {
+            return Err(ai_vfs::VfsError::Unsupported("模拟内容不可读".into()));
+        }
+        self.inner.read_file_bytes(path).await
+    }
+    async fn read_range(
+        &self,
+        path: &ai_vfs::VfsPath,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, ai_vfs::VfsError> {
+        assert_eq!(offset, 0);
+        assert!(len <= 1024 * 1024);
+        if path.as_str().ends_with(&self.deny_suffix) {
+            return Err(ai_vfs::VfsError::Unsupported("模拟内容不可读".into()));
+        }
+        self.inner.read_range(path, offset, len).await
+    }
+}
+
+#[tokio::test]
+async fn unreadable_content_filter_is_unknown_and_never_plans_sync() {
+    for contains in [true, false] {
+        let (ld, left) = make_tree(&[("a.txt", b"needle")]).await;
+        let (rd, right) = make_tree(&[("a.txt", b"needle")]).await;
+        let vfs = Arc::new(DenyReadFs {
+            inner: LocalFs::new(),
+            deny_suffix: left.join("a.txt").as_str().into(),
+        });
+        let mut o = opts();
+        o.target_depth = Some(1);
+        o.other_filter = Some(ai_protocol::OtherFilterSpec {
+            contains: contains.then(|| "needle".into()),
+            not_contains: (!contains).then(|| "needle".into()),
+            ..Default::default()
+        });
+        let (model, _) = DirModel::open(vfs, &left, &right, o, crate::CancelFlag::new())
+            .await
+            .unwrap();
+        let rows = model.rows_snapshot().await;
+        assert_eq!(rows.len(), 1, "过滤读取未知不得丢行: {rows:?}");
+        assert_eq!(rows[0].status, DirEntryStatus::Unknown);
+        assert!(model.scan_errors().iter().any(|(p, _)| p == "a.txt"));
+        assert!(crate::plan_operations(
+            &rows,
+            Some(ai_protocol::SyncPreset::MirrorLeftToRight),
+            None,
+            None,
+        )
+        .is_empty());
+        drop((ld, rd));
+    }
+}
+
+#[tokio::test]
+async fn paired_other_filter_is_applied_independently_and_hidden_side_is_not_mirrored() {
+    for reverse in [false, true] {
+        let (ld, mut left) = make_tree(&[("a.txt", b"needle")]).await;
+        let (rd, mut right) = make_tree(&[("a.txt", b"precious")]).await;
+        if reverse {
+            std::mem::swap(&mut left, &mut right);
+        }
+        let mut o = opts();
+        o.criteria.content_compare = ContentCompareMode::Always;
+        o.target_depth = Some(1);
+        o.other_filter = Some(ai_protocol::OtherFilterSpec {
+            contains: Some("needle".into()),
+            ..Default::default()
+        });
+        let vfs = Arc::new(LocalFs::new());
+        let (model, _) = DirModel::open(vfs.clone(), &left, &right, o, crate::CancelFlag::new())
+            .await
+            .unwrap();
+        let rows = model.rows_snapshot().await;
+        assert_eq!(rows.len(), 1, "配对行不得被丢弃: {rows:?}");
+        assert_eq!(rows[0].left.is_some(), !reverse);
+        assert_eq!(rows[0].right.is_some(), reverse);
+        assert_eq!(rows[0].left_path.is_some(), !reverse);
+        assert_eq!(rows[0].right_path.is_some(), reverse);
+        let preset = if reverse {
+            ai_protocol::SyncPreset::MirrorRightToLeft
+        } else {
+            ai_protocol::SyncPreset::MirrorLeftToRight
+        };
+        let report = crate::run_sync(
+            vfs.as_ref(),
+            &(left.clone(), right.clone()),
+            &rows,
+            &crate::SyncRequest {
+                preset: Some(preset),
+                ..Default::default()
+            },
+            None,
+            &crate::CancelFlag::new(),
+        )
+        .await;
+        assert!(report.plan.is_empty(), "隐藏侧不得进入镜像计划: {report:?}");
+        assert_ne!(
+            model.state.lock().unwrap().arena[0].status,
+            DirEntryStatus::DirSame
+        );
+        let precious = if reverse { &left } else { &right };
+        assert_eq!(
+            vfs.as_ref()
+                .read_file_bytes(&precious.join("a.txt"))
+                .await
+                .unwrap(),
+            b"precious"
+        );
+        drop((ld, rd));
+    }
+}
+
+#[tokio::test]
+async fn session_nonexact_alignment_keeps_real_paths_through_nested_work_items() {
+    let (ld, left) = make_tree(&[("Sub/a.gif", b"same")]).await;
+    let (rd, right) = make_tree(&[("sub/a.png", b"same")]).await;
+    let mut o = opts();
+    o.criteria.content_compare = ContentCompareMode::Always;
+    o.target_depth = None;
+    o.aligner = Arc::new(crate::align::CaseFoldAligner {
+        options: crate::align::AlignKeyOptions {
+            case_insensitive: true,
+            ignore_extension: true,
+            ..Default::default()
+        },
+    });
+    let (model, _) = DirModel::open(
+        Arc::new(LocalFs::new()),
+        &left,
+        &right,
+        o,
+        crate::CancelFlag::new(),
+    )
+    .await
+    .unwrap();
+    let handles = model.start_background();
+    assert_eq!(
+        model.wait_until_done(Duration::from_secs(5)).await,
+        ai_protocol::ProgressPhase::Completed
+    );
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    let rows = model.rows_snapshot().await;
+    let child = rows.iter().find(|r| r.id == "Sub/a.gif").unwrap();
+    assert_eq!(child.status, DirEntryStatus::Same, "{child:?}");
+    assert_eq!(child.right_path.as_deref(), Some("sub/a.png"));
+    let dir = rows.iter().find(|r| r.id == "Sub").unwrap();
+    assert_eq!(dir.right_path.as_deref(), Some("sub"));
+    assert_eq!(dir.status, DirEntryStatus::DirSame, "{dir:?}");
+    drop((ld, rd));
+}
+
+#[tokio::test]
+async fn session_file_dir_conflict_is_not_same_at_child_or_root() {
+    for reverse in [false, true] {
+        let (ld, mut left) = make_tree(&[("a", b"FILE")]).await;
+        let (rd, mut right) = make_tree(&[("a/child.txt", b"CHILD")]).await;
+        if reverse {
+            std::mem::swap(&mut left, &mut right);
+        }
+        let mut o = opts();
+        o.target_depth = None;
+        let (model, _) = DirModel::open(
+            Arc::new(LocalFs::new()),
+            &left,
+            &right,
+            o,
+            crate::CancelFlag::new(),
+        )
+        .await
+        .unwrap();
+        let rows = model.rows_snapshot().await;
+        assert_eq!(rows.len(), 1, "冲突不得展开: {rows:?}");
+        assert_eq!(rows[0].status, DirEntryStatus::DirDiff);
+        assert_eq!(model.stats_snapshot().dir_same, 0);
+        assert!(!model.scan_errors().is_empty(), "类型冲突应记录扫描错误");
+        assert_eq!(
+            crate::plan_operations(
+                &rows,
+                Some(ai_protocol::SyncPreset::MirrorLeftToRight),
+                None,
+                None,
+            )
+            .len(),
+            1
+        );
+        drop((ld, rd));
+    }
 }
 
 /// 平铺模式：id 是显示用消歧 id（basename 或 `basename#i`），不是文件地址；

@@ -1,0 +1,122 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import * as engine from '../../ipc/engineProcess';
+import { resetShellForTest, useShell, type Tab } from '../../shell/store';
+import type { DirRow } from '../../protocol/types';
+import { S } from '../../strings';
+import { FolderCompareView } from './FolderCompareView';
+import { getDirCache, releaseDirCache } from './dirRowCache';
+
+const SID = 'expand-deep';
+const tab: Tab = {
+  id: 'expand-tab',
+  kind: 'folder',
+  title: 'folders',
+  folder: { sessionId: SID, left: '/L', right: '/R' },
+};
+function row(id: string, kind: 'dir' | 'file' = 'dir'): DirRow {
+  return {
+    id,
+    name: id.split('/').pop()!,
+    kind,
+    leftPath: id,
+    rightPath: id,
+    hasChildren: kind === 'dir',
+    status: 'dirDiff',
+    hidden: false,
+    suppressed: false,
+  };
+}
+function upsert(rows: DirRow[]) {
+  getDirCache(SID).applyDelta({
+    sessionId: SID,
+    rev: 1,
+    upserts: rows,
+    removals: [],
+    stats: {
+      total: rows.length,
+      same: 0,
+      quickDiff: 0,
+      contentDiff: 0,
+      leftOnly: 0,
+      rightOnly: 0,
+      dirSame: 0,
+    },
+    scanErrors: [],
+    batch: { index: 0, hasMore: false },
+  });
+}
+beforeEach(() => {
+  vi.restoreAllMocks();
+  resetShellForTest();
+  releaseDirCache(SID);
+  useShell.setState((st) => ({
+    windows: st.windows.map((w) => ({ ...w, tabs: [...w.tabs, tab] })),
+  }));
+  upsert([row('root')]);
+  vi.spyOn(engine, 'openFolder').mockResolvedValue({
+    rowCount: 1,
+    scanState: 'completed',
+  } as never);
+  vi.spyOn(engine, 'trackSession').mockImplementation(() => undefined);
+  vi.spyOn(engine, 'subscribeDirDelta').mockReturnValue(() => undefined);
+  vi.spyOn(engine, 'expandDir').mockImplementation(async ({ path }) => {
+    if (path === 'root') upsert([row('root/deep')]);
+    if (path === 'root/deep') upsert([row('root/deep/deeper')]);
+    if (path === 'root/deep/deeper') upsert([row('root/deep/deeper/file', 'file')]);
+    return { sessionId: SID, rev: 1, newRows: 1 } as never;
+  });
+});
+afterEach(() => {
+  cleanup();
+  releaseDirCache(SID);
+});
+
+it('全部展开递归加载每层 lazy 目录，并合并 delta 后展开新增目录', async () => {
+  render(<FolderCompareView tab={tab} />);
+  fireEvent.click(await screen.findByRole('button', { name: S.folder.expandAll }));
+  await waitFor(() => expect(engine.expandDir).toHaveBeenCalledTimes(3));
+  expect(vi.mocked(engine.expandDir).mock.calls.map(([p]) => p.path)).toEqual([
+    'root',
+    'root/deep',
+    'root/deep/deeper',
+  ]);
+  expect([...getDirCache(SID).getViewState()!.expanded]).toEqual([
+    'root',
+    'root/deep',
+    'root/deep/deeper',
+  ]);
+  expect(
+    getDirCache(SID)
+      .getRows()
+      .map((r) => r.id),
+  ).toContain('root/deep/deeper/file');
+});
+
+it.each(['collapse', 'unmount'] as const)(
+  '展开在途 %s 后不继续递归/回灌展开状态',
+  async (cancel) => {
+    let finish: () => void = () => {};
+    vi.mocked(engine.expandDir).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => {
+            upsert([row('root/deep')]);
+            resolve({ sessionId: SID, rev: 1, newRows: 1 } as never);
+          };
+        }),
+    );
+    const view = render(<FolderCompareView tab={tab} />);
+    fireEvent.click(await screen.findByRole('button', { name: S.folder.expandAll }));
+    await waitFor(() => expect(engine.expandDir).toHaveBeenCalledTimes(1));
+    if (cancel === 'collapse')
+      fireEvent.click(screen.getByRole('button', { name: S.folder.collapseAll }));
+    else view.unmount();
+    await act(async () => {
+      finish();
+    });
+    expect(engine.expandDir).toHaveBeenCalledTimes(1);
+    if (cancel === 'collapse') expect(getDirCache(SID).getViewState()!.expanded.size).toBe(0);
+  },
+);

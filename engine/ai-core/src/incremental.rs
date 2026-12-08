@@ -88,13 +88,28 @@ impl DiffEngine {
         let (a0, a1) = (edit.start, edit.end);
 
         // ---- 1. 窗口边界（编辑前坐标，(本侧, 对侧)）----
-        let (ws, we) = self.window_bounds(edit.side, a0, a1);
+        let previous_unterminated = a0 > 0
+            && match edit.side {
+                DiffSide::Left => self.left.line(a0 as usize - 1),
+                DiffSide::Right => self.right.line(a0 as usize - 1),
+            }
+            .ending
+                == crate::lines::LineEnding::None;
+        // 尾部追加会给原末行补换行，因此原末行也必须参与重算。
+        let window_start =
+            if a0 == a1 && a0 == side_len && !new_entries.is_empty() && previous_unterminated {
+                a0 - 1
+            } else {
+                a0
+            };
+        let (ws, we) = self.window_bounds(edit.side, window_start, a1);
 
         // ---- 2. 被替换的 section 下标范围（编辑前列表）----
         let replace = self.window_section_range(edit.side, ws, we);
 
         // ---- 3. 手动选项调整（编辑侧平移/丢弃）----
-        let adjusted = self.adjust_manual(edit.side, a0, a1, delta);
+        let mut cfg = self.cfg.clone();
+        cfg.manual = self.adjust_manual(edit.side, a0, a1, delta);
 
         // ---- 4. 行表落盘 + 窗口范围（新坐标）----
         match edit.side {
@@ -114,11 +129,12 @@ impl DiffEngine {
 
         // ---- 5. 窗口重算（全量坐标 sections）----
         let mut window_secs =
-            pipeline::run_range(&self.left, &self.right, &self.cfg, lr, rr, &adjusted)?;
+            pipeline::run_range(&self.left, &self.right, &cfg, lr, rr, &cfg.manual)?;
         let win_len = window_secs.len();
 
         // ---- 6. 拼回全量列表（窗口后的 sections 编辑侧平移 delta + 边界 Equal 吸收）----
         let (start_idx, span) = self.splice_window(replace, &mut window_secs, edit.side, delta)?;
+        self.cfg = cfg;
 
         // ---- 7. 重编号 + 统计 + 事件 ----
         self.summary = renumber(&mut self.sections);
@@ -679,6 +695,98 @@ mod tests {
         let events = eng.apply_edit(&edit).unwrap();
         assert!(matches!(events[0], SectionEvent::Append(_)));
         assert_sane(eng.tables().0, eng.tables().1, eng.sections());
+    }
+
+    #[test]
+    fn append_after_unterminated_equal_recomputes_predecessor() {
+        let mut eng = engine("a", "a");
+        eng.apply_edit(&TextEdit {
+            side: DiffSide::Right,
+            start: 1,
+            end: 1,
+            new_text: "b".into(),
+        })
+        .unwrap();
+        assert_sane(eng.tables().0, eng.tables().1, eng.sections());
+        assert!(eng.sections().iter().all(|s| s.kind != SectionKind::Equal));
+        let fresh = engine("a", "a\nb");
+        assert_eq!(shape(&fresh), shape(&eng));
+    }
+
+    #[test]
+    fn append_unterminated_with_offset_equal_keeps_both_side_coordinates() {
+        for (left, right) in [("a", "x\ny\na"), ("x\na", "a")] {
+            for side in [DiffSide::Left, DiffSide::Right] {
+                let mut eng = engine(left, right);
+                let start = match side {
+                    DiffSide::Left => eng.tables().0.len(),
+                    DiffSide::Right => eng.tables().1.len(),
+                } as u32;
+                eng.apply_edit(&TextEdit {
+                    side,
+                    start,
+                    end: start,
+                    new_text: "b".into(),
+                })
+                .unwrap();
+                assert_sane(eng.tables().0, eng.tables().1, eng.sections());
+                let fresh = engine(&eng.tables().0.to_text(), &eng.tables().1.to_text());
+                assert_eq!(
+                    shape(&eng)
+                        .into_iter()
+                        .filter(|s| s.0 == SectionKind::Equal)
+                        .collect::<Vec<_>>(),
+                    shape(&fresh)
+                        .into_iter()
+                        .filter(|s| s.0 == SectionKind::Equal)
+                        .collect::<Vec<_>>(),
+                    "{left:?} {right:?} {side:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn manual_anchors_follow_successive_edits() {
+        let mut cfg = DiffConfig::default();
+        cfg.manual.align_anchors.push(crate::options::AlignAnchor {
+            left: LineRange::new(1, 2),
+            right: LineRange::new(1, 2),
+        });
+        let mut eng = DiffEngine::new(
+            LineTable::from_text("a\nM\nc\n"),
+            LineTable::from_text("a\nM\nc\n"),
+            cfg,
+        )
+        .unwrap();
+        eng.apply_edit(&TextEdit {
+            side: DiffSide::Left,
+            start: 0,
+            end: 0,
+            new_text: "x\ny\n".into(),
+        })
+        .unwrap();
+        eng.apply_edit(&TextEdit {
+            side: DiffSide::Right,
+            start: 0,
+            end: 1,
+            new_text: "A\n".into(),
+        })
+        .unwrap();
+        assert_sane(eng.tables().0, eng.tables().1, eng.sections());
+        assert!(eng
+            .sections()
+            .iter()
+            .all(|s| { s.kind != SectionKind::Delete || s.left.is_none_or(|r| r.end <= 3) }));
+        assert!(eng.sections().iter().any(|s| {
+            s.kind == SectionKind::Equal
+                && s.left == Some(LineRange::new(3, 4))
+                && s.right == Some(LineRange::new(1, 2))
+        }));
+        assert_eq!(
+            eng.config().manual.align_anchors[0].left,
+            LineRange::new(3, 4)
+        );
     }
 
     #[test]

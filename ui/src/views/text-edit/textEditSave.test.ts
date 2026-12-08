@@ -132,8 +132,10 @@ describe('text-edit/textEditSave 落盘', () => {
     const gate = new Promise<void>((r) => {
       release = r;
     });
+    let disk: string[] = [];
     mockSave.mockImplementation(async () => {
-      await gate; // 模拟落盘慢/应答滞后：期间用户继续输入
+      disk = [...table];
+      await gate; // 已写盘，应答滞后：期间用户继续输入
       return saveResult();
     });
 
@@ -149,11 +151,43 @@ describe('text-edit/textEditSave 落盘', () => {
     expect(res.ok).toBe(true);
     expect(res.stillDirty).toBe(true);
     // 文件里是 b；savedLines 只能记 b —— 记成 c 就是"假报已保存"
+    expect(disk).toEqual(['b']);
     expect(doc.savedLines).toEqual(['b']);
     expect(isDocDirty(doc)).toBe(true);
     // 新内容自动继续收敛进引擎（用户不必为竞态再点一次保存）
     await vi.waitFor(() => expect(table).toEqual(['c']));
     expect(savedNotice(res)).toContain(S.edit.saveStillDirty);
+  });
+
+  it('A0 收敛应答期间同长度输入：引擎最终为 B，保存也写 B', async () => {
+    const table = installEngine(['a']);
+    const applyEdit = mockEdit.getMockImplementation()!;
+    let release: () => void = () => {};
+    mockEdit.mockImplementationOnce(async (params) => {
+      const result = await applyEdit(params);
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return result;
+    });
+    let disk = [...table];
+    mockSave.mockImplementation(async () => {
+      disk = [...table];
+      return saveResult();
+    });
+    const doc = docOf(['a']);
+    doc.lines = ['A'];
+    const pending = saveEditDoc(doc);
+    await vi.waitFor(() => expect(mockEdit).toHaveBeenCalledTimes(1));
+    doc.lines = ['B'];
+    expect(table).toEqual(['A']);
+    release();
+    const res = await pending;
+    expect(res.ok).toBe(true);
+    expect(table).toEqual(['B']);
+    expect(disk).toEqual(['B']);
+    expect(doc.savedLines).toEqual(['B']);
+    expect(isDocDirty(doc)).toBe(false);
   });
 
   it('A0 连续保存：文档锁串行，后一次写入更新后的内容', async () => {

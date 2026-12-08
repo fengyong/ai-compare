@@ -256,6 +256,20 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_bytes_roundtrip() {
+        let img = solid(8, 8, [20, 40, 60, 255]);
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut out, image::ImageFormat::Jpeg)
+            .unwrap();
+        let bytes = out.into_inner();
+        let decoded = decode_rgba(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (8, 8));
+        let same = diff_bytes(&bytes, &bytes, &PictureDiffOptions::default()).unwrap();
+        assert_eq!(same.similarity_pct, 100.0);
+    }
+
+    #[test]
     fn png_bytes_roundtrip_and_corrupt() {
         let img = solid(32, 32, [1, 2, 3, 255]);
         let bytes = png_bytes(&img);

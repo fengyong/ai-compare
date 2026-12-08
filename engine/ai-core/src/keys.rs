@@ -11,7 +11,7 @@
 
 use std::borrow::Cow;
 
-use crate::lines::{LineEntry, LineTable};
+use crate::lines::{key_with_eol, LineEnding, LineEntry, LineTable};
 use crate::options::{ImportanceOptions, TextDiffOptions};
 use crate::sections::{DiffOutput, Importance, Section, SectionKind};
 
@@ -46,11 +46,10 @@ pub fn importance_key<'a>(
     let needs_ws =
         imp.leading_ws_unimportant || imp.embedded_ws_unimportant || imp.trailing_ws_unimportant;
     let needs_case = imp.case_unimportant;
-    let needs_eol = !opts.ignore_eol_style
-        && !imp.eol_style_unimportant
-        && line.ending != crate::lines::LineEnding::Lf;
+    let needs_eol = line.ending == LineEnding::None
+        || (!opts.ignore_eol_style && !imp.eol_style_unimportant && line.ending != LineEnding::Lf);
     let needs_grammar = opts.rules.has_folding();
-    if !needs_ws && !needs_case && !needs_eol && !needs_grammar {
+    if !needs_ws && !needs_case && !needs_eol && !needs_grammar && !text.starts_with('\0') {
         return Cow::Borrowed(text);
     }
     // P10 语法折叠先行（产出 owned 文本），再走空白/大小写折叠
@@ -65,11 +64,16 @@ pub fn importance_key<'a>(
     if needs_case {
         owned = owned.to_lowercase();
     }
-    if needs_eol {
-        owned.push('\u{0}');
-        owned.push_str(eol_tag(line.ending));
+    if needs_eol || owned.starts_with('\0') {
+        let ending = if needs_eol {
+            line.ending
+        } else {
+            LineEnding::Lf
+        };
+        Cow::Owned(key_with_eol(owned, ending))
+    } else {
+        Cow::Owned(owned)
     }
-    Cow::Owned(owned)
 }
 
 fn fold_whitespace(text: &str, imp: &ImportanceOptions) -> String {
@@ -108,15 +112,6 @@ fn fold_whitespace(text: &str, imp: &ImportanceOptions) -> String {
         out.extend(chars[start..end].iter());
     }
     out
-}
-
-fn eol_tag(e: crate::lines::LineEnding) -> &'static str {
-    match e {
-        crate::lines::LineEnding::Lf => "lf",
-        crate::lines::LineEnding::CrLf => "crlf",
-        crate::lines::LineEnding::Cr => "cr",
-        crate::lines::LineEnding::None => "none",
-    }
 }
 
 /// 两侧全量双键（一次分配；O(行数)）
@@ -500,6 +495,56 @@ mod tests {
             importance_key(&crlf, &opts, &imp, None),
             importance_key(&lf, &opts, &imp, None)
         );
+    }
+
+    #[test]
+    fn nul_prefixed_importance_keys_respect_unimportant_eol() {
+        let lf = LineTable::from_text("\0x\n");
+        let eof = LineTable::from_text("\0x");
+        for ignore_eol_style in [false, true] {
+            for eol_style_unimportant in [false, true] {
+                let opts = TextDiffOptions {
+                    ignore_eol_style,
+                    ..Default::default()
+                };
+                let imp = ImportanceOptions {
+                    eol_style_unimportant,
+                    ..Default::default()
+                };
+                for ending in ["\r\n", "\r"] {
+                    let other = LineTable::from_text(&format!("\0x{ending}"));
+                    assert_eq!(
+                        importance_key(lf.line(0), &opts, &imp, None)
+                            == importance_key(other.line(0), &opts, &imp, None),
+                        ignore_eol_style || eol_style_unimportant,
+                    );
+                    assert_ne!(
+                        importance_key(eof.line(0), &opts, &imp, None),
+                        importance_key(other.line(0), &opts, &imp, None)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eof_presence_stays_important() {
+        let opts = TextDiffOptions::default();
+        let imp = ImportanceOptions::default();
+        let eof_table = LineTable::from_text("x");
+        let eof = eof_table.line(0);
+        let lf = entry("x");
+        assert_ne!(
+            importance_key(eof, &opts, &imp, None),
+            importance_key(&lf, &opts, &imp, None)
+        );
+        let out = crate::diff_config(
+            &LineTable::from_text("x"),
+            &LineTable::from_text("x\n"),
+            &crate::options::DiffConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(out.output.sections[0].important, Importance::Important);
     }
 
     #[test]

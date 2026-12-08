@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
@@ -32,14 +32,55 @@ const PORTABLE_MARKERS: [&str; 2] = ["portable.ini", "ai-compare.ini"];
 
 struct EngineProc {
     child: Child,
-    stdin: ChildStdin,
+    // 只串行化整行写入，不与进程生命周期共用锁。
+    stdin: Arc<Mutex<ChildStdin>>,
     pid: u32,
     path: String,
+}
+
+impl Drop for EngineProc {
+    fn drop(&mut self) {
+        // 唯一的 kill/wait 路径；调用方必须先释放全局状态锁。
+        // 不取 stdin 锁、不等待 sender：kill 关闭读端，解除背压写并使旧句柄报错。
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// 引擎进程持有状态（单实例；P0 不做引擎重启队列，重连由前端发起）
 #[derive(Default)]
 struct EngineState(Mutex<Option<EngineProc>>);
+
+impl EngineState {
+    fn stdin(&self) -> Result<Arc<Mutex<ChildStdin>>, String> {
+        let guard = self.0.lock().map_err(|e| format!("引擎状态锁中毒: {e}"))?;
+        Ok(Arc::clone(
+            &guard
+                .as_ref()
+                .ok_or_else(|| "引擎未启动（engine_start 未成功调用）".to_string())?
+                .stdin,
+        ))
+    }
+
+    async fn send(&self, line: String) -> Result<(), String> {
+        let stdin = self.stdin()?; // 全局锁只保护克隆，不跨越写入或 await。
+        tauri::async_runtime::spawn_blocking(move || write_engine_line(&stdin, &line))
+            .await
+            .map_err(|e| format!("引擎 stdin 写入任务失败: {e}"))?
+    }
+}
+
+fn write_engine_line(stdin: &Mutex<ChildStdin>, line: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut stdin = stdin
+        .lock()
+        .map_err(|e| format!("引擎 stdin 锁中毒: {e}"))?;
+    // 换行与 flush 都在同一个写锁内，多个发送者不会穿插一行的字节。
+    writeln!(stdin, "{line}").map_err(|e| format!("写入引擎失败（引擎可能已退出）: {e}"))?;
+    stdin
+        .flush()
+        .map_err(|e| format!("刷新引擎 stdin 失败: {e}"))
+}
 
 #[derive(Serialize)]
 struct EngineStartInfo {
@@ -123,20 +164,20 @@ fn engine_start(
     state: State<'_, EngineState>,
     path: Option<String>,
 ) -> Result<EngineStartInfo, String> {
-    let mut guard = state.0.lock().map_err(|e| format!("引擎状态锁中毒: {e}"))?;
-    if let Some(p) = guard.as_mut() {
-        // 探活（REVIEW P0-1）：子进程已退出（崩溃）则收尸并摘除僵尸条目，
-        // 走正常 spawn 路径——否则崩溃后重连永远拿到死 pid，自动重启不可用。
+    let mut guard = loop {
+        let mut guard = state.0.lock().map_err(|e| format!("引擎状态锁中毒: {e}"))?;
+        let Some(p) = guard.as_mut() else {
+            break guard;
+        };
+        // 探活（REVIEW P0-1）：子进程退出后摘除僵尸条目，允许重连。
         match p.child.try_wait() {
             Ok(Some(status)) => {
                 eprintln!(
                     "[engine] 检测到引擎进程已退出（pid={}，status={status}），清理后重新启动",
                     p.pid
                 );
-                guard.take();
             }
             Ok(None) => {
-                // 仍在运行：幂等返回
                 return Ok(EngineStartInfo {
                     pid: p.pid,
                     path: p.path.clone(),
@@ -144,15 +185,18 @@ fn engine_start(
                 });
             }
             Err(e) => {
-                // 探活失败（罕见）：按已死处理，避免僵尸条目永久驻留
                 eprintln!(
                     "[engine] 探活引擎进程失败（pid={}）: {e}，清理后重新启动",
                     p.pid
                 );
-                guard.take();
             }
         }
-    }
+        let stale = guard.take();
+        drop(guard);
+        // Drop 的 kill/wait 也必须在全局锁外。
+        drop(stale);
+        // 解锁期间可能有另一个 start，重新检查，不能覆盖它的进程。
+    };
 
     let resolved = match path {
         Some(p) => {
@@ -187,6 +231,7 @@ fn engine_start(
         .stdin
         .take()
         .ok_or_else(|| "无法获取引擎 stdin".to_string())?;
+    let stdin = Arc::new(Mutex::new(stdin));
     let stdout = child
         .stdout
         .take()
@@ -240,30 +285,26 @@ fn engine_start(
     Ok(info)
 }
 
-/// 向引擎 stdin 写一行 NDJSON（UTF-8，自动补换行）
+/// 向引擎 stdin 写一行 NDJSON（UTF-8，自动补换行）。
+/// 背压写交给 blocking 线程池，不阻塞 UI，也不占用 engine_stop 所需的状态锁。
 #[tauri::command]
-fn engine_send(state: State<'_, EngineState>, line: String) -> Result<(), String> {
-    use std::io::Write;
-    let mut guard = state.0.lock().map_err(|e| format!("引擎状态锁中毒: {e}"))?;
-    let proc = guard
-        .as_mut()
-        .ok_or_else(|| "引擎未启动（engine_start 未成功调用）".to_string())?;
-    writeln!(proc.stdin, "{line}").map_err(|e| format!("写入引擎失败（引擎可能已退出）: {e}"))?;
-    proc.stdin
-        .flush()
-        .map_err(|e| format!("刷新引擎 stdin 失败: {e}"))
+async fn engine_send(state: State<'_, EngineState>, line: String) -> Result<(), String> {
+    state.send(line).await
 }
 
-/// 停止引擎进程（幂等）
+fn stop_engine_state(state: &Mutex<Option<EngineProc>>) -> Result<(), String> {
+    let proc = state
+        .lock()
+        .map_err(|e| format!("引擎状态锁中毒: {e}"))?
+        .take();
+    drop(proc); // 状态锁已释放；唯一的回收路径是 EngineProc::drop。
+    Ok(())
+}
+
+/// 停止引擎进程（幂等）。持锁时间仅为摘除状态；kill/wait 均在锁外。
 #[tauri::command]
 fn engine_stop(state: State<'_, EngineState>) -> Result<(), String> {
-    if let Ok(mut guard) = state.0.lock() {
-        if let Some(mut proc) = guard.take() {
-            let _ = proc.child.kill();
-            let _ = proc.child.wait();
-        }
-    }
-    Ok(())
+    stop_engine_state(&state.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -529,12 +570,7 @@ pub fn run() {
         .run(|app_handle, event| {
             // 退出时回收引擎子进程，避免孤儿进程
             if let RunEvent::Exit = event {
-                if let Ok(mut guard) = app_handle.state::<EngineState>().0.lock() {
-                    if let Some(mut proc) = guard.take() {
-                        let _ = proc.child.kill();
-                        let _ = proc.child.wait();
-                    }
-                }
+                let _ = stop_engine_state(&app_handle.state::<EngineState>().0);
             }
         });
 }
@@ -542,6 +578,197 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 每个管道测试在独立进程组中运行；监督进程用 deadline 兜底所有阻塞点，
+    /// 包括读、写、stop、Drop 和 join。回归死锁时只杀本测试及其 cat，不挂住测试套件。
+    #[cfg(unix)]
+    fn supervise_engine_test(name: &str, test: impl FnOnce()) {
+        use std::os::unix::process::CommandExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const WORKER: &str = "AI_COMPARE_STDIN_TEST_WORKER";
+        if std::env::var(WORKER).as_deref() == Ok(name) {
+            test();
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("tests::{name}"), "--nocapture"])
+            .env(WORKER, name)
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = child.id();
+        let (done, result) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _ = done.send(child.wait());
+        });
+        match result.recv_timeout(Duration::from_secs(15)) {
+            Ok(status) => {
+                waiter.join().unwrap();
+                assert!(status.unwrap().success(), "{name} 子进程测试失败");
+            }
+            Err(err) => {
+                // 独立进程组仅含本测试创建的进程；同时回收可能卡住的 cat。
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", &format!("-{group}")])
+                    .status();
+                let _ = result.recv_timeout(Duration::from_secs(5));
+                panic!("{name} 未在 deadline 内完成: {err}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn echo_engine() -> (Arc<EngineState>, std::process::ChildStdout) {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+        let stdout = child.stdout.take().unwrap();
+        let pid = child.id();
+        (
+            Arc::new(EngineState(Mutex::new(Some(EngineProc {
+                child,
+                stdin,
+                pid,
+                path: "/bin/cat".into(),
+            })))),
+            stdout,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_stop_with_idle_retained_sender() {
+        supervise_engine_test("engine_stop_with_idle_retained_sender", || {
+            use std::io::Read;
+            let (state, mut stdout) = echo_engine();
+            let retained = state.stdin().unwrap();
+            stop_engine_state(&state.0).unwrap();
+            assert!(state.0.lock().unwrap().is_none());
+            assert_eq!(stdout.read(&mut [0]).unwrap(), 0, "子进程应已退出");
+            // stop 完成前后旧句柄均存活；不能等待它被释放才能停止。
+            assert_eq!(Arc::strong_count(&retained), 1);
+            stop_engine_state(&state.0).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_stop_removes_blocked_writer_without_waiting_for_state_lock() {
+        supervise_engine_test(
+            "engine_stop_removes_blocked_writer_without_waiting_for_state_lock",
+            || {
+                use std::io::Read;
+                use std::sync::mpsc;
+
+                let (state, mut stdout) = echo_engine();
+                let retained = state.stdin().unwrap();
+                let sending_state = Arc::clone(&state);
+                let (done, result) = mpsc::channel();
+                let writer = std::thread::spawn(move || {
+                    let sent = tauri::async_runtime::block_on(
+                        sending_state.send("x".repeat(8 * 1024 * 1024)),
+                    );
+                    done.send(sent).unwrap();
+                });
+                // 实际回显的首字节是握手：写已开始。其余 stdout 故意不读，
+                // 8 MiB 无法塞入两条管道，保证写仍在背压中，不靠 sleep 猜调度。
+                let mut first = [0];
+                stdout.read_exact(&mut first).unwrap();
+                assert_eq!(first, [b'x']);
+                assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                assert!(matches!(
+                    retained.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                assert!(state.0.try_lock().is_ok(), "写入不得持有全局锁");
+
+                stop_engine_state(&state.0).unwrap();
+                let error = result.recv().unwrap().unwrap_err();
+                assert!(error.contains("写入引擎失败"), "{error}");
+                writer.join().unwrap();
+                assert!(state.0.lock().unwrap().is_none());
+                assert!(write_engine_line(&retained, "after stop").is_err());
+                stop_engine_state(&state.0).unwrap();
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_send_preserves_sequential_lines() {
+        supervise_engine_test("engine_send_preserves_sequential_lines", || {
+            use std::io::{BufRead, BufReader};
+            let (state, stdout) = echo_engine();
+            let mut stdout = BufReader::new(stdout);
+            for line in ["first", "第二行", ""] {
+                tauri::async_runtime::block_on(state.send(line.into())).unwrap();
+                let mut echoed = String::new();
+                stdout.read_line(&mut echoed).unwrap();
+                assert_eq!(echoed, format!("{line}\n"));
+            }
+            stop_engine_state(&state.0).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_send_concurrent_lines_do_not_interleave() {
+        supervise_engine_test("engine_send_concurrent_lines_do_not_interleave", || {
+            use std::io::{BufRead, BufReader};
+            let (state, stdout) = echo_engine();
+            let reader = std::thread::spawn(move || {
+                BufReader::new(stdout)
+                    .lines()
+                    .take(8)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            });
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let expected: Vec<_> = (b'a'..=b'h')
+                .map(|byte| char::from(byte).to_string().repeat(256 * 1024))
+                .collect();
+            let writers: Vec<_> = expected
+                .iter()
+                .cloned()
+                .map(|line| {
+                    let state = Arc::clone(&state);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        tauri::async_runtime::block_on(state.send(line)).unwrap();
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            let mut echoed = reader.join().unwrap();
+            echoed.sort(); // 并发调用不承诺先后，但每一行必须完整。
+            assert_eq!(echoed, expected);
+            stop_engine_state(&state.0).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_send_after_stop_reports_errors() {
+        supervise_engine_test("engine_send_after_stop_reports_errors", || {
+            let (state, _stdout) = echo_engine();
+            let retained = state.stdin().unwrap();
+            stop_engine_state(&state.0).unwrap();
+            let error = write_engine_line(&retained, "old sender").unwrap_err();
+            assert!(error.contains("写入引擎失败"), "{error}");
+            let error =
+                tauri::async_runtime::block_on(state.send("new sender".into())).unwrap_err();
+            assert!(error.contains("引擎未启动"), "{error}");
+        });
+    }
 
     fn read(path: &std::path::Path) -> Option<String> {
         std::fs::read_to_string(path).ok()

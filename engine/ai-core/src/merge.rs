@@ -1710,6 +1710,21 @@ mod tests {
     }
 
     #[test]
+    fn ignore_unimportant_does_not_drop_eof_newline_change() {
+        let base = t("b");
+        let left = t("x");
+        let right = t("x\n");
+        let o = MergeOptions {
+            ignore_unimportant: true,
+            ..opts()
+        };
+        let m = merge3(&base, &left, &right, &o);
+        assert_eq!(m.conflict_count(), 1);
+        assert_eq!(m.unresolved(), vec![0]);
+        assert_eq!(m.chunks[0].auto_decision, None);
+    }
+
+    #[test]
     fn skeleton_options_shrink_conflicts_via_keys() {
         // 骨架空白语义开启（-w）：空白差异在对齐层消失 → 同效变化不再冲突
         let base = t("a\nb\nc\n");

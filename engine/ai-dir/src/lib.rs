@@ -132,14 +132,19 @@ pub struct DirNode {
     pub aligned_with: Option<NodeId>,
     /// 本节点已被配对吸收（不再独立成行）；指向存活的配对节点
     pub absorbed_by: Option<NodeId>,
-    /// list_dir 失败（权限/IO）。该目录内容未知，不得聚合成 DirSame。
+    /// 扫描受阻（权限/IO/类型冲突）。不得展开或聚合成 DirSame；
+    /// 已确认类型冲突的状态为 DirDiff，其余读取失败为 Unknown。
     pub scan_failed: bool,
 }
 
 impl DirNode {
     /// 是否两侧都存在的目录（可展开/可聚合）
     pub fn is_paired_dir(&self) -> bool {
-        self.kind == EntryKind::Dir && self.left.is_some() && self.right.is_some()
+        self.can_expand_dir() && self.left.is_some() && self.right.is_some()
+    }
+
+    pub fn can_expand_dir(&self) -> bool {
+        self.kind == EntryKind::Dir && !self.scan_failed
     }
 
     /// 右侧真实相对路径（异名配对时为配对侧的路径，否则为 `rel_path`）。
@@ -250,11 +255,16 @@ pub async fn scan(
         let pairs = aligner.align(&le, &re);
 
         for pair in pairs {
-            let child_rel = if dir_id == 0 {
-                pair.name.clone()
-            } else {
-                format!("{}/{}", arena[dir_id as usize].rel_path, pair.name)
-            };
+            let lname = pair
+                .left
+                .map(|i| le[i as usize].name.as_str())
+                .unwrap_or(&pair.name);
+            let rname = pair
+                .right
+                .map(|i| re[i as usize].name.as_str())
+                .unwrap_or(&pair.name);
+            let child_rel = join_rel(&arena[dir_id as usize].rel_path, lname);
+            let right_rel = join_rel(arena[dir_id as usize].right_rel_path(), rname);
             let linfo = pair
                 .left
                 .map(|i| side_info_gated(&le[i as usize].stat, &options.criteria));
@@ -272,18 +282,22 @@ pub async fn scan(
                 EntryKind::File
             };
 
+            let type_conflict = is_dir && lkind.is_some() && rkind.is_some() && lkind != rkind;
             let status = match (pair.left, pair.right) {
                 (Some(li), Some(ri)) => {
-                    if is_dir {
+                    if type_conflict {
+                        DirEntryStatus::DirDiff
+                    } else if is_dir {
                         DirEntryStatus::DirSame
                     } else {
                         file_verdict(
                             vfs,
-                            &lp.join(&pair.name),
-                            &rp.join(&pair.name),
+                            &lp.join(lname),
+                            &rp.join(rname),
                             &le[li as usize].stat,
                             &re[ri as usize].stat,
-                            &pair.name,
+                            lname,
+                            rname,
                             &options.criteria,
                             &options.importance,
                         )
@@ -297,19 +311,19 @@ pub async fn scan(
 
             let id = arena.len() as NodeId;
             arena.push(DirNode {
+                right_rel: (right_rel != child_rel).then_some(right_rel),
                 rel_path: child_rel,
-                name: pair.name,
+                name: pair.name.clone(),
                 kind,
                 left: linfo,
                 right: rinfo,
-                right_rel: None,
                 status,
                 parent: Some(dir_id),
                 children: Vec::new(),
                 expanded: false,
                 aligned_with: None,
                 absorbed_by: None,
-                scan_failed: false,
+                scan_failed: type_conflict,
             });
             arena[dir_id as usize].children.push(id);
 
@@ -318,8 +332,7 @@ pub async fn scan(
                 && lkind.is_none_or(|k| k == VfsEntryKind::Dir)
                 && rkind.is_none_or(|k| k == VfsEntryKind::Dir)
             {
-                let name = arena[id as usize].name.clone();
-                queue.push_back((id, lp.join(&name), rp.join(&name), level + 1));
+                queue.push_back((id, lp.join(lname), rp.join(rname), level + 1));
             }
         }
         arena[dir_id as usize].expanded = true;
@@ -328,6 +341,14 @@ pub async fn scan(
     aggregate_all(&mut arena);
     let stats = compute_stats(&arena);
     Ok(DirScanResult { arena, stats })
+}
+
+pub(crate) fn join_rel(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
 }
 
 pub(crate) fn map_root_err(side: &'static str, path: &VfsPath, e: VfsError) -> DirScanError {
@@ -371,7 +392,9 @@ pub fn aggregate_children(dir: &DirNode, arena: &[DirNode]) -> DirEntryStatus {
         if child.is_absorbed() {
             continue;
         }
-        if child.scan_failed || child.status == DirEntryStatus::Unknown {
+        if (child.scan_failed && child.status != DirEntryStatus::DirDiff)
+            || child.status == DirEntryStatus::Unknown
+        {
             unknown = true;
         }
         if matches!(
@@ -411,7 +434,7 @@ pub fn rows_from_arena(arena: &[DirNode]) -> Vec<DirRow> {
             left: n.left.clone(),
             right: n.right.clone(),
             status: n.status,
-            has_children: n.kind == EntryKind::Dir,
+            has_children: n.can_expand_dir(),
             hidden: false,
             suppressed: false,
             left_path: n.left.as_ref().map(|_| n.rel_path.clone()),
@@ -456,12 +479,13 @@ pub(crate) async fn file_verdict(
     rp: &VfsPath,
     ls: &ai_vfs::StatInfo,
     rs: &ai_vfs::StatInfo,
-    name: &str,
+    lname: &str,
+    rname: &str,
     criteria: &CompareCriteria,
     importance: &ai_core::ImportanceOptions,
 ) -> Result<DirEntryStatus, DirScanError> {
     let tester = quick::QuickTest::new(criteria);
-    match tester.verdict(ls, rs, name, name) {
+    match tester.verdict(ls, rs, lname, rname) {
         quick::QuickOutcome::Same => Ok(DirEntryStatus::Same),
         // mtime 判异且内容禁用 -> QuickDiff（未证实）；size/属性/大小写/
         // Unix 元数据差异为最终判定（内容比较不覆盖）

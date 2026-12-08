@@ -129,6 +129,8 @@ export interface Tab {
   title: string;
   /** 固定标签（右键菜单"固定"，FR-WIN-001） */
   pinned?: boolean;
+  /** 关闭已开始、cleanup 在途：同步置只读，禁止产生来不及落盘的新编辑 */
+  closing?: boolean;
   /** 命名会话有未保存修改（关闭时提示保存，FR-SES-001） */
   dirty?: boolean;
   /** 逐侧未落盘的文件编辑（R3-05：与命名会话无关，关闭/退出前必须提示，FR-TXT-020） */

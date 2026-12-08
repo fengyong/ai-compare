@@ -307,27 +307,32 @@ impl DirModel {
     fn enqueue_frontier_background(&self) {
         let target = self.target_depth().unwrap_or(u32::MAX);
         let mut st = self.state.lock().expect("模型锁");
-        let snapshot: Vec<(NodeId, String, u32)> = st
+        let snapshot: Vec<(NodeId, String, String, u32)> = st
             .arena
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.kind == EntryKind::Dir && !n.expanded)
+            .filter(|(_, n)| n.can_expand_dir() && !n.expanded)
             .map(|(i, n)| {
                 let level = if n.rel_path.is_empty() {
                     0
                 } else {
                     n.rel_path.split('/').count() as u32
                 };
-                (i as NodeId, n.rel_path.clone(), level)
+                (
+                    i as NodeId,
+                    n.rel_path.clone(),
+                    n.right_rel_path().to_string(),
+                    level,
+                )
             })
             .collect();
         let gen = st.gen;
-        for (id, rel, level) in snapshot {
+        for (id, rel, right_rel, level) in snapshot {
             if level > target {
                 continue;
             }
             let lp = self.roots.0.join(&rel);
-            let rp = self.roots.1.join(&rel);
+            let rp = self.roots.1.join(&right_rel);
             st.bg.push_back(WorkItem {
                 dir_id: id,
                 lp,
@@ -458,9 +463,13 @@ impl DirModel {
                 .as_ref()
                 .unwrap_or(&NameFilterSpec::default()),
         );
-        let parent_rel = {
+        let (parent_rel, parent_right_rel) = {
             let st = self.state.lock().expect("模型锁");
-            st.arena[item.dir_id as usize].rel_path.clone()
+            let node = &st.arena[item.dir_id as usize];
+            if !node.can_expand_dir() {
+                return;
+            }
+            (node.rel_path.clone(), node.right_rel_path().to_string())
         };
         let dir_segments: Vec<&str> = parent_rel.split('/').filter(|s| !s.is_empty()).collect();
         if name_filter.dir_pruned(&dir_segments) {
@@ -526,7 +535,10 @@ impl DirModel {
             if self.cancel.is_cancelled() {
                 return;
             }
-            if let Some(d) = self.decide_pair(&dctx, &parent_rel, pair, &le, &re).await {
+            if let Some(d) = self
+                .decide_pair(&dctx, (&parent_rel, &parent_right_rel), pair, &le, &re)
+                .await
+            {
                 decided.push(d);
             }
         }
@@ -551,18 +563,23 @@ impl DirModel {
     async fn decide_pair(
         &self,
         ctx: &DecideCtx<'_>,
-        parent_rel: &str,
+        parent_rels: (&str, &str),
         pair: &AlignedPair,
         le: &[VfsDirEntry],
         re: &[VfsDirEntry],
     ) -> Option<DecidedChild> {
         let opts = ctx.opts;
         let name_filter = ctx.name_filter;
-        let rel = if parent_rel.is_empty() {
-            pair.name.clone()
-        } else {
-            format!("{parent_rel}/{}", pair.name)
-        };
+        let lname = pair
+            .left
+            .map(|i| le[i as usize].name.as_str())
+            .unwrap_or(&pair.name);
+        let rname = pair
+            .right
+            .map(|i| re[i as usize].name.as_str())
+            .unwrap_or(&pair.name);
+        let rel = crate::join_rel(parent_rels.0, lname);
+        let right_rel = crate::join_rel(parent_rels.1, rname);
         let segments: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
         let lkind = pair.left.map(|i| le[i as usize].stat.kind);
         let rkind = pair.right.map(|i| re[i as usize].stat.kind);
@@ -582,68 +599,87 @@ impl DirModel {
             return None;
         }
 
-        // 其他过滤器（仅文件；目录由子内容聚合）
+        // 两侧独立过滤；失败不是 false。保留未知/半隐藏配对，避免伪装成孤立项。
+        let mut left_allowed = true;
+        let mut right_allowed = true;
+        let mut error = None;
         if !is_dir {
             if let Some(spec) = &opts.other_filter {
                 let of = OtherFilter::from_spec(spec.clone());
-                let ok = match pair.left {
-                    Some(li) => {
-                        of.allows(
-                            self.vfs.as_ref(),
-                            &self.roots.0.join(&rel),
-                            &le[li as usize].stat,
-                        )
-                        .await
+                for (index, entries, path, allowed) in [
+                    (pair.left, le, self.roots.0.join(&rel), &mut left_allowed),
+                    (
+                        pair.right,
+                        re,
+                        self.roots.1.join(&right_rel),
+                        &mut right_allowed,
+                    ),
+                ] {
+                    if let Some(i) = index {
+                        match of
+                            .allows(self.vfs.as_ref(), &path, &entries[i as usize].stat)
+                            .await
+                        {
+                            Ok(ok) => *allowed = ok,
+                            Err(e) => {
+                                error = Some(format!("{path}: {e}"));
+                            }
+                        }
                     }
-                    None => {
-                        of.allows(
-                            self.vfs.as_ref(),
-                            &self.roots.1.join(&rel),
-                            &re[pair.right.expect("对齐必有单侧") as usize].stat,
-                        )
-                        .await
-                    }
-                };
-                if !ok {
-                    return None;
                 }
             }
         }
-
         let left = pair
             .left
+            .filter(|_| left_allowed)
             .map(|i| proto_side(&le[i as usize].stat, &opts.criteria));
         let right = pair
             .right
+            .filter(|_| right_allowed)
             .map(|i| proto_side(&re[i as usize].stat, &opts.criteria));
-        let status = match (pair.left, pair.right) {
-            (Some(li), Some(ri)) => {
-                if is_dir {
-                    DirEntryStatus::DirSame
-                } else {
-                    self.file_status(
-                        opts,
-                        &SidePaths {
-                            left: self.roots.0.join(&rel),
-                            right: self.roots.1.join(&rel),
-                        },
-                        &le[li as usize].stat,
-                        &re[ri as usize].stat,
-                        &SideNames {
-                            left: le[li as usize].name.clone(),
-                            right: re[ri as usize].name.clone(),
-                        },
-                    )
-                    .await
+        if left.is_none() && right.is_none() && error.is_none() {
+            return None;
+        }
+        let type_conflict = is_dir && lkind.is_some() && rkind.is_some() && lkind != rkind;
+        if type_conflict {
+            error = Some("同名文件/目录类型冲突，禁止展开或同步修改".into());
+        }
+        let status = if type_conflict {
+            DirEntryStatus::DirDiff
+        } else if error.is_some() || !left_allowed || !right_allowed {
+            DirEntryStatus::Unknown
+        } else {
+            match (pair.left, pair.right) {
+                (Some(li), Some(ri)) => {
+                    if is_dir {
+                        DirEntryStatus::DirSame
+                    } else {
+                        self.file_status(
+                            opts,
+                            &SidePaths {
+                                left: self.roots.0.join(&rel),
+                                right: self.roots.1.join(&right_rel),
+                            },
+                            &le[li as usize].stat,
+                            &re[ri as usize].stat,
+                            &SideNames {
+                                left: le[li as usize].name.clone(),
+                                right: re[ri as usize].name.clone(),
+                            },
+                        )
+                        .await
+                    }
                 }
+                (Some(_), None) => DirEntryStatus::LeftOnly,
+                (None, Some(_)) => DirEntryStatus::RightOnly,
+                (None, None) => unreachable!("对齐器输出必含单侧"),
             }
-            (Some(_), None) => DirEntryStatus::LeftOnly,
-            (None, Some(_)) => DirEntryStatus::RightOnly,
-            (None, None) => unreachable!("对齐器输出必含单侧"),
         };
         Some(DecidedChild {
             name: pair.name.clone(),
+            right_rel: (right_rel != rel).then_some(right_rel),
             rel,
+            error,
             target_kind,
             left,
             right,
@@ -713,20 +749,25 @@ impl DirModel {
                 EntryKind::File
             };
             let rel = d.rel.clone();
+            let scan_failed = d.error.is_some();
+            if let Some(error) = d.error {
+                st.errors.push((rel.clone(), error));
+            }
+            let right_rel = d.right_rel.as_deref().unwrap_or(&rel).to_string();
             st.arena.push(DirNode {
                 rel_path: rel.clone(),
                 name: d.name.clone(),
                 kind,
                 left: d.left,
                 right: d.right,
-                right_rel: None,
+                right_rel: d.right_rel,
                 status: d.status,
                 parent: Some(dir_id),
                 children: Vec::new(),
                 expanded: false,
                 aligned_with: None,
                 absorbed_by: None,
-                scan_failed: false,
+                scan_failed,
             });
             st.index.insert(rel.clone(), id);
             st.arena[dir_id as usize].children.push(id);
@@ -734,13 +775,13 @@ impl DirModel {
             stats_add(&mut st.stats, d.status);
             st.stats.total += 1;
             // 包含单侧目录，确保过滤后的子项可用于受范围约束的文件操作。
-            if d.target_kind == VfsEntryKind::Dir {
+            if st.arena[id as usize].can_expand_dir() {
                 let child_level = level + 1;
                 if child_level <= target {
                     st.bg.push_back(WorkItem {
                         dir_id: id,
                         lp: self.roots.0.join(&rel),
-                        rp: self.roots.1.join(&rel),
+                        rp: self.roots.1.join(&right_rel),
                         level: child_level,
                         prio: Prio::Background,
                         gen,
@@ -813,7 +854,10 @@ impl DirModel {
             }
             {
                 let mut st = self.state.lock().expect("模型锁");
-                if st.arena[id as usize].expanded || st.in_flight.contains(&id) {
+                if !st.arena[id as usize].can_expand_dir()
+                    || st.arena[id as usize].expanded
+                    || st.in_flight.contains(&id)
+                {
                     continue;
                 }
                 st.in_flight.insert(id);
@@ -827,8 +871,7 @@ impl DirModel {
                     .iter()
                     .copied()
                     .filter(|&c| {
-                        st.arena[c as usize].kind == EntryKind::Dir
-                            && !st.arena[c as usize].expanded
+                        st.arena[c as usize].can_expand_dir() && !st.arena[c as usize].expanded
                     })
                     .collect()
             };
@@ -853,7 +896,9 @@ impl DirModel {
                 if dir_id == 0 {
                     self.roots.1.clone()
                 } else {
-                    self.roots.1.join(&rel)
+                    self.roots
+                        .1
+                        .join(st.arena[dir_id as usize].right_rel_path())
                 },
                 gen,
             )
@@ -2218,6 +2263,8 @@ struct SideNames {
 struct DecidedChild {
     name: String,
     rel: String,
+    right_rel: Option<String>,
+    error: Option<String>,
     target_kind: VfsEntryKind,
     left: Option<SideInfo>,
     right: Option<SideInfo>,

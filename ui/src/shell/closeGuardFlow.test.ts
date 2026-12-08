@@ -192,6 +192,43 @@ describe('R3-05 关闭守卫：文件编辑链路', () => {
     expect(useShell.getState().findTab('t2')).toBeUndefined();
   });
 
+  it('closeSession 在途时同步标记 closing，等待期间不得继续编辑', async () => {
+    const tab = textTab('closing');
+    addTabs(tab);
+    let release: () => void = () => {};
+    vi.spyOn(engine, 'closeSession').mockImplementation(
+      () => new Promise<null>((resolve) => (release = () => resolve(null))),
+    );
+    const pending = useShell.getState().closeTab(tab.id);
+    expect((useShell.getState().findTab(tab.id)!.tab as Tab & { closing?: boolean }).closing).toBe(
+      true,
+    );
+    expect(useShell.getState().findTab(tab.id)).toBeDefined();
+    release();
+    await pending;
+    expect(useShell.getState().findTab(tab.id)).toBeUndefined();
+  });
+
+  it('关闭窗口同步标记全部待关标签，首个 cleanup 在途时其余也只读', async () => {
+    const t1 = textTab('cw1');
+    const t2 = textTab('cw2');
+    const winId = addTabs(t1, t2);
+    let release: () => void = () => {};
+    vi.spyOn(engine, 'closeSession').mockImplementationOnce(
+      () => new Promise<null>((resolve) => (release = () => resolve(null))),
+    );
+    const pending = useShell.getState().closeWindow(winId);
+    for (const id of [t1.id, t2.id]) {
+      expect((useShell.getState().findTab(id)!.tab as Tab & { closing?: boolean }).closing).toBe(
+        true,
+      );
+    }
+    release();
+    await pending;
+    expect(useShell.getState().findTab(t1.id)).toBeUndefined();
+    expect(useShell.getState().findTab(t2.id)).toBeUndefined();
+  });
+
   it('文件编辑 + 命名会话同时脏 → 先保存文件，再提示保存会话（不得跳过）', async () => {
     const tab = textTab('t1', {
       sessionLink: { sessionId: 'ns', name: '命名', kind: 'text-compare', locked: false },
@@ -203,7 +240,9 @@ describe('R3-05 关闭守卫：文件编辑链路', () => {
     vi.spyOn(engine, 'saveText').mockImplementation(async (p: TextSaveParams) =>
       saveResult(p.sessionId, ['left']),
     );
-    const saveSession = vi.fn(async () => undefined);
+    const saveSession = vi.fn(async () => {
+      useShell.getState().markDirty('t1', false);
+    });
     useShell.setState({ saveSessionForTab: saveSession });
 
     await useShell.getState().closeTab('t1');

@@ -1,11 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { getFolderMergeSession } from './mergeSession';
 import { formatSize, formatTime } from '../../lib/env';
-import type {
-  DirMergeRow,
-  DirMergeDecision,
-  DirMergeTarget,
-  DirMergePlannedOp,
-} from '../../protocol/types';
+import type { DirMergeRow, DirMergeDecision, DirMergeTarget } from '../../protocol/types';
 import { mergeExecute, mergePlan, mergeScan, trackSession } from '../../ipc/engineProcess';
 import type { DirMergeExecuteResult } from '../../protocol/types';
 import type { Tab } from '../../shell/store';
@@ -22,8 +18,6 @@ import {
   MERGE_STATE_LABELS,
   orderedMergeRows,
   summarizeMergePlan,
-  type DecisionMap,
-  type MergePreviewRow,
 } from './mergeRows';
 
 /**
@@ -59,24 +53,24 @@ export function FolderMergeView({ tab }: { tab: Tab }) {
   const merge = tab.merge!;
   const setNotice = useShell((st) => st.setNotice);
 
-  const [error, setError] = useState<string | null>(null);
-  const [rows, setRows] = useState<DirMergeRow[] | null>(null);
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
-  const [target, setTarget] = useState<DirMergeTarget>('right');
-  const [outputPath, setOutputPath] = useState('');
-  const [decisions, setDecisions] = useState<DecisionMap>({});
-  // 阶段：tree（决策）→ plan（确认）→ running → report
-  const [phase, setPhase] = useState<'tree' | 'plan' | 'running' | 'report'>('tree');
-  const [preview, setPreview] = useState<MergePreviewRow[]>([]);
-  const [planOps, setPlanOps] = useState<DirMergePlannedOp[]>([]);
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
-  const [report, setReport] = useState<DirMergeExecuteResult | null>(null);
+  const session = getFolderMergeSession(merge.sessionId);
+  useSyncExternalStore(session.subscribe, session.getSnapshot);
+  const [error, setError] = session.field('error');
+  const [rows, setRows] = session.field('rows');
+  const [expanded, setExpanded] = session.field('expanded');
+  const [target, setTarget] = session.field('target');
+  const [outputPath, setOutputPath] = session.field('outputPath');
+  const [decisions, setDecisions] = session.field('decisions');
+  const [phase, setPhase] = session.field('phase');
+  const [preview, setPreview] = session.field('preview');
+  const [planOps, setPlanOps] = session.field('planOps');
+  const [progress, setProgress] = session.field('progress');
+  const [report, setReport] = session.field('report');
   const [textMergeRow, setTextMergeRow] = useState<DirMergeRow | null>(null);
   const sessionId = merge.sessionId;
 
   // ---- 扫描（dir/mergeScan；失败给引擎未开放提示） ----
   // 扫描幂等守卫（StrictMode 双调用安全）；手动刷新强制重扫
-  const scanPromiseRef = useRef<Promise<void> | null>(null);
   const doScan = async (): Promise<void> => {
     setError(null);
     try {
@@ -86,6 +80,7 @@ export function FolderMergeView({ tab }: { tab: Tab }) {
         left: merge.left,
         right: merge.right,
       });
+      if (session.released) return;
       trackSession(sessionId, 'merge', { base: merge.base, left: merge.left, right: merge.right });
       setRows(result.rows);
       setExpanded(new Set(result.rows.filter((r) => r.kind === 'dir').map((r) => r.relPath)));
@@ -103,9 +98,10 @@ export function FolderMergeView({ tab }: { tab: Tab }) {
     }
   };
   const scan = (force = false): Promise<void> => {
-    if (force) scanPromiseRef.current = null;
-    scanPromiseRef.current ??= doScan();
-    return scanPromiseRef.current;
+    if (session.released) return Promise.resolve();
+    if (force) session.scanPromise = null;
+    session.scanPromise ??= doScan();
+    return session.scanPromise;
   };
 
   useEffect(() => {
@@ -132,6 +128,7 @@ export function FolderMergeView({ tab }: { tab: Tab }) {
   };
 
   const setDecision = (row: DirMergeRow, decision: DirMergeDecision): void => {
+    if (session.released) return;
     if (decisionAffectsSubtree(rows ?? [], row.relPath)) {
       setNotice(`${row.name}: ${S.mergeView.decHintDir}`);
     }
@@ -158,6 +155,14 @@ export function FolderMergeView({ tab }: { tab: Tab }) {
         decisions,
         ...(target === 'output' ? { outputPath: outputPath.trim() } : {}),
       });
+      const current = session.getSnapshot();
+      if (
+        session.released ||
+        current.target !== target ||
+        current.outputPath !== outputPath ||
+        current.decisions !== decisions
+      )
+        return;
       setPlanOps(result.ops);
       setPreview(mergePreviewFromPlan(rows ?? [], decisions, result.ops));
       setPhase('plan');
@@ -187,6 +192,7 @@ export function FolderMergeView({ tab }: { tab: Tab }) {
       log: [],
     };
     for (let i = 0; i < pendingOps.length; i += EXEC_BATCH_SIZE) {
+      if (session.released) return;
       const batch = pendingOps.slice(i, i + EXEC_BATCH_SIZE);
       try {
         const result = await mergeExecute({
@@ -220,6 +226,7 @@ export function FolderMergeView({ tab }: { tab: Tab }) {
       });
     }
     // 执行后重扫刷新着色（演示模型已就地更新）
+    if (session.released) return;
     try {
       const fresh = await mergeScan({
         sessionId,

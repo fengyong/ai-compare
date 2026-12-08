@@ -343,6 +343,7 @@ impl<'a> ProgressiveDiffer<'a> {
 
     /// 终态事件（poll 耗尽后调用）。
     pub fn done(&mut self) -> SectionEvent {
+        self.summary = renumber(&mut self.sections);
         SectionEvent::Done(self.summary)
     }
 
@@ -493,6 +494,12 @@ mod tests {
         }
         let done = d.done();
         assert!(matches!(done, SectionEvent::Done(_)));
+        let SectionEvent::Done(summary) = done else {
+            unreachable!()
+        };
+        assert_eq!(summary, renumber(&mut d.sections));
+        assert_eq!(summary.deleted_lines, 1);
+        assert_eq!(summary.change_sections, 0);
         // 终态：Equal(h,x) + Delete(x) + Equal(t)（头部吸收后 3 个 section）
         assert_eq!(d.sections().len(), 3);
         assert_eq!(d.sections()[0].kind, SectionKind::Equal);

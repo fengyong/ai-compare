@@ -241,7 +241,7 @@ impl LineEntry {
         let needs_eol = self.ending == LineEnding::None
             || (!opts.ignore_eol_style && self.ending != LineEnding::Lf);
         let needs_ws = opts.whitespace != crate::options::WhitespaceMode::Significant;
-        if !opts.ignore_case && !needs_ws && !needs_eol {
+        if !opts.ignore_case && !needs_ws && !needs_eol && !self.text.starts_with('\0') {
             return Cow::Borrowed(self.text.as_str());
         }
         let ws = apply_whitespace(self.text.as_str(), opts.whitespace);
@@ -250,8 +250,13 @@ impl LineEntry {
         } else {
             ws
         };
-        if needs_eol {
-            Cow::Owned(format!("{cased}\u{0}{}", eol_tag(self.ending)))
+        if needs_eol || cased.starts_with('\0') {
+            let ending = if needs_eol {
+                self.ending
+            } else {
+                LineEnding::Lf
+            };
+            Cow::Owned(key_with_eol(cased, ending))
         } else {
             Cow::Owned(cased)
         }
@@ -266,6 +271,10 @@ impl LineEntry {
         }
         h
     }
+}
+
+pub(crate) fn key_with_eol(text: String, ending: LineEnding) -> String {
+    format!("\u{0}{}:{text}{}", text.len(), eol_tag(ending))
 }
 
 fn eol_tag(e: LineEnding) -> &'static str {
@@ -504,6 +513,50 @@ mod tests {
     fn replace_lines_out_of_bounds_panics() {
         let mut lt = t("a\n");
         lt.replace_lines(0, 5, "x\n");
+    }
+
+    #[test]
+    fn compare_key_cannot_collide_with_nul_text() {
+        let opts = crate::options::TextDiffOptions::default();
+        for suffix in ["none", "lf", "crlf", "cr"] {
+            let left = LineTable::from_text(&format!("x\u{0}{suffix}\n"));
+            let right = LineTable::from_text("x");
+            assert_ne!(
+                left.compare_key(0, &opts),
+                right.compare_key(0, &opts),
+                "正文不得伪造 EOF 标记: {suffix}"
+            );
+            let out = crate::diff_text(&left, &right, &opts).unwrap();
+            assert!(out
+                .sections
+                .iter()
+                .any(|s| s.kind != crate::SectionKind::Equal));
+        }
+    }
+
+    #[test]
+    fn nul_prefixed_keys_keep_eol_normalization_and_cannot_spoof_encoded_keys() {
+        for text in ["\0x", "\0\u{0}1:xnone", "x\0none"] {
+            let lf = LineTable::from_text(&format!("{text}\n"));
+            let eof = LineTable::from_text(text);
+            for ending in ["\n", "\r\n", "\r"] {
+                let other = LineTable::from_text(&format!("{text}{ending}"));
+                let mut opts = TextDiffOptions::default();
+                assert_eq!(lf.compare_key(0, &opts), other.compare_key(0, &opts));
+                assert_ne!(eof.compare_key(0, &opts), other.compare_key(0, &opts));
+                opts.ignore_eol_style = false;
+                assert_eq!(
+                    lf.compare_key(0, &opts) == other.compare_key(0, &opts),
+                    ending == "\n"
+                );
+            }
+        }
+        let eof = LineTable::from_text("x");
+        let encoded_lookalike = LineTable::from_text("\0\u{31}:xnone\n");
+        assert_ne!(
+            eof.compare_key(0, &TextDiffOptions::default()),
+            encoded_lookalike.compare_key(0, &TextDiffOptions::default())
+        );
     }
 
     #[test]

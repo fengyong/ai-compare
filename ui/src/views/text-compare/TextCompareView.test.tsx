@@ -31,6 +31,7 @@ vi.mock('../../ipc/engineProcess', async (importOriginal) => {
 });
 
 import {
+  closeSession,
   editText,
   getEngineCapabilities,
   getTextSections,
@@ -212,6 +213,7 @@ beforeEach(() => {
     hasMore: false,
   } as never);
   mockInline.mockResolvedValue(null);
+  vi.mocked(closeSession).mockResolvedValue(null);
   mockLoadLines.mockImplementation(async (_sid, side) =>
     side === 'left' ? [...FILE_LEFT] : [...FILE_RIGHT],
   );
@@ -223,6 +225,70 @@ afterEach(() => {
 });
 
 describe('TextCompareView 崩溃认领（UI-01）', () => {
+  it('deferred close 在 React 更新之前拒绝真实 CM 输入', async () => {
+    const tab = compareTab();
+    seedTab(tab);
+    let release: () => void = () => {};
+    vi.mocked(closeSession).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(null);
+        }),
+    );
+    const view = render(<TextCompareView tab={tab} />);
+    await waitFor(() => expect(cmDocs(view.container)[0]?.state.doc.toString()).toContain('左一'));
+    const cm = cmDocs(view.container)[0];
+    let pending!: Promise<void>;
+    act(() => {
+      pending = useShell.getState().closeTab(tab.id);
+      cm.dispatch({ changes: { from: 0, insert: 'lost' } });
+    });
+    expect(cm.state.doc.toString()).not.toContain('lost');
+    expect(getTextSession(NEW_SID)!.leftLines).toEqual(FILE_LEFT);
+    await act(async () => {
+      release();
+      await pending;
+    });
+  });
+
+  it('编码加载挂起期间只读，失败保留原模型/undo，之后可继续编辑', async () => {
+    const tab = compareTab();
+    seedTab(tab);
+    const view = render(<TextCompareView tab={tab} />);
+    await waitFor(() => expect(cmDocs(view.container)[0]?.state.doc.toString()).toContain('左一'));
+    const cm = cmDocs(view.container)[0];
+    act(() => cm.dispatch({ changes: { from: 0, insert: 'X' } }));
+    await waitFor(() => expect(mockEditText).toHaveBeenCalled());
+    const model = getTextSession(NEW_SID)!;
+    const undo = model.undo;
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    let fail: (error: Error) => void = () => {};
+    mockLoadLines.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = reject;
+        }),
+    );
+    const encoding =
+      view.container.querySelector('select[value]') ??
+      Array.from(view.container.querySelectorAll('select')).find((s) =>
+        Array.from(s.options).some((o) => o.value === 'utf-8'),
+      )!;
+    fireEvent.change(encoding, { target: { value: 'utf-8' } });
+    await waitFor(() => expect(mockLoadLines).toHaveBeenCalledTimes(4));
+    act(() => cm.dispatch({ changes: { from: 0, insert: 'lost' } }));
+    expect(cm.state.doc.toString()).not.toContain('lost');
+    await act(async () => {
+      fail(new Error('decode failed'));
+    });
+    expect(getTextSession(NEW_SID)).toBe(model);
+    expect(model.undo).toBe(undo);
+    expect(model.leftLines[0]).toBe('X左一');
+    expect(useShell.getState().findTab(TAB_ID)!.tab.contentDirty?.left).toBe(true);
+    expect(closeSession).not.toHaveBeenCalledWith({ sessionId: NEW_SID });
+    act(() => cm.dispatch({ changes: { from: 0, insert: 'Y' } }));
+    expect(model.leftLines[0]).toBe('YX左一');
+  });
   it('重放换句柄后认领旧会话未落盘编辑：内容/脏标记保留并整侧重放收敛', async () => {
     seedStale({
       leftLines: ['左一', '左二改'],

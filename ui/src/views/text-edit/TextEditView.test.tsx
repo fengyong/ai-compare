@@ -7,7 +7,7 @@
  * `EditorView.findFromDOM` 派发编辑事务，等价用户输入）。
  * 真实引擎与真实字节由 scripts/e2e-engine.mjs 覆盖。
  */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { EditorView } from '@codemirror/view';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as MockedModule from '../../ipc/engineProcess';
@@ -24,12 +24,14 @@ vi.mock('../../ipc/engineProcess', async (importOriginal) => {
     editText: vi.fn(),
     saveText: vi.fn(),
     trackSession: vi.fn(),
+    closeSession: vi.fn(),
     getEngineCapabilities: vi.fn(),
     getEngineCapabilitiesReady: vi.fn(),
   };
 });
 
 import {
+  closeSession,
   editText,
   getEngineCapabilities,
   getEngineCapabilitiesReady,
@@ -230,6 +232,60 @@ describe('TextEditView 打开', () => {
 });
 
 describe('TextEditView 编辑与脏标记', () => {
+  it('编辑后卸载重挂载保留撤销和重做历史，回调属于新窗格', async () => {
+    const tab = editTab();
+    seedTab(tab);
+    const first = render(<TextEditView tab={tab} />);
+    await waitFor(() => expect(cmView(first.container).state.doc.length).toBeGreaterThan(0));
+    act(() => cmView(first.container).dispatch({ changes: { from: 0, insert: 'X' } }));
+    first.unmount();
+    const second = render(<TextEditView tab={tab} />);
+    await waitFor(() => expect(cmView(second.container).state.doc.toString()).toContain('X第一行'));
+    fireEvent.click(screen.getByTitle(S.edit.undo));
+    expect(cmView(second.container).state.doc.toString()).toBe('第一行\n第二行');
+    expect(getEditDoc(SID)!.lines).toEqual(['第一行', '第二行']);
+    fireEvent.click(screen.getByTitle(S.edit.redo));
+    expect(getEditDoc(SID)!.lines).toEqual(['X第一行', '第二行']);
+    expect(mockOpenText).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['tab', 'window', 'others'] as const)(
+    'deferred close %s 同步阻断真实 CM 编辑及撤销',
+    async (kind) => {
+      const tab = editTab();
+      seedTab(tab);
+      let release: () => void = () => {};
+      vi.mocked(closeSession).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = () => resolve(null);
+          }),
+      );
+      const view = render(<TextEditView tab={tab} />);
+      await waitFor(() => expect(cmView(view.container).state.doc.length).toBeGreaterThan(0));
+      const cm = cmView(view.container);
+      const win = useShell.getState().windows[0];
+      let closing!: Promise<void>;
+      act(() => {
+        closing =
+          kind === 'tab'
+            ? useShell.getState().closeTab(tab.id)
+            : kind === 'window'
+              ? useShell.getState().closeWindow(win.id)
+              : useShell.getState().closeOthers(win.tabs.find((t) => t.kind === 'home')!.id);
+        // 同一 tick，React 尚未重渲染；仅传 closing prop 不足以保护此入口。
+        cm.dispatch({ changes: { from: 0, insert: 'lost' } });
+      });
+      expect(cm.state.doc.toString()).toBe('第一行\n第二行');
+      expect(getEditDoc(SID)!.lines).toEqual(['第一行', '第二行']);
+      expect(cmView(view.container)).toBe(cm);
+      expect(mockOpenText).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        release();
+        await closing;
+      });
+    },
+  );
   it('编辑后标记内容脏，并把左侧增量交给 text/edit', async () => {
     seedTab(editTab());
     const { container } = render(<TextEditView tab={editTab()} />);

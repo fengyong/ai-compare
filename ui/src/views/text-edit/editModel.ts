@@ -25,12 +25,15 @@
  * 时退回旧语义（不猜、不回传），行为与升级前一致。
  */
 
+import type { EditorState } from '@codemirror/state';
 import type { TextEditOp, TextEditResult } from '../../protocol/types';
 import { linesEqual, linesToEditText } from '../../lib/lineTable';
 
 /** 单窗格编辑文档（会话级缓存；标签切换不丢编辑，与 textModel 同构） */
 export interface EditDoc {
   sessionId: string;
+  /** CM 文档/选区/history 随会话缓存，重挂时仅替换视图扩展和回调。 */
+  editorState?: EditorState;
   /** 当前落盘目标（另存为后改指） */
   path: string;
   /** 显示名（basename；随另存为更新） */
@@ -115,9 +118,6 @@ export interface EditSyncIO {
   edit(edits: TextEditOp[], trailing: boolean | undefined): Promise<TextEditResult | null>;
 }
 
-/** 收敛最多尝试的轮数（每轮 = 一次增量 + 可选一次整侧重放） */
-const MAX_SYNC_ROUNDS = 4;
-
 /**
  * 把引擎会话内容收敛到 UI 真值（幂等；编辑/保存前调用）。
  *
@@ -168,38 +168,41 @@ export async function convergeDocInLock(doc: EditDoc, io: EditSyncIO): Promise<S
 
 async function runSync(doc: EditDoc, io: EditSyncIO): Promise<SyncOutcome> {
   doc.diverged = false;
-  for (let round = 0; round < MAX_SYNC_ROUNDS; round++) {
+  for (;;) {
     const linesInSync = linesEqual(doc.engineSnapshot, doc.lines);
     // 旧引擎不回报 EOF 标记（null）→ 不参与收敛判定，也不回传（不改口径）
     const trailingInSync = doc.trailingEol === null || doc.engineTrailingEol === doc.trailingEol;
     if (linesInSync && trailingInSync) return 'ok';
-    const span = linesInSync ? null : computeLineEdit(doc.engineSnapshot, doc.lines);
+    // 每次 RPC 固定发送快照：await 期间的新输入不属于这次应答，不能用当前
+    // doc.lines 冒充引擎已确认内容（行数相同时旧实现会静默吞掉新输入）。
+    const targetLines = [...doc.lines];
+    const targetTrailing = doc.trailingEol;
+    const span = linesInSync ? null : computeLineEdit(doc.engineSnapshot, targetLines);
     // 只有 EOF 标记变化时 edits 可以为空（引擎明确支持该用法）
-    const trailing = trailingInSync ? undefined : (doc.trailingEol ?? undefined);
+    const trailing = trailingInSync ? undefined : (targetTrailing ?? undefined);
     // io.edit 的真实错误（断连/区间非法）向上抛：调用方必须看见，不得当成"已同步"
     const res = await io.edit(span ? [editOpFor(span)] : [], trailing);
     if (res === null) return 'unsupported';
     doc.rev = res.rev;
-    if (res.leftLineCount === doc.lines.length) {
-      doc.engineSnapshot = [...doc.lines];
-      doc.engineTrailingEol = doc.trailingEol;
-      return 'ok';
+    if (res.leftLineCount === targetLines.length) {
+      doc.engineSnapshot = targetLines;
+      doc.engineTrailingEol = targetTrailing;
+    } else {
+      // 行数不符：整侧重放**同一份发送快照**一次（在途新输入继续留给下一轮）。
+      const res2 = await io.edit([replayOpFor(targetLines)], trailing);
+      if (res2 === null) return 'unsupported';
+      doc.rev = res2.rev;
+      if (res2.leftLineCount === targetLines.length) {
+        doc.engineSnapshot = targetLines;
+        doc.engineTrailingEol = targetTrailing;
+      }
     }
-    // 行数不符：整侧重放一次（把引擎行表直接改写为 UI 内容）
-    const res2 = await io.edit([replayOpFor(doc.lines)], trailing);
-    if (res2 === null) return 'unsupported';
-    doc.rev = res2.rev;
-    if (res2.leftLineCount === doc.lines.length) {
-      doc.engineSnapshot = [...doc.lines];
-      doc.engineTrailingEol = doc.trailingEol;
-      return 'ok';
+    // 仅真正的引擎分叉才失败；成功应答期间的连续输入不是分叉，继续下一轮。
+    if (!linesEqual(doc.engineSnapshot, targetLines) || doc.engineTrailingEol !== targetTrailing) {
+      doc.diverged = true;
+      return 'mismatch';
     }
-    // 重放后仍不符：内容口径不一致，停止并标记（保存将被阻止）
-    doc.diverged = true;
-    return 'mismatch';
   }
-  doc.diverged = true;
-  return 'mismatch';
 }
 
 /**

@@ -66,8 +66,11 @@ impl<'a> QuickTest<'a> {
         lname: &str,
         rname: &str,
     ) -> QuickOutcome {
-        // 1. 大小：不同 = 确定性判异（内容必然不同，无需读内容）
-        if ls.size != rs.size {
+        // 规则内容比较允许字节长度不同（如 CRLF/LF）。Never 仍是纯元数据比较。
+        let rules_content = self.criteria.content_method
+            == ai_protocol::ContentCompareMethod::RulesBased
+            && self.criteria.content_compare != ai_protocol::ContentCompareMode::Never;
+        if ls.size != rs.size && !rules_content {
             return QuickOutcome::Diff(QuickDiffReason::Size);
         }
         // 2. 文件名大小写（FR-DIR-010 比较文件名大小写）
@@ -90,6 +93,9 @@ impl<'a> QuickTest<'a> {
                     return QuickOutcome::Diff(QuickDiffReason::UnixMeta);
                 }
             }
+        }
+        if rules_content && ls.size != rs.size {
+            return QuickOutcome::NeedContent;
         }
         // 5. mtime：秒容差 / DST / 时区
         if Self::mtimes_match(ls.mtime_ms, rs.mtime_ms, self.criteria) {
@@ -331,6 +337,35 @@ mod tests {
             ),
             QuickOutcome::Same
         );
+    }
+
+    #[test]
+    fn rules_based_checks_case_attributes_and_unix_meta_before_content() {
+        let mut c = crit(0, ContentCompareMode::Auto);
+        c.content_method = ai_protocol::ContentCompareMethod::RulesBased;
+        c.compare_case = true;
+        c.compare_attributes = true;
+        c.unix_meta = true;
+        let t = QuickTest::new(&c);
+        let l = stat(10, 0, 0, Some(0o100644));
+        let mut r = stat(12, 0, 0, Some(0o100644));
+        assert_eq!(
+            t.verdict(&l, &r, "Readme.TXT", "readme.txt"),
+            QuickOutcome::Diff(QuickDiffReason::Case)
+        );
+        r.dos_attrs = 1;
+        assert_eq!(
+            t.verdict(&l, &r, "a", "a"),
+            QuickOutcome::Diff(QuickDiffReason::Attributes)
+        );
+        r.dos_attrs = 0;
+        r.unix_mode = Some(0o100600);
+        assert_eq!(
+            t.verdict(&l, &r, "a", "a"),
+            QuickOutcome::Diff(QuickDiffReason::UnixMeta)
+        );
+        r.unix_mode = Some(0o100644);
+        assert_eq!(t.verdict(&l, &r, "a", "a"), QuickOutcome::NeedContent);
     }
 
     #[test]

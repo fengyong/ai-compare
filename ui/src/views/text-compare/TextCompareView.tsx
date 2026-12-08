@@ -7,6 +7,8 @@ import {
   filterDir,
   getEngineCapabilities,
   isSessionTracked,
+  newSessionId,
+  untrackSession,
   openText,
   requestInlineDiff,
   saveText,
@@ -64,10 +66,9 @@ import {
   patchesFromLineReplacement,
   type SidePatch,
 } from './editPatch';
-import { flushEdits } from './editSync';
+import { flushEdits, queueEditSyncOp } from './editSync';
 import { textEditParams } from '../../protocol/editParams';
 import {
-  emptyUndoState,
   popRedo,
   popUndo,
   pushUndo,
@@ -139,6 +140,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   const [viewport, setViewport] = useState<{ topRow: number; bottomRow: number } | null>(null);
   const [showDiffList, setShowDiffList] = useState(false);
   const [editing, setEditing] = useState(true);
+  const closing = useShell((st) => st.findTab(tab.id)?.tab.closing ?? tab.closing);
   const [syntaxOn, setSyntaxOn] = useState(true);
   const [contextRows, setContextRows] = useState(3);
   const [findOpen, setFindOpen] = useState(false);
@@ -189,6 +191,12 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   const rafRef = useRef<number | null>(null);
   const editingRef = useRef(true);
   editingRef.current = editing;
+  const canEdit = useCallback(() => {
+    const current = useShell.getState().findTab(tab.id)?.tab;
+    return (
+      !!current && !current.closing && editingRef.current && !modelRef.current?.encodingChanging
+    );
+  }, [tab.id]);
   const syntaxOnRef = useRef(true);
   syntaxOnRef.current = syntaxOn;
   const contextRowsRef = useRef(3);
@@ -368,7 +376,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
             ? currentSectionIdRef.current
             : null,
         langExtension: ext,
-        editable: editingRef.current,
+        editable: canEdit(),
         bookmarks: bookmarksRef.current,
       });
       hL?.setContent(buildInput('left'));
@@ -384,7 +392,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       }
       setUiVersion((v) => v + 1);
     },
-    [computeDerived, computeInlineMarks, computeFind, syncCurrentSection],
+    [canEdit, computeDerived, computeInlineMarks, computeFind, syncCurrentSection],
   );
 
   /**
@@ -438,12 +446,16 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           ? currentSectionIdRef.current
           : null,
       langExtension: langExtRef.current,
-      editable: editingRef.current,
+      editable: canEdit(),
       bookmarks: bookmarksRef.current,
     });
     paneL.current?.setContent(buildInput('left'));
     paneR.current?.setContent(buildInput('right'));
-  }, [computeFind]);
+  }, [canEdit, computeFind]);
+
+  useEffect(() => {
+    refreshDecorations();
+  }, [closing, editing, refreshDecorations]);
 
   // ---- 客户端重 diff（降级路径：旧引擎无 text/edit 能力位，或行表分叉兜底）----
   const rediffModel = useCallback((model: TextSessionModel): void => {
@@ -513,7 +525,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   const doSave = useCallback(
     async (requests: SaveRequest[]): Promise<void> => {
       const model = modelRef.current;
-      if (!model || requests.length === 0) {
+      if (!model || !canEdit() || requests.length === 0) {
         setSaveNotice(S.text.saveNothing);
         return;
       }
@@ -554,7 +566,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         setSaving(false);
       }
     },
-    [tab.id],
+    [canEdit, tab.id],
   );
 
   const doSaveAs = useCallback(
@@ -703,7 +715,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   const onUserEdit = useCallback(
     (side: 'left' | 'right', rows: AlignedRow[], docBefore: string[], docAfter: string[]) => {
       const model = modelRef.current;
-      if (!model || !editingRef.current) return;
+      if (!model || !canEdit()) return;
       const sideLines = side === 'left' ? model.leftLines : model.rightLines;
       const res = patchSideFromDocEdit(rows, docBefore, docAfter, side, sideLines);
       if (!res) return;
@@ -715,7 +727,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       applySideContent(model, side, res.newLines);
       void rediffAndRender(model, opsFromPatches(side, res.patches));
     },
-    [applySideContent, rediffAndRender],
+    [canEdit, applySideContent, rediffAndRender],
   );
 
   // ---- 会话级撤销 / 重做（UNDO-001）----
@@ -732,21 +744,21 @@ export function TextCompareView({ tab }: { tab: Tab }) {
 
   const doUndo = useCallback(() => {
     const model = modelRef.current;
-    if (!model) return;
+    if (!model || !canEdit()) return;
     const popped = popUndo(model.undo);
     if (!popped) return;
     model.undo = popped.state;
     void rediffAndRender(model, applyUndoEntry(popped.entry, undoPatches(popped.entry)));
-  }, [applyUndoEntry, rediffAndRender]);
+  }, [canEdit, applyUndoEntry, rediffAndRender]);
 
   const doRedo = useCallback(() => {
     const model = modelRef.current;
-    if (!model) return;
+    if (!model || !canEdit()) return;
     const popped = popRedo(model.undo);
     if (!popped) return;
     model.undo = popped.state;
     void rediffAndRender(model, applyUndoEntry(popped.entry, redoPatches(popped.entry)));
-  }, [applyUndoEntry, rediffAndRender]);
+  }, [canEdit, applyUndoEntry, rediffAndRender]);
 
   // ---- 滚动同步（镜像 + 视口上报 + 当前差异段同步高亮）----
   const onPaneScroll = useCallback(
@@ -925,7 +937,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
 
   const onReplaceCurrent = useCallback(() => {
     const model = modelRef.current;
-    if (!model || !findInfo.compiled.ok) return;
+    if (!model || !canEdit() || !findInfo.compiled.ok) return;
     const match = findInfo.matches[findIdxRef.current];
     if (!match) return;
     const h = match.pane === 'left' ? paneL.current : paneR.current;
@@ -952,11 +964,11 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     view.dispatch({
       changes: { from: line.from + match.from, to: line.from + match.to, insert: rep },
     });
-  }, [findInfo]);
+  }, [canEdit, findInfo]);
 
   const onReplaceAll = useCallback(() => {
     const model = modelRef.current;
-    if (!model || !findInfo.compiled.ok) return;
+    if (!model || !canEdit() || !findInfo.compiled.ok) return;
     const q = findStateRef.current;
     const panes: Array<'left' | 'right'> = q.side === 'both' ? ['left', 'right'] : [q.side];
     let changed = false;
@@ -975,7 +987,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       }
     }
     if (changed) void rediffAndRender(model, ops);
-  }, [findInfo, applySideContent, rediffAndRender]);
+  }, [canEdit, findInfo, applySideContent, rediffAndRender]);
 
   const onSelectAllMatchedLines = useCallback(() => {
     const derived = derivedRef.current;
@@ -1006,58 +1018,75 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   const onEncodingChange = useCallback(
     async (enc: EncodingId) => {
       const model = modelRef.current;
-      if (!model || enc === model.encoding) return;
+      if (!model || !canEdit() || enc === model.encoding) return;
       if (isTextModified(model) && !window.confirm(S.text.encodingDiscardConfirm)) return;
-      const prevEnc = model.encoding;
+      // 暂存到独立句柄，加载成功前不破坏旧引擎/模型/undo；失败无需猜测如何回滚。
+      model.encodingChanging = true;
+      refreshDecorations();
+      const version = { ...model.editSync.version };
+      const sessionId = newSessionId('text');
       const rules = effectiveRulesFor(model.leftPath, model.rightPath);
-      const reopen = (encoding: string | undefined) =>
-        openText({
-          sessionId: model.sessionId,
-          left: model.leftPath,
-          right: model.rightPath,
-          rules,
-          encoding,
-        });
+      let adopted = false;
       try {
-        await closeSession({ sessionId: model.sessionId });
-        let reopened;
-        try {
-          reopened = await reopen(encodingParam(enc));
-        } catch (err) {
-          // 选错编码（413）时会话已关：按原编码恢复，否则视图停在无会话态
-          await reopen(encodingParam(prevEnc)).catch(() => undefined);
-          throw err;
-        }
-        const loaded = await loadTextSession(reopened, model.leftPath, model.rightPath);
-        model.encoding = enc;
-        model.detectedEncoding = loaded.encodings;
-        model.leftLines = loaded.leftLines;
-        model.rightLines = loaded.rightLines;
-        model.sections = loaded.sections;
-        model.summary = loaded.summary;
-        model.undo = emptyUndoState();
-        model.modifiedSides = { left: false, right: false };
-        putTextSession(model);
-        // 崩溃重放必须用切换后的编码，否则恢复出来的会话解码口径漂移
-        trackSession(model.sessionId, 'text', {
+        await queueEditSyncOp(model.editSync, async () => undefined);
+        const reopened = await openText({
+          sessionId,
           left: model.leftPath,
           right: model.rightPath,
           rules,
           encoding: encodingParam(enc),
         });
-        useShell.getState().markContentDirty(tab.id, model.modifiedSides);
-        collapsedRef.current = defaultCollapsedKeys(
-          buildAlignedDocs(model.sections, model.leftLines, model.rightLines).left.rows,
-          contextRowsRef.current,
-        );
+        const loaded = await loadTextSession(reopened, model.leftPath, model.rightPath);
+        const current = useShell.getState().findTab(tab.id)?.tab;
+        if (
+          !mountedRef.current ||
+          current?.closing ||
+          current?.text?.sessionId !== model.sessionId ||
+          model.editSync.version.left !== version.left ||
+          model.editSync.version.right !== version.right
+        )
+          return;
+        const next = newTextSessionModel({
+          sessionId,
+          leftPath: model.leftPath,
+          rightPath: model.rightPath,
+          leftName: model.leftName,
+          rightName: model.rightName,
+          leftLines: loaded.leftLines,
+          rightLines: loaded.rightLines,
+          sections: loaded.sections,
+          summary: loaded.summary,
+          detectedEncoding: loaded.encodings,
+        });
+        next.encoding = enc;
+        next.dmpCleanup = model.dmpCleanup;
+        next.contextRows = model.contextRows;
+        next.detailsOpen = model.detailsOpen;
+        next.detailsMode = model.detailsMode;
+        putTextSession(next);
+        trackSession(sessionId, 'text', {
+          left: model.leftPath,
+          right: model.rightPath,
+          rules,
+          encoding: encodingParam(enc),
+        });
+        adopted = true;
+        deleteTextSession(model.sessionId);
+        untrackSession(model.sessionId);
+        useShell.getState().rebindSession(model.sessionId, sessionId);
+        useShell.getState().markContentDirty(tab.id, next.modifiedSides);
         syncCurrentSection(null);
         setNavIndex(-1);
-        await rebuildAndRender(model);
+        void closeSession({ sessionId: model.sessionId }).catch(() => undefined);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        useShell.getState().setNotice(err instanceof Error ? err.message : String(err));
+      } finally {
+        model.encodingChanging = false;
+        if (!adopted) void closeSession({ sessionId }).catch(() => undefined);
+        if (mountedRef.current) refreshDecorations();
       }
     },
-    [rebuildAndRender, syncCurrentSection, tab.id],
+    [canEdit, refreshDecorations, syncCurrentSection, tab.id],
   );
 
   // ---- DMP 清理开关（inlineDiff RPC 参数映射）----
@@ -1099,7 +1128,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     (to: 'left' | 'right') => {
       const model = modelRef.current;
       const derived = derivedRef.current;
-      if (!model || !derived) return;
+      if (!model || !derived || !canEdit()) return;
       const from = to === 'left' ? 'right' : 'left';
       const row = derived.rows[detailsCursor.row];
       const section = derived.diffSections.find((s) => s.id === row?.sectionId);
@@ -1127,7 +1156,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       setDetailsCursor((prev) => ({ ...prev, side: to, row: detailsCursor.row, col: 0 }));
       void rediffAndRender(model, opsFromPatches(to, patches));
     },
-    [applySideContent, detailsCursor.row, rediffAndRender],
+    [canEdit, applySideContent, detailsCursor.row, rediffAndRender],
   );
 
   // ---- 壳级命令总线注册（换行/书签命令与快捷键统一入口）----
@@ -1545,6 +1574,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           head={`${S.text.paneLeft} · ${text.left.name}`}
           initial={EMPTY_INPUT}
           hooks={{
+            canEdit,
             onUndo: doUndo,
             onRedo: doRedo,
             onUserEdit,
@@ -1559,6 +1589,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           head={`${S.text.paneRight} · ${text.right.name}`}
           initial={EMPTY_INPUT}
           hooks={{
+            canEdit,
             onUndo: doUndo,
             onRedo: doRedo,
             onUserEdit,

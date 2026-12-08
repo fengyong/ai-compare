@@ -275,6 +275,11 @@ type Merge3Tab = Tab & {
 
 export function Merge3View({ tab }: { tab: Merge3Tab }) {
   const { sessionId, base, left, right } = tab.merge3;
+  const closing = useShell((st) => st.findTab(tab.id)?.tab.closing);
+  const canEdit = useCallback(() => {
+    const current = useShell.getState().findTab(tab.id)?.tab;
+    return !!current && !current.closing;
+  }, [tab.id]);
   const [opened, setOpened] = useState<MergeOpenResult | null>(null);
   const [chunks, setChunks] = useState<MergeChunkDto[]>([]);
   const [output, setOutput] = useState<MergeOutputResult | null>(null);
@@ -288,6 +293,7 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
   const { mode, markerStyle, backup } = session.options;
   const [, renderOptions] = useReducer((n: number) => n + 1, 0);
   const changeOutputOptions = (patch: Partial<MergeSaveOptions>) => {
+    if (!canEdit()) return;
     updateMergeOptions(sessionId, patch);
     useShell
       .getState()
@@ -351,7 +357,7 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
   /** decide 批量提交（幂等）：提交后重拉块清单与输出 */
   const applyDecisions = useCallback(
     async (decisions: MergeDecisionDto[]) => {
-      if (decisions.length === 0) return;
+      if (!canEdit() || decisions.length === 0) return;
       setBusy(true);
       // 请求开始即保护；视图卸载不清缓存，失败也不得取消关闭守卫。
       useShell.getState().markContentDirty(tab.id, { left: true, right: false });
@@ -367,7 +373,7 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
         setBusy(false);
       }
     },
-    [sessionId, tab.id, loadSections, refreshOutput],
+    [canEdit, sessionId, tab.id, loadSections, refreshOutput],
   );
 
   const decideAll = (action: MergeDecisionKind) => {
@@ -393,6 +399,7 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
    */
   const doSaveOutput = useCallback(
     async (path: string) => {
+      if (!canEdit()) return;
       setBusy(true);
       try {
         await saveMergeOutputForTab(tab.id, useShell.getState, path);
@@ -401,7 +408,7 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
         setBusy(false);
       }
     },
-    [tab.id],
+    [canEdit, tab.id],
   );
 
   const saveOutput = () => {
@@ -452,10 +459,10 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
           />
           {showBase ? S.merge3.hideBase : S.merge3.showBase}
         </label>
-        <button disabled={busy} onClick={() => decideAll('left')}>
+        <button disabled={busy || closing} onClick={() => decideAll('left')}>
           {S.merge3.allTakeLeft}
         </button>
-        <button disabled={busy} onClick={() => decideAll('right')}>
+        <button disabled={busy || closing} onClick={() => decideAll('right')}>
           {S.merge3.allTakeRight}
         </button>
       </div>
@@ -514,7 +521,7 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
               {MERGE3_TAKE_ACTIONS.map((a) => (
                 <button
                   key={a}
-                  disabled={busy}
+                  disabled={busy || closing}
                   onClick={() =>
                     void applyDecisions([{ chunkId: c.id, action: a, text: undefined }])
                   }
@@ -523,7 +530,7 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
                 </button>
               ))}
               <button
-                disabled={busy}
+                disabled={busy || closing}
                 onClick={() => {
                   setManualId(c.id);
                   setManualText((c.outputLines ?? []).join('\n'));
@@ -537,10 +544,13 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
                 <textarea
                   value={manualText}
                   title={S.merge3.manualHint}
-                  onChange={(e) => setManualText(e.target.value)}
+                  readOnly={closing}
+                  onChange={(e) => {
+                    if (canEdit()) setManualText(e.target.value);
+                  }}
                 />
                 <button
-                  disabled={busy}
+                  disabled={busy || closing}
                   onClick={() =>
                     void applyDecisions([{ chunkId: c.id, action: 'manual', text: manualText }])
                   }
@@ -576,7 +586,7 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
             </select>
           )}
           <button onClick={() => void copyOutput()}>{S.merge3.copyOutput}</button>
-          <button disabled={busy} onClick={saveOutput}>
+          <button disabled={busy || closing} onClick={saveOutput}>
             {S.merge3.saveOutput}
           </button>
           <label>
@@ -587,7 +597,7 @@ export function Merge3View({ tab }: { tab: Merge3Tab }) {
             />
             {S.merge3.backup}
           </label>
-          <button disabled={busy} onClick={() => void refreshOutput()}>
+          <button disabled={busy || closing} onClick={() => void refreshOutput()}>
             {S.merge3.refresh}
           </button>
         </div>

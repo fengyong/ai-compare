@@ -286,6 +286,31 @@ describe('text-edit/editModel 引擎收敛', () => {
     expect(doc.engineSnapshot).toEqual(['a']); // 快照不前进：内容仍是引擎里那份
   });
 
+  it('应答期间继续输入（行数不变）：只确认发送快照并继续收敛到新内容', async () => {
+    const eng = fakeEngine(['a']);
+    const doc = docOf(['a']);
+    doc.lines = ['A'];
+    let release: () => void = () => {};
+    const apply = eng.edit.getMockImplementation()!;
+    eng.edit.mockImplementationOnce(async (edits, trailing) => {
+      const result = await apply(edits, trailing);
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return result;
+    });
+    const pending = syncDocToEngine(doc, { edit: eng.edit });
+    await vi.waitFor(() => expect(eng.edit).toHaveBeenCalledTimes(1));
+    doc.lines = ['B']; // 首次 text/edit 在途时继续输入，行数仍为 1
+    expect(eng.table).toEqual(['A']);
+    release();
+    expect(await pending).toBe('ok');
+    expect(doc.engineSnapshot).toEqual(['B']);
+    expect(eng.table).toEqual(['B']); // 引擎确实应用 A 后，下一轮必须应用 B
+    expect(eng.edit).toHaveBeenCalledTimes(2);
+    expect(docNeedsSync(doc)).toBe(false);
+  });
+
   it('并发同步串行化：同一文档不会把同一区间应用两次', async () => {
     const eng = fakeEngine(['a']);
     const doc = docOf(['a']);

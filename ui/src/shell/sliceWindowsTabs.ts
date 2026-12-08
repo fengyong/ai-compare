@@ -10,9 +10,11 @@ import {
 import { parentRescanParams } from '../views/text-compare/parentWriteback';
 import { deleteEditDoc } from '../views/text-edit/editModel';
 import { deleteMergeSession } from '../views/merge3/mergeSave';
-import { deleteTextSession } from '../views/text-compare/textModel';
+import { deleteFolderMergeSession } from '../views/folder-merge/mergeSession';
+import { deleteTextSession, getTextSession, isTextModified } from '../views/text-compare/textModel';
 import { basename, joinPath } from '../lib/env';
 import { S } from '../strings';
+import { useShell } from './store';
 import { closeGuardKind, firstPendingGuard, guardOf } from './closeGuard';
 import { resolveViewKind } from './settings/formatsModel';
 import { effectiveFormatsFromSettings } from './settings/formatsRuntime';
@@ -106,8 +108,10 @@ export const createWindowsSlice: StateCreator<ShellStore, [], [], WindowsSlice> 
       return;
     }
     set({ pendingClose: null });
+    const closingIds = new Set(win.tabs.filter((t) => t.kind !== 'home').map((t) => t.id));
+    markTabsClosing(closingIds);
     for (const t of [...win.tabs]) {
-      if (t.kind !== 'home') await get().closeTab(t.id);
+      if (t.kind !== 'home') await cleanupTabEngines(t);
     }
     set((st) => {
       let windows = st.windows.filter((w) => w.id !== windowId);
@@ -131,6 +135,9 @@ export const createWindowsSlice: StateCreator<ShellStore, [], [], WindowsSlice> 
 // ------------------------------------------------------------------
 
 let tabSeq = 1;
+/** 同一标签的差异跳转代次：迟到的 openText 不得覆盖更新的一次跳转。 */
+const diffNavGenerations = new Map<string, number>();
+let diffNavSeq = 0;
 export const nextTabId = (kind: string): string => `tab-${kind}-${tabSeq++}`;
 
 export function makeWindow(id: string, withHomeTab: boolean): WindowState {
@@ -138,6 +145,17 @@ export function makeWindow(id: string, withHomeTab: boolean): WindowState {
   return withHomeTab
     ? { id, title: home.title, tabs: [home], activeTabId: home.id }
     : { id, title: '', tabs: [], activeTabId: '' };
+}
+
+/** 在任何 await 之前同步封锁关闭中的标签（视图据此立即切只读）。 */
+function markTabsClosing(ids: ReadonlySet<string>): void {
+  if (ids.size === 0) return;
+  useShell.setState((st) => ({
+    windows: st.windows.map((w) => ({
+      ...w,
+      tabs: w.tabs.map((t) => (ids.has(t.id) ? { ...t, closing: true } : t)),
+    })),
+  }));
 }
 
 export function titleOf(tabId: string | undefined, tabs: Tab[]): string {
@@ -556,10 +574,13 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
    * 那时再算就丢了位置。
    */
   async navigateDiffFile(tabId, dir, copyTo) {
+    const generation = ++diffNavSeq;
+    diffNavGenerations.set(tabId, generation);
     const st = get();
     const found = st.findTab(tabId);
     const text = found?.tab.text;
-    if (!found || !text || !text.parentTabId || !text.parentFolderSessionId) return;
+    if (!found || found.tab.closing || !text || !text.parentTabId || !text.parentFolderSessionId)
+      return;
     const parentSessionId = text.parentFolderSessionId;
     const parent = st.findTab(text.parentTabId)?.tab.folder;
     if (!parent) return;
@@ -625,6 +646,29 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
       });
     } catch (err) {
       st.setNotice(`${S.folder.openFail}: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+    // openText 在途期间旧视图仍可能输入：替换前重查当前标签、会话与脏状态。
+    const latest = get().findTab(tabId);
+    if (
+      diffNavGenerations.get(tabId) !== generation ||
+      !latest ||
+      latest.tab.closing ||
+      latest.tab.text?.sessionId !== text.sessionId
+    ) {
+      // 只回收本次新建且未被标签采用的句柄，不能误关较新导航已采用的会话。
+      if (!get().windows.some((w) => w.tabs.some((t) => tabSessionId(t) === sessionId))) {
+        void engine.closeSession({ sessionId }).catch(() => undefined);
+      }
+      return;
+    }
+    const oldModel = getTextSession(text.sessionId);
+    if (
+      closeGuardKind(latest.tab) ||
+      (oldModel && (isTextModified(oldModel) || oldModel.encodingChanging))
+    ) {
+      void engine.closeSession({ sessionId }).catch(() => undefined);
+      st.setNotice(S.text.navDirty);
       return;
     }
     // 旧会话按关闭标签的同一套清理（句柄注销 + 模型缓存释放 + 幂等 close）
@@ -694,12 +738,13 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
   /** 关闭（未落盘编辑或命名会话有未保存修改时转 closeGuard；引擎会话幂等清理） */
   async closeTab(tabId) {
     const found = get().findTab(tabId);
-    if (!found || found.tab.kind === 'home') return;
+    if (!found || found.tab.kind === 'home' || found.tab.closing) return;
     const pending = guardOf(found.tab);
     if (pending) {
       set({ closeGuard: pending });
       return;
     }
+    markTabsClosing(new Set([tabId]));
     await cleanupTabEngines(found.tab);
     set((st) => ({
       windows: st.windows.map((w) => {
@@ -731,13 +776,17 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
       return;
     }
     set({ pendingClose: null });
+    const closingIds = new Set(
+      win.tabs.filter((t) => t.kind !== 'home' && t.id !== tabId && !t.pinned).map((t) => t.id),
+    );
+    markTabsClosing(closingIds);
     for (const t of win.tabs) {
       if (t.kind !== 'home' && t.id !== tabId && !t.pinned) await cleanupTabEngines(t);
     }
     set((st) => ({
       windows: st.windows.map((w) => {
         if (w.id !== found.windowId) return w;
-        const tabs = w.tabs.filter((t) => t.kind === 'home' || t.id === tabId || t.pinned);
+        const tabs = w.tabs.filter((t) => !closingIds.has(t.id));
         return { ...w, tabs, activeTabId: tabId, title: found.tab.title };
       }),
     }));
@@ -833,11 +882,13 @@ function rebindTabSession(tab: Tab, oldSessionId: string, newSessionId: string):
 
 /** 关闭标签的引擎侧清理（session/close 幂等 + 目录缓存释放 + 崩溃恢复登记注销） */
 export async function cleanupTabEngines(tab: Tab): Promise<void> {
+  diffNavGenerations.delete(tab.id);
   const sessionId = tabSessionId(tab);
   if (!sessionId) return;
   engine.untrackSession(sessionId);
   // 先封住在途 merge 回调，避免显式丢弃后又提交排队中的决策/保存。
   if (tab.merge3?.sessionId) deleteMergeSession(tab.merge3.sessionId);
+  if (tab.merge?.sessionId) deleteFolderMergeSession(tab.merge.sessionId);
   try {
     await engine.closeSession({ sessionId });
   } catch (err) {

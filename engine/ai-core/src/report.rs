@@ -1161,6 +1161,8 @@ fn render_context_patch(
     opts: &ReportOptions,
 ) -> String {
     let mut out = String::new();
+    let last_left = snap.left_lines.len().saturating_sub(1);
+    let last_right = snap.right_lines.len().saturating_sub(1);
     out.push_str(&format!("*** {}\n", snap.left_label));
     out.push_str(&format!("--- {}\n", snap.right_label));
     for (hs, he) in select_hunks(script, opts.context_lines) {
@@ -1234,6 +1236,9 @@ fn render_context_patch(
                 }
                 PatchEntry::Right(_) => {}
             }
+            if matches!(e, PatchEntry::SameLeft(..) | PatchEntry::Left(_)) {
+                patch_no_newline_marker(&mut out, snap, e, last_left, last_right);
+            }
         }
         let rhead = if rc == 0 {
             format!("{rb},0")
@@ -1258,6 +1263,9 @@ fn render_context_patch(
                     out.push_str(&format!("{} {}\n", marks[k], snap.right_lines[*i as usize]))
                 }
                 PatchEntry::Left(_) => {}
+            }
+            if matches!(e, PatchEntry::SameLeft(..) | PatchEntry::Right(_)) {
+                patch_no_newline_marker(&mut out, snap, e, last_left, last_right);
             }
         }
     }
@@ -2711,7 +2719,9 @@ impl ReportRenderer for InterleavedRenderer {
             }
             // Insert 只走右侧行；Delete 只走左侧行（上循环已覆盖）
             if sec.kind == SectionKind::Insert {
-                // 已在上循环输出（左为空）；无操作
+                for t in lines_of(s, crate::options::DiffSide::Right, sec) {
+                    out.push_str(&format!("+ {t}\n"));
+                }
             }
         }
         Ok(out)
@@ -3055,6 +3065,38 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(render_report(&snap, &opts).unwrap(), "");
+    }
+
+    #[test]
+    fn interleaved_report_includes_inserted_lines() {
+        let opts = ReportOptions {
+            layout: ReportLayout::Interleaved,
+            ..Default::default()
+        };
+        for (a, b, expected) in [
+            ("a\nc\n", "a\nb\nc\n", "+ b\n"),
+            ("a\n", "b\na\n", "+ b\n"),
+            ("a\n", "a\nb\n", "+ b\n"),
+            ("", "b\n", "+ b\n"),
+        ] {
+            let out = render_report(&ReportSnapshot::Text(text_snap(a, b)), &opts).unwrap();
+            assert!(out.contains(expected), "a={a:?} b={b:?}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn context_patch_preserves_missing_final_newlines() {
+        let a = LineTable::from_text("a\nb");
+        let b = LineTable::from_text("a\nB");
+        let diff = diff_text(&a, &b, &TextDiffOptions::default()).unwrap();
+        let snap = TextSnapshot::from_tables("a.txt", "b.txt", &a, &b, diff.sections);
+        let opts = ReportOptions {
+            layout: ReportLayout::Patch,
+            patch_style: PatchStyle::Context,
+            ..Default::default()
+        };
+        let out = render_report(&ReportSnapshot::Text(snap), &opts).unwrap();
+        assert_eq!(out.matches(NO_NEWLINE_MARKER).count(), 2, "{out}");
     }
 
     #[test]

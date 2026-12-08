@@ -421,7 +421,25 @@ impl OtherFilter {
         vfs: &dyn ai_vfs::VfsProvider,
         path: &ai_vfs::VfsPath,
         stat: &ai_vfs::StatInfo,
-    ) -> bool {
+    ) -> Result<bool, ai_vfs::VfsError> {
+        if !self.allows_metadata(path, stat) {
+            return Ok(false);
+        }
+        let s = &self.spec;
+        if s.contains.is_some() || s.not_contains.is_some() {
+            // 通过 range 接口限量读取，读取失败必须由会话保留为 Unknown。
+            let bytes = vfs.read_range(path, 0, CONTENT_SCAN_LIMIT).await?;
+            let has = |needle: &str| contains_bytes(&bytes, needle.as_bytes());
+            if s.contains.as_deref().is_some_and(|needle| !has(needle))
+                || s.not_contains.as_deref().is_some_and(has)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn allows_metadata(&self, path: &ai_vfs::VfsPath, stat: &ai_vfs::StatInfo) -> bool {
         let s = &self.spec;
         // 受保护 OS 文件（默认 true）：Windows 页面文件等 + Unix 近似（root 专属无读权）
         if s.exclude_protected_os_files.unwrap_or(true) {
@@ -481,23 +499,6 @@ impl OtherFilter {
             let t = unix_type_of(stat);
             if letters.chars().any(|c| c.eq_ignore_ascii_case(&t)) {
                 return false;
-            }
-        }
-        // 内容包含/不包含（按需读取前 1MB）
-        if s.contains.is_some() || s.not_contains.is_some() {
-            // 读取失败按"不包含"处理（不因 IO 中断扫描）
-            let bytes = vfs.read_file_bytes(path).await.unwrap_or_default();
-            let bytes = &bytes[..bytes.len().min(CONTENT_SCAN_LIMIT)];
-            let has = |needle: &str| contains_bytes(bytes, needle.as_bytes());
-            if let Some(needle) = &s.contains {
-                if !has(needle) {
-                    return false;
-                }
-            }
-            if let Some(needle) = &s.not_contains {
-                if has(needle) {
-                    return false;
-                }
             }
         }
         true
@@ -768,36 +769,36 @@ mod tests {
             max_size: Some(1000),
             ..Default::default()
         });
-        assert!(of.allows(&fs, &p, &st).await);
+        assert!(of.allows(&fs, &p, &st).await.unwrap());
         let of = OtherFilter::from_spec(OtherFilterSpec {
             max_size: Some(5),
             ..Default::default()
         });
-        assert!(!of.allows(&fs, &p, &st).await);
+        assert!(!of.allows(&fs, &p, &st).await.unwrap());
 
         // 内容条件
         let of = OtherFilter::from_spec(OtherFilterSpec {
             contains: Some("needle".into()),
             ..Default::default()
         });
-        assert!(of.allows(&fs, &p, &st).await);
+        assert!(of.allows(&fs, &p, &st).await.unwrap());
         let of = OtherFilter::from_spec(OtherFilterSpec {
             not_contains: Some("needle".into()),
             ..Default::default()
         });
-        assert!(!of.allows(&fs, &p, &st).await);
+        assert!(!of.allows(&fs, &p, &st).await.unwrap());
 
         // Unix 类型
         let of = OtherFilter::from_spec(OtherFilterSpec {
             unix_types_include: Some("r".into()),
             ..Default::default()
         });
-        assert!(of.allows(&fs, &p, &st).await);
+        assert!(of.allows(&fs, &p, &st).await.unwrap());
         let of = OtherFilter::from_spec(OtherFilterSpec {
             unix_types_exclude: Some("r".into()),
             ..Default::default()
         });
-        assert!(!of.allows(&fs, &p, &st).await);
+        assert!(!of.allows(&fs, &p, &st).await.unwrap());
 
         // DOS 属性（readonly 位）
         let ro = StatInfo {
@@ -808,12 +809,12 @@ mod tests {
             attrs_include: Some("r".into()),
             ..Default::default()
         });
-        assert!(of.allows(&fs, &p, &ro).await);
+        assert!(of.allows(&fs, &p, &ro).await.unwrap());
         let of = OtherFilter::from_spec(OtherFilterSpec {
             attrs_exclude: Some("r".into()),
             ..Default::default()
         });
-        assert!(!of.allows(&fs, &p, &ro).await);
+        assert!(!of.allows(&fs, &p, &ro).await.unwrap());
         assert_eq!(EntryKind::File, EntryKind::File);
     }
 }

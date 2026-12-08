@@ -315,3 +315,118 @@ describe('D2 崩溃恢复：会话句柄重绑', () => {
     expect(tabSessionId(activeTab())).toBe('text-new-9');
   });
 });
+
+describe('命名会话保存竞态', () => {
+  beforeEach(() => {
+    resetShellForTest();
+    vi.restoreAllMocks();
+  });
+
+  it('resolveSaveAs await swapSides：首次保存旧规格、保留新规格脏并可二次保存', async () => {
+    useShell.getState().openFolderTab('/old/L', '/old/R');
+    const tab = useShell.getState().windows[0].tabs.find((t) => t.kind === 'folder')!;
+    let release: () => void = () => {};
+    const node = {
+      id: 'saved-as',
+      name: '另存',
+      kind: 'folder-compare',
+      locked: false,
+      specs: { left: '/old/L', right: '/old/R' },
+    };
+    const save = vi
+      .spyOn(sessionService, 'saveSession')
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = () => resolve(node as never);
+          }),
+      )
+      .mockResolvedValue(node as never);
+    vi.spyOn(sessionService, 'recordOpened').mockResolvedValue(undefined);
+    useShell.getState().saveAsForTab(tab.id);
+    const pending = useShell.getState().resolveSaveAs('另存');
+    useShell.getState().swapSides(tab.id);
+    release();
+    await pending;
+    expect(useShell.getState().findTab(tab.id)!.tab.dirty).toBe(true);
+    await useShell.getState().saveSessionForTab(tab.id);
+    expect(save.mock.calls.map(([p]) => p.specs)).toEqual([
+      { left: '/old/L', right: '/old/R' },
+      { left: '/old/R', right: '/old/L' },
+    ]);
+    expect(useShell.getState().findTab(tab.id)!.tab.dirty).toBe(false);
+  });
+
+  it('close guard 保存期间 swapSides：旧保存回执不能无条件清脏并关闭', async () => {
+    useShell.getState().openFolderTab('/L', '/R', {
+      sessionLink: { sessionId: 'named', name: '命名', kind: 'folder-compare', locked: false },
+    });
+    const tab = useShell.getState().windows[0].tabs.find((t) => t.kind === 'folder')!;
+    useShell.getState().markDirty(tab.id, true);
+    await useShell.getState().closeTab(tab.id);
+    let release: () => void = () => {};
+    vi.spyOn(sessionService, 'saveSession').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve({ id: 'named', name: '命名' } as never);
+        }),
+    );
+    const pending = useShell.getState().resolveCloseGuard('save');
+    useShell.getState().swapSides(tab.id);
+    release();
+    await pending;
+    expect(useShell.getState().findTab(tab.id)?.tab.dirty).toBe(true);
+    expect(closeSession).not.toHaveBeenCalled();
+  });
+
+  it('saveSession await 期间 swapSides：旧应答不清新规格脏标记，第二次保存新规格', async () => {
+    useShell.getState().openFolderTab('/old/L', '/old/R');
+    const tab = useShell.getState().windows[0].tabs.find((t) => t.kind === 'folder')!;
+    useShell.setState((st) => ({
+      windows: st.windows.map((w) => ({
+        ...w,
+        tabs: w.tabs.map((t) =>
+          t.id === tab.id
+            ? {
+                ...t,
+                dirty: true,
+                sessionLink: {
+                  sessionId: 'named-1',
+                  name: '命名',
+                  kind: 'folder-compare' as const,
+                  locked: false,
+                },
+              }
+            : t,
+        ),
+      })),
+    }));
+    const savedSpecs: unknown[] = [];
+    let release: () => void = () => {};
+    const save = vi.spyOn(sessionService, 'saveSession').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = () =>
+            resolve({
+              id: 'named-1',
+              name: '命名',
+            } as Awaited<ReturnType<typeof sessionService.saveSession>>);
+        }),
+    );
+    const pending = useShell.getState().saveSessionForTab(tab.id);
+    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    savedSpecs.push(save.mock.calls[0][0].specs);
+    useShell.getState().swapSides(tab.id);
+    release();
+    await pending;
+    expect(useShell.getState().findTab(tab.id)!.tab.dirty).toBe(true);
+    save.mockResolvedValueOnce({ id: 'named-1', name: '命名' } as never);
+    await useShell.getState().saveSessionForTab(tab.id);
+    savedSpecs.push(save.mock.calls[1][0].specs);
+    expect(savedSpecs).toEqual([
+      { left: '/old/L', right: '/old/R' },
+      { left: '/old/R', right: '/old/L' },
+    ]);
+    expect(useShell.getState().findTab(tab.id)!.tab.dirty).toBe(false);
+  });
+});

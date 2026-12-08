@@ -85,19 +85,29 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
         get().setNotice(`${S.session.lockedSaveDenied}「${tab.sessionLink.name}」`);
         return;
       }
+      const savedSessionId = tab.sessionLink.sessionId;
+      const savedSpecs = specsOfTab(tab);
+      const savedSpecsKey = JSON.stringify(savedSpecs);
       await sessionService.saveSession(
         {
           kind: tab.sessionLink.kind,
           name: tab.sessionLink.name,
-          specs: specsOfTab(tab),
+          specs: savedSpecs,
           overrides: sessionService.getSession(tab.sessionLink.sessionId)?.overrides,
         },
         tab.sessionLink.sessionId,
       );
+      // 只确认保存前那一份规格：await 期间 swapSides/改路径后，旧应答不能清新脏。
       set((st) => ({
         windows: st.windows.map((w) => ({
           ...w,
-          tabs: w.tabs.map((t) => (t.id === tabId ? { ...t, dirty: false } : t)),
+          tabs: w.tabs.map((t) =>
+            t.id === tabId &&
+            t.sessionLink?.sessionId === savedSessionId &&
+            JSON.stringify(specsOfTab(t)) === savedSpecsKey
+              ? { ...t, dirty: false }
+              : t,
+          ),
         })),
       }));
       get().setNotice(`${S.session.savedPrefix}「${tab.sessionLink.name}」`);
@@ -125,12 +135,18 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
     }
     const tab = found.tab;
     const kind = sessionKindOfTab(tab.kind);
-    const node = await sessionService.saveSession({ kind, name: trimmed, specs: specsOfTab(tab) });
+    const savedSpecs = specsOfTab(tab);
+    const savedSpecsKey = JSON.stringify(savedSpecs);
+    const node = await sessionService.saveSession({ kind, name: trimmed, specs: savedSpecs });
     const link = { sessionId: node.id, name: node.name, kind: node.kind, locked: node.locked };
     set((st) => ({
       windows: st.windows.map((w) => ({
         ...w,
-        tabs: w.tabs.map((t) => (t.id === tab.id ? { ...t, sessionLink: link, dirty: false } : t)),
+        tabs: w.tabs.map((t) =>
+          t.id === tab.id && t.sessionLink === tab.sessionLink
+            ? { ...t, sessionLink: link, dirty: JSON.stringify(specsOfTab(t)) !== savedSpecsKey }
+            : t,
+        ),
       })),
       saveAsPrompt: null,
     }));
@@ -210,7 +226,7 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
       windows: st.windows.map((w) => ({
         ...w,
         tabs: w.tabs.map((t) => {
-          if (t.id !== tabId || !t.folder) return t;
+          if (t.id !== tabId || !t.folder || t.closing) return t;
           const title = `${t.folder.right.split(/[\\/]/).pop()} ⇄ ${t.folder.left.split(/[\\/]/).pop()}`;
           return {
             ...t,
@@ -259,6 +275,12 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
       } else {
         // 保存失败（如锁定被拒）时按丢弃语义继续关闭：锁定会话本就不保存状态
         await get().saveSessionForTab(tabId);
+        const latest = get().findTab(tabId)?.tab;
+        if (latest && closeGuardKind(latest)) {
+          set({ closeGuard: null, pendingClose: null });
+          get().setNotice(S.edit.saveStillDirty);
+          return;
+        }
       }
     }
     set({ closeGuard: null });
@@ -283,6 +305,7 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
 
   async saveContentForTab(tabId) {
     const tab = get().findTab(tabId)?.tab;
+    if (tab?.closing) return false;
     if (tab?.kind === 'merge3' && tab.merge3) {
       // 交接给路径/覆盖对话框，避免旧守卫仍能重复点击「保存/丢弃」。
       // pendingClose 保留，只有真正保存成功且无新修改才由原流程续跑。
@@ -316,6 +339,7 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
       get().setNotice(S.text.rediffResyncFailed);
       return false;
     }
+    if (model.encodingChanging) return false;
     const out = await saveTextSession(model, saveRequestsFor(dirty), { save: engine.saveText });
     get().markContentDirty(tabId, model.modifiedSides);
     if (out.unsupported) {

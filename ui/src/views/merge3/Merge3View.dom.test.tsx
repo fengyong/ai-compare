@@ -106,6 +106,28 @@ afterEach(() => {
 });
 
 describe('merge3 output close protection through actual view and shell', () => {
+  it('close cleanup 在途时采用命令和输出选项不再产生编辑', async () => {
+    await mountView();
+    let release: () => void = () => {};
+    vi.mocked(engine.closeSession).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(null);
+        }),
+    );
+    const closing = useShell.getState().closeTab(tab.id);
+    fireEvent.click(screen.getByRole('button', { name: S.merge3.takeLeft }));
+    fireEvent.change(screen.getByDisplayValue(S.merge3.outputPlain), {
+      target: { value: 'marker' },
+    });
+    expect(engine.merge3Decide).not.toHaveBeenCalled();
+    expect(useShell.getState().findTab(tab.id)!.tab.contentDirty?.left ?? false).toBe(false);
+    await act(async () => {
+      release();
+      await closing;
+    });
+  });
+
   it('untouched output closes without a content guard', async () => {
     await mountView();
     await act(() => useShell.getState().closeTab(tab.id));

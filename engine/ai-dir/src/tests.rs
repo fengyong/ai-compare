@@ -236,6 +236,127 @@ async fn depth_controls_recursion_and_rows_deterministic() {
 }
 
 #[tokio::test]
+async fn file_dir_conflict_is_diff_at_child_and_root_and_never_expands() {
+    for reverse in [false, true] {
+        let (ld, mut left) = make_tree(&[("a", b"FILE")]).await;
+        let (rd, mut right) = make_tree(&[("a/child.txt", b"CHILD")]).await;
+        if reverse {
+            std::mem::swap(&mut left, &mut right);
+        }
+        let res = scan(
+            &LocalFs::new(),
+            &left,
+            &right,
+            &DirScanOptions {
+                depth: None,
+                criteria: criteria(60, ContentCompareMode::Always),
+                ..Default::default()
+            },
+            &ByNameAligner,
+            &CancelFlag::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.arena.len(), 2, "类型冲突不得展开: {:?}", res.arena);
+        assert_eq!(res.arena[0].status, DirEntryStatus::DirDiff);
+        assert_eq!(res.arena[1].status, DirEntryStatus::DirDiff);
+        assert!(!res.arena[1].expanded);
+        let rows = rows_from_arena(&res.arena);
+        assert_eq!(rows[0].status, DirEntryStatus::DirDiff);
+        let plan = crate::plan_operations(
+            &rows,
+            Some(ai_protocol::SyncPreset::MirrorLeftToRight),
+            None,
+            None,
+        );
+        assert_eq!(plan.len(), 1, "冲突必须出现在同步计划中: {plan:?}");
+        assert_eq!(plan[0].path, "a");
+        drop((ld, rd));
+    }
+}
+
+#[tokio::test]
+async fn nonexact_alignment_uses_real_right_name_and_checks_both_names() {
+    use crate::align::{AlignKeyOptions, CaseFoldAligner, PatternAlignRule, PatternAligner};
+    let (ld, left) = make_tree(&[("a.gif", b"same")]).await;
+    let (rd, right) = make_tree(&[("a.png", b"same")]).await;
+    let aligner = PatternAligner {
+        rules: vec![PatternAlignRule {
+            left_mask: "*.gif".into(),
+            right_mask: "*.png".into(),
+            limit_to_dir: None,
+            case_insensitive: false,
+        }],
+        key_options: AlignKeyOptions::default(),
+    };
+    let res = scan(
+        &LocalFs::new(),
+        &left,
+        &right,
+        &DirScanOptions {
+            depth: None,
+            criteria: criteria(0, ContentCompareMode::Always),
+            ..Default::default()
+        },
+        &aligner,
+        &CancelFlag::new(),
+    )
+    .await
+    .unwrap();
+    let rows = rows_from_arena(&res.arena);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, DirEntryStatus::Same);
+    assert_eq!(rows[0].left_path.as_deref(), Some("a.gif"));
+    assert_eq!(rows[0].right_path.as_deref(), Some("a.png"));
+
+    let (ld2, left2) = make_tree(&[("Readme.TXT", b"same")]).await;
+    let (rd2, right2) = make_tree(&[("readme.txt", b"same")]).await;
+    let aligner = CaseFoldAligner {
+        options: AlignKeyOptions {
+            case_insensitive: true,
+            ..Default::default()
+        },
+    };
+    let res = scan(
+        &LocalFs::new(),
+        &left2,
+        &right2,
+        &DirScanOptions {
+            depth: None,
+            criteria: criteria(0, ContentCompareMode::Always),
+            ..Default::default()
+        },
+        &aligner,
+        &CancelFlag::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows_from_arena(&res.arena)[0].status,
+        DirEntryStatus::ContentDiff
+    );
+    drop((ld, rd, ld2, rd2));
+}
+
+#[tokio::test]
+async fn rules_based_eol_only_size_difference_is_same_in_directory_scan() {
+    let (ld, left) = make_tree(&[("a.txt", b"a\r\nb\r\n")]).await;
+    let (rd, right) = make_tree(&[("a.txt", b"a\nb\n")]).await;
+    let res = scan_tops(
+        &left,
+        &right,
+        CompareCriteria {
+            content_compare: ContentCompareMode::Always,
+            content_method: ai_protocol::ContentCompareMethod::RulesBased,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(rows_from_arena(&res.arena)[0].status, DirEntryStatus::Same);
+    drop((ld, rd));
+}
+
+#[tokio::test]
 async fn root_missing_is_error() {
     let (ld, left) = make_tree(&[]).await;
     let missing = left.join("does-not-exist");

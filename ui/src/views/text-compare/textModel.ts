@@ -27,6 +27,8 @@ export interface TextSessionModel {
   /** 编辑/保存队列与模型同寿命，非活动标签也能等待同步结果。 */
   editSync: EditSyncState;
   encoding: EncodingId;
+  /** 编码重载期间封锁输入；切标签重挂也沿用此锁。 */
+  encodingChanging?: boolean;
   /** 引擎回传的生效编码（R3-15）；null = 未知（复用已存在会话时无 open 应答） */
   detectedEncoding: { left: string | null; right: string | null };
   /** 逐侧未落盘编辑标记（R3-04：保存按侧清除；父目录刷新与关闭守卫据此判定） */
