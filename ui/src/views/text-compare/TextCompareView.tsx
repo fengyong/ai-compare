@@ -538,7 +538,18 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         const refs = st.findTab(tab.id)?.tab.text;
         for (const e of out.saved) {
           const ref = e.side === 'left' ? refs?.left : refs?.right;
-          if (ref && ref.path !== e.path) st.retargetTextSide(tab.id, e.side, e.path);
+          if (ref) st.retargetTextSide(tab.id, e.side, e.path);
+        }
+        const current = st.findTab(tab.id)?.tab.text;
+        if (current) {
+          // 保存可能让空侧成为真实文件；崩溃重放也必须使用最新路径与空侧状态。
+          trackSession(current.sessionId, 'text', {
+            left: current.left.path,
+            right: current.right.path,
+            emptySide: current.emptySide,
+            rules: effectiveRulesFor(current.left.path, current.right.path),
+            ...(model.encoding === 'auto' ? {} : { encoding: encodingParam(model.encoding) }),
+          });
         }
         if (out.unsupported) {
           setSaveNotice(S.text.saveUnsupported);
@@ -636,6 +647,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           sessionId: text.sessionId,
           left: text.left.path,
           right: text.right.path,
+          emptySide: text.emptySide,
           rules,
         })
           .then((opened) => loadTextSession(opened, text.left.path, text.right.path))
@@ -650,6 +662,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         trackSession(text.sessionId, 'text', {
           left: text.left.path,
           right: text.right.path,
+          emptySide: text.emptySide,
           rules,
         });
         const model = newTextSessionModel({
@@ -1026,6 +1039,8 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       const version = { ...model.editSync.version };
       const sessionId = newSessionId('text');
       const rules = effectiveRulesFor(model.leftPath, model.rightPath);
+      // 保存空侧后 store 会清除 emptySide；必须读最新标签而非渲染快照。
+      const emptySide = useShell.getState().findTab(tab.id)?.tab.text?.emptySide;
       let adopted = false;
       try {
         await queueEditSyncOp(model.editSync, async () => undefined);
@@ -1033,6 +1048,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           sessionId,
           left: model.leftPath,
           right: model.rightPath,
+          emptySide,
           rules,
           encoding: encodingParam(enc),
         });
@@ -1067,6 +1083,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         trackSession(sessionId, 'text', {
           left: model.leftPath,
           right: model.rightPath,
+          emptySide,
           rules,
           encoding: encodingParam(enc),
         });

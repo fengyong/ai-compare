@@ -201,7 +201,7 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
       id,
       kind: 'hex',
       title,
-      hex: { left, right, sessionId: engine.newSessionId('hex') },
+      hex: { left, right, sessionId: engine.newSessionId('hex'), emptySide: opts.emptySide },
       sessionLink: opts.sessionLink,
     };
     set((st) => {
@@ -230,7 +230,12 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
       id,
       kind: 'table',
       title,
-      table: { left, right, sessionId: engine.newSessionId('table') },
+      table: {
+        left,
+        right,
+        sessionId: engine.newSessionId('table'),
+        emptySide: opts.emptySide,
+      },
       sessionLink: opts.sessionLink,
     };
     set((st) => {
@@ -259,7 +264,12 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
       id,
       kind: 'picture',
       title,
-      picture: { left, right, sessionId: engine.newSessionId('picture') },
+      picture: {
+        left,
+        right,
+        sessionId: engine.newSessionId('picture'),
+        emptySide: opts.emptySide,
+      },
       sessionLink: opts.sessionLink,
     };
     set((st) => {
@@ -470,6 +480,7 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
         sessionId,
         left: leftPath,
         right: rightPath,
+        emptySide: opts.emptySide,
         rules: effectiveRulesFor(leftPath, rightPath),
       });
       const id = nextTabId('text');
@@ -481,6 +492,7 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
           sessionId,
           left: { path: leftPath, name: basename(leftPath) },
           right: { path: rightPath, name: basename(rightPath) },
+          emptySide: opts.emptySide,
         },
         sessionLink: opts.sessionLink,
       };
@@ -511,21 +523,24 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
     const found = get().findTab(parentTabId);
     const folder = found?.tab.folder;
     if (!found || !folder) return;
-    const leftRel = row.leftPath;
-    const rightRel = row.rightPath;
+    // 孤立项按 BC 语义与空侧比较：缺侧沿用存在侧的相对路径，并显式传递
+    // emptySide；两侧路径仍保留真实对应位置，便于后续保存回写。
+    const leftRel = row.leftPath || row.rightPath;
+    const rightRel = row.rightPath || row.leftPath;
     if (!leftRel || !rightRel) {
       get().setNotice(S.text.unsupportedView);
       return;
     }
     const left = joinPath(folder.left, leftRel);
     const right = joinPath(folder.right, rightRel);
+    const emptySide = !row.leftPath ? 'left' : !row.rightPath ? 'right' : undefined;
     const kind = resolveViewKind(effectiveFormatsFromSettings(), row.name);
     if (kind === 'external') {
       get().setNotice(S.text.externalView);
       return;
     }
     if (kind !== 'text') {
-      const opts: OpenTabOpts = { windowId: found.windowId };
+      const opts: OpenTabOpts = { windowId: found.windowId, emptySide };
       if (kind === 'table') get().openTableTab(left, right, opts);
       else if (kind === 'hex') get().openHexTab(left, right, opts);
       else get().openPictureTab(left, right, opts);
@@ -538,6 +553,7 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
         sessionId,
         left,
         right,
+        emptySide,
         rules: effectiveRulesFor(left, right),
       });
       const id = nextTabId('text');
@@ -549,6 +565,7 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
           sessionId,
           left: { path: left, name: baseName(leftRel) },
           right: { path: right, name: baseName(rightRel) },
+          emptySide,
           parentTabId,
           parentFolderSessionId: folder.sessionId,
         },
@@ -716,7 +733,12 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
       windows: st.windows.map((w) => {
         const tabs = w.tabs.map((t) => {
           if (t.id !== tabId || !t.text) return t;
-          const text = { ...t.text, [side]: { path, name: basename(path) } };
+          const text = {
+            ...t.text,
+            [side]: { path, name: basename(path) },
+            // 空侧一旦保存已成为真实文件，后续重开必须读取落盘内容。
+            emptySide: t.text.emptySide === side ? undefined : t.text.emptySide,
+          };
           return { ...t, text, title: `${basename(text.left.path)}（${S.tab.textTitleSuffix}）` };
         });
         return { ...w, tabs, title: titleOf(w.activeTabId, tabs) };

@@ -219,9 +219,44 @@ describe('openChild（FR-DIR-070 双击自动选型）', () => {
     expect(useShell.getState().notice).toBe(S.text.externalView);
   });
 
-  it('缺一侧路径：提示且不开标签', async () => {
+  it('左孤立文本：右侧沿用存在侧相对路径，以空侧打开子会话', async () => {
+    await useShell.getState().openChild(
+      'p1',
+      row('only.c', {
+        right: undefined,
+        rightPath: undefined,
+        status: 'leftOnly',
+      }),
+    );
+
+    expect(engine.openText).toHaveBeenCalledWith(
+      expect.objectContaining({ left: '/L/only.c', right: '/R/only.c' }),
+    );
+    expect(lastTab().text).toMatchObject({
+      left: { path: '/L/only.c' },
+      right: { path: '/R/only.c' },
+      parentTabId: 'p1',
+    });
+  });
+
+  it('右孤立表格：左侧沿用存在侧相对路径，以空侧打开子会话', async () => {
+    await useShell.getState().openChild(
+      'p1',
+      row('only.csv', {
+        left: undefined,
+        leftPath: undefined,
+        status: 'rightOnly',
+      }),
+    );
+
+    expect(lastTab().table).toMatchObject({ left: '/L/only.csv', right: '/R/only.csv' });
+  });
+
+  it('两侧都缺路径：无法确定对应位置，提示且不开标签', async () => {
     const before = tabCount();
-    await useShell.getState().openChild('p1', row('a.csv', { rightPath: undefined }));
+    await useShell
+      .getState()
+      .openChild('p1', row('a.csv', { leftPath: undefined, rightPath: undefined }));
     expect(tabCount()).toBe(before);
     expect(useShell.getState().notice).toBe(S.text.unsupportedView);
   });

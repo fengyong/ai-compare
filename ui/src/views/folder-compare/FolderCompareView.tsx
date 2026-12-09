@@ -1360,10 +1360,6 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
       toggleDir(row);
       return;
     }
-    if (row.status === 'leftOnly' || row.status === 'rightOnly') {
-      setNotice(S.folder.orphanHint);
-      return;
-    }
     void openChild(tab.id, row);
   }
 }

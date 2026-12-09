@@ -1,5 +1,5 @@
 import type { SessionKind } from '../session/model';
-import type { DirRow } from '../protocol/types';
+import type { DiffSide, DirRow } from '../protocol/types';
 import type { CloseGuardKind, PendingClose } from './closeGuard';
 
 /**
@@ -37,6 +37,8 @@ export interface PictureTabData {
   left: string;
   right: string;
   sessionId: string;
+  /** 孤立项子会话的空侧；普通图片比较缺省 */
+  emptySide?: DiffSide;
 }
 
 /** P14：表格比较标签数据 */
@@ -44,6 +46,8 @@ export interface TableTabData {
   left: string;
   right: string;
   sessionId: string;
+  /** 孤立项子会话的空侧；普通表格比较缺省 */
+  emptySide?: DiffSide;
 }
 
 /** P14：十六进制比较标签数据 */
@@ -51,6 +55,8 @@ export interface HexTabData {
   left: string;
   right: string;
   sessionId: string;
+  /** 孤立项子会话的空侧；普通十六进制比较缺省 */
+  emptySide?: DiffSide;
 }
 
 /** P7：三向文本合并标签数据（base=公共祖先/中间，left/right 两侧 + 输出） */
@@ -106,6 +112,8 @@ export interface TextTabData {
   sessionId: string;
   left: FileRef;
   right: FileRef;
+  /** 孤立项子会话的空侧；普通文本比较缺省 */
+  emptySide?: DiffSide;
   /** 父目录标签（子会话保存后回传父目录行，FR-SES-004 / R3-17） */
   parentTabId?: string;
   parentFolderSessionId?: string;
@@ -233,6 +241,8 @@ export interface OpenTabOpts {
   windowId?: string;
   sessionLink?: SessionLink;
   activate?: boolean;
+  /** 目录孤立项子会话的空侧，随标签保存并参与后续重连重放 */
+  emptySide?: DiffSide;
 }
 
 export interface SessionSlice {

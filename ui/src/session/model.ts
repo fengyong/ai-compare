@@ -11,6 +11,8 @@
  * 会话文件只存覆盖项（overrides），不存全量——见 scopes.ts。
  */
 
+import type { DiffSide } from '../protocol/types';
+
 /** 会话类型（P4 六类 + P8 文件夹合并 + P7 文本合并 UI）：主页大按钮口径 */
 export type SessionKind =
   | 'folder-compare'
@@ -76,6 +78,8 @@ export interface SessionSpecs {
   right: string;
   /** 三路会话（folder-merge/text-merge）的公共祖先；两路会话不写该字段 */
   base?: string;
+  /** 目录孤立项子会话的空侧；普通文件比较不写该字段 */
+  emptySide?: DiffSide;
 }
 
 /** 会话实例状态（退出时自动保存的那部分；锁定会话跳过写入，FR-SES-001） */
@@ -209,6 +213,7 @@ function normalizeSpecs(raw: unknown): SessionSpecs {
     right: typeof r.right === 'string' ? r.right : '',
   };
   if (typeof r.base === 'string' && r.base !== '') specs.base = r.base;
+  if (r.emptySide === 'left' || r.emptySide === 'right') specs.emptySide = r.emptySide;
   return specs;
 }
 

@@ -105,6 +105,7 @@ export function TableCompareView({
       sessionId: tab.table.sessionId,
       left: tab.table.left,
       right: tab.table.right,
+      emptySide: tab.table.emptySide,
       options: null,
     })
       .then((opened) => {
@@ -112,6 +113,7 @@ export function TableCompareView({
         trackSession(tab.table.sessionId, 'table', {
           left: tab.table.left,
           right: tab.table.right,
+          emptySide: tab.table.emptySide,
           options: null,
         });
         setColumns(opened.columns);

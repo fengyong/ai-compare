@@ -3,6 +3,7 @@ import { RpcClient, RpcError } from '../protocol/client';
 import type {
   DirCompareContentParams,
   DirCompareContentResult,
+  DiffSide,
   DirDelta,
   DirExecuteParams,
   DirExecuteResult,
@@ -462,6 +463,8 @@ export async function openHex(params: {
   sessionId: string;
   left: string;
   right: string;
+  /** 目录孤立项子会话的显式空侧；缺省保持普通缺失文件报错 */
+  emptySide?: DiffSide;
   options?: { chunkSize?: number; alignMode?: string } | null;
 }): Promise<{
   sessionId: string;
@@ -491,6 +494,8 @@ export async function openTable(params: {
   sessionId: string;
   left: string;
   right: string;
+  /** 目录孤立项子会话的显式空侧；缺省保持普通缺失文件报错 */
+  emptySide?: DiffSide;
   options?: {
     delimiter?: string;
     hasHeader?: boolean;
@@ -543,6 +548,8 @@ export async function openPicture(params: {
   sessionId: string;
   left: string;
   right: string;
+  /** 目录孤立项子会话的显式空侧；缺省保持普通缺失文件报错 */
+  emptySide?: DiffSide;
   options?: { tolerance?: number; block?: number } | null;
 }): Promise<{
   sessionId: string;

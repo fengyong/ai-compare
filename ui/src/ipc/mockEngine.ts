@@ -1,6 +1,7 @@
 import type {
   ContentCompareMethod,
   ContentCompareResult,
+  DiffSide,
   DiffSummary,
   DirCompareContentParams,
   DirCompareContentResult,
@@ -210,15 +211,16 @@ export class MockEngine {
       seed: number;
       columns: Array<{ name: string; ty: string; left: number | null; right: number | null }>;
       rowCount?: number;
+      emptySide?: DiffSide;
     }
   >();
   private readonly hexSessions = new Map<
     string,
-    { seed: number; leftSize: number; rightSize: number }
+    { seed: number; leftSize: number; rightSize: number; emptySide?: DiffSide }
   >();
   private readonly pictureSessions = new Map<
     string,
-    { seed: number; width: number; height: number }
+    { seed: number; width: number; height: number; emptySide?: DiffSide }
   >();
   /** P7：三向文本合并会话（块模板 + 显式决策表 + rev） */
   private readonly merge3Sessions = new Map<string, MockMerge3Session>();
@@ -1039,6 +1041,7 @@ export class MockEngine {
     const openParams = JSON.stringify({
       left: p.left ?? null,
       right: p.right ?? null,
+      emptySide: p.emptySide ?? null,
       encoding: p.encoding ?? null,
       rules: p.rules ?? null,
       options: p.options ?? null,
@@ -1083,6 +1086,11 @@ export class MockEngine {
             rightSpec !== null ? (clipboardStore.getText(rightSpec) ?? '') : '',
           )
         : genTextPair(seed);
+    if (p.emptySide === 'left') gen.leftLines = [];
+    if (p.emptySide === 'right') gen.rightLines = [];
+    if (p.emptySide) {
+      gen.sections = toSections(diffLinesOps(gen.leftLines, gen.rightLines));
+    }
     const effective = single
       ? { leftLines: gen.leftLines, rightLines: [] as string[], sections: [] as Section[] }
       : gen;
@@ -1113,7 +1121,13 @@ export class MockEngine {
       leftEncoding: encoding,
       rightEncoding: single ? '' : encoding,
       leftTrailingEol: effective.leftLines.length > 0,
-      rightTrailingEol: single || effective.rightLines.length === 0 ? null : true,
+      rightTrailingEol: single
+        ? null
+        : p.emptySide === 'right'
+          ? false
+          : effective.rightLines.length === 0
+            ? null
+            : true,
     };
   }
 
@@ -1345,7 +1359,12 @@ export class MockEngine {
     const seed = (p.left ?? '').length + (p.right ?? '').length;
     const w = 512 + (seed % 3) * 128;
     const h = 384 + (seed % 2) * 64;
-    this.pictureSessions.set(p.sessionId, { seed, width: w, height: h });
+    this.pictureSessions.set(p.sessionId, {
+      seed,
+      width: w,
+      height: h,
+      emptySide: p.emptySide,
+    });
     const block = p.options?.block ?? 32;
     const tolerance = p.options?.tolerance ?? 8;
     const bx = Math.ceil(w / block);
@@ -1356,11 +1375,13 @@ export class MockEngine {
     for (let iy = 0; iy < by; iy++) {
       for (let ix = 0; ix < bx; ix++) {
         rnd = (rnd * 1103515245 + 12345) % 2147483648;
-        if (rnd % 10 < 2) {
-          const ratio = 0.1 + (rnd % 100) / 250; // 0.1~0.5
-          const cnt = Math.round(ratio * block * block);
+        if (p.emptySide || rnd % 10 < 2) {
+          const ratio = p.emptySide ? 1 : 0.1 + (rnd % 100) / 250; // 空侧全差异
+          const bw = Math.min(block, w - ix * block);
+          const bh = Math.min(block, h - iy * block);
+          const cnt = Math.round(ratio * bw * bh);
           diffPixels += cnt;
-          blocks.push({ x: ix * block, y: iy * block, w: block, h: block, diffRatio: ratio });
+          blocks.push({ x: ix * block, y: iy * block, w: bw, h: bh, diffRatio: ratio });
         }
       }
     }
@@ -1369,10 +1390,10 @@ export class MockEngine {
       sessionId: p.sessionId,
       width: w,
       height: h,
-      leftWidth: w,
-      leftHeight: h,
-      rightWidth: w,
-      rightHeight: h,
+      leftWidth: p.emptySide === 'left' ? 0 : w,
+      leftHeight: p.emptySide === 'left' ? 0 : h,
+      rightWidth: p.emptySide === 'right' ? 0 : w,
+      rightHeight: p.emptySide === 'right' ? 0 : h,
       diffPixels,
       totalPixels: total,
       similarityPct: Math.round((1 - diffPixels / total) * 10000) / 100,
@@ -1405,29 +1426,57 @@ export class MockEngine {
     }
     const seed = (p.left ?? '').length + (p.right ?? '').length;
     const columns = [
-      { name: 'ID', ty: 'number', left: 0, right: 0 },
-      { name: '名称', ty: 'text', left: 1, right: 1 },
-      { name: '数量', ty: 'number', left: 2, right: 2 },
+      {
+        name: 'ID',
+        ty: 'number',
+        left: p.emptySide === 'left' ? null : 0,
+        right: p.emptySide === 'right' ? null : 0,
+      },
+      {
+        name: '名称',
+        ty: 'text',
+        left: p.emptySide === 'left' ? null : 1,
+        right: p.emptySide === 'right' ? null : 1,
+      },
+      {
+        name: '数量',
+        ty: 'number',
+        left: p.emptySide === 'left' ? null : 2,
+        right: p.emptySide === 'right' ? null : 2,
+      },
     ];
-    this.tableSessions.set(p.sessionId, { seed, columns });
-    void columns;
-    const rowCount = 40 + (seed % 5) * 8;
-    this.tableSessions.set(p.sessionId, { seed, columns, rowCount });
-    const leftRowCount = rowCount;
-    const rightRowCount = rowCount + (seed % 3);
+    const baseRowCount = 40 + (seed % 5) * 8;
+    const leftRowCount = p.emptySide === 'left' ? 0 : baseRowCount;
+    const rightRowCount = p.emptySide === 'right' ? 0 : baseRowCount + (seed % 3);
+    const rowCount = p.emptySide ? Math.max(leftRowCount, rightRowCount) : baseRowCount;
+    this.tableSessions.set(p.sessionId, {
+      seed,
+      columns,
+      rowCount,
+      emptySide: p.emptySide,
+    });
+    const summary = p.emptySide
+      ? {
+          sameRows: 0,
+          changedRows: 0,
+          addedRows: p.emptySide === 'left' ? rowCount : 0,
+          removedRows: p.emptySide === 'right' ? rowCount : 0,
+          unimportantRows: 0,
+        }
+      : {
+          sameRows: Math.floor(rowCount * 0.6),
+          changedRows: Math.floor(rowCount * 0.15),
+          addedRows: Math.floor(rowCount * 0.1),
+          removedRows: Math.floor(rowCount * 0.1),
+          unimportantRows: Math.floor(rowCount * 0.05),
+        };
     return {
       sessionId: p.sessionId,
       rowCount,
       leftRowCount,
       rightRowCount,
       columns: this.tableOpenColumns(p.sessionId),
-      summary: {
-        sameRows: Math.floor(rowCount * 0.6),
-        changedRows: Math.floor(rowCount * 0.15),
-        addedRows: Math.floor(rowCount * 0.1),
-        removedRows: Math.floor(rowCount * 0.1),
-        unimportantRows: Math.floor(rowCount * 0.05),
-      },
+      summary,
     };
   }
 
@@ -1480,6 +1529,27 @@ export class MockEngine {
       const name = `项目-${i + 1}`;
       const qtyL = String(10 + ((rnd >> 3) % 90));
       const qtyR = String(10 + ((rnd >> 5) % 90));
+      if (meta.emptySide) {
+        const kind = meta.emptySide === 'left' ? 'added' : 'removed';
+        const status = meta.emptySide === 'left' ? 'rightOnly' : 'leftOnly';
+        const missingLeft = meta.emptySide === 'left';
+        rows.push({
+          kind,
+          left: missingLeft ? null : i,
+          right: missingLeft ? i : null,
+          important: true,
+          cells: [
+            { left: missingLeft ? null : id, right: missingLeft ? id : null, status },
+            { left: missingLeft ? null : name, right: missingLeft ? name : null, status },
+            {
+              left: missingLeft ? null : qtyL,
+              right: missingLeft ? qtyR : null,
+              status,
+            },
+          ],
+        });
+        continue;
+      }
       const important = bucket >= 6;
       rows.push({
         kind,
@@ -1529,15 +1599,23 @@ export class MockEngine {
       throw new RpcErr(CODE.SESSION_EXISTS, `会话已存在: ${p.sessionId}`);
     }
     const seed = (p.left ?? '').length + (p.right ?? '').length;
-    const leftSize = 256 + (seed % 4) * 64;
-    const rightSize = leftSize + 16;
-    this.hexSessions.set(p.sessionId, { seed, leftSize, rightSize });
+    const baseSize = 256 + (seed % 4) * 64;
+    const leftSize = p.emptySide === 'left' ? 0 : baseSize;
+    const rightSize = p.emptySide === 'right' ? 0 : baseSize + 16;
+    this.hexSessions.set(p.sessionId, { seed, leftSize, rightSize, emptySide: p.emptySide });
     return {
       sessionId: p.sessionId,
       leftSize,
       rightSize,
-      blockCount: 2,
-      summary: { sameBytes: leftSize - 8, changedBytes: 4, insertedBytes: 0, deletedBytes: 0 },
+      blockCount: p.emptySide ? 1 : 2,
+      summary: p.emptySide
+        ? {
+            sameBytes: 0,
+            changedBytes: 0,
+            insertedBytes: p.emptySide === 'left' ? rightSize : 0,
+            deletedBytes: p.emptySide === 'right' ? leftSize : 0,
+          }
+        : { sameBytes: leftSize - 8, changedBytes: 4, insertedBytes: 0, deletedBytes: 0 },
     };
   }
 
@@ -1566,7 +1644,8 @@ export class MockEngine {
         const changed = b % 16 === 8 && addr + k >= meta.leftSize - 8 ? false : b % 16 === 8;
         hexParts.push(b.toString(16).padStart(2, '0'));
         ascii += b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : '.';
-        status += changed ? 'x' : '=';
+        status +=
+          meta.emptySide === 'left' ? '+' : meta.emptySide === 'right' ? '-' : changed ? 'x' : '=';
       }
       lines.push({ addr, hex: hexParts.join(' '), ascii, status });
     }

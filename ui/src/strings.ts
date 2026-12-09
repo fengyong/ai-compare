@@ -418,7 +418,6 @@ export const S = {
     unknown: '未知',
     openFail: '打开失败',
     dirNotSupported: '目录/压缩包行不支持文本子会话（压缩包展开属 P12）',
-    orphanHint: '孤立项（另一侧不存在），无法打开子会话',
     stats: {
       same: '相同',
       contentDiff: '内容不同',

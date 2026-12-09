@@ -250,6 +250,7 @@ export function HexCompareView({
       sessionId: tab.hex.sessionId,
       left: tab.hex.left,
       right: tab.hex.right,
+      emptySide: tab.hex.emptySide,
       options: null,
     })
       .then((r) => {
@@ -257,6 +258,7 @@ export function HexCompareView({
           trackSession(tab.hex.sessionId, 'hex', {
             left: tab.hex.left,
             right: tab.hex.right,
+            emptySide: tab.hex.emptySide,
             options: null,
           });
           setSummary(r.summary);

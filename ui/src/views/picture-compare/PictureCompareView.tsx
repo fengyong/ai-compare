@@ -141,11 +141,13 @@ export function PictureCompareView({ tab }: { tab: PictureTab }) {
           sessionId: tab.picture.sessionId,
           left: tab.picture.left,
           right: tab.picture.right,
+          emptySide: tab.picture.emptySide,
           options: { tolerance, block: 32 },
         });
         trackSession(tab.picture.sessionId, 'picture', {
           left: tab.picture.left,
           right: tab.picture.right,
+          emptySide: tab.picture.emptySide,
           options: { tolerance, block: 32 },
         });
         if (!disposed && seq === requestSeqRef.current) setData(r);
@@ -380,7 +382,7 @@ export function PictureCompareView({ tab }: { tab: PictureTab }) {
       >
         <div className="aic-picture-pane">
           <div className="aic-picture-pane-head">{S.picture.paneLeft}</div>
-          {isDemo ? (
+          {tab.picture.emptySide === 'left' ? null : isDemo ? (
             <canvas
               ref={leftCanvasRef}
               className="aic-picture-layer"
@@ -397,7 +399,7 @@ export function PictureCompareView({ tab }: { tab: PictureTab }) {
         </div>
         <div className="aic-picture-pane">
           <div className="aic-picture-pane-head">{S.picture.paneRight}</div>
-          {isDemo ? (
+          {tab.picture.emptySide === 'right' ? null : isDemo ? (
             <canvas
               ref={rightCanvasRef}
               className="aic-picture-layer"

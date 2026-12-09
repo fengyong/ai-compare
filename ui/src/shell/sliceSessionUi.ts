@@ -34,7 +34,7 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
       );
     }
     const link = { sessionId: node.id, name: node.name, kind: node.kind, locked: node.locked };
-    const { left, right } = node.specs;
+    const { left, right, emptySide } = node.specs;
     // 三路会话的 base：旧会话文件只存了 left/right 两位，缺 base 时以 left 兼作
     const base = node.specs.base ?? left;
     switch (node.kind) {
@@ -42,7 +42,7 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
         get().openFolderTab(left, right, { sessionLink: link });
         break;
       case 'text-compare':
-        await get().openTextTab(left, right, { sessionLink: link });
+        await get().openTextTab(left, right, { sessionLink: link, emptySide });
         break;
       case 'text-edit':
         // D2：单文件会话只有 left 位
@@ -52,13 +52,13 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
         get().openFolderSyncTab(left, right, { sessionLink: link });
         break;
       case 'picture-compare':
-        get().openPictureTab(left, right, { sessionLink: link });
+        get().openPictureTab(left, right, { sessionLink: link, emptySide });
         break;
       case 'table-compare':
-        get().openTableTab(left, right, { sessionLink: link });
+        get().openTableTab(left, right, { sessionLink: link, emptySide });
         break;
       case 'hex-compare':
-        get().openHexTab(left, right, { sessionLink: link });
+        get().openHexTab(left, right, { sessionLink: link, emptySide });
         break;
       case 'folder-merge':
         get().openFolderMergeTab(base, left, right, { sessionLink: link });
