@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use tauri::menu::{MenuBuilder, MenuItem, SubmenuBuilder};
+use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, State, Wry};
 
 #[derive(Default)]
@@ -136,7 +136,17 @@ pub fn build_native_menu(
         "与剪贴板比较",
         None,
     )?;
+    // 自定义原生菜单会替换系统默认编辑菜单。必须保留这些预定义剪贴板项，
+    // 否则 macOS 会在菜单层消费 Cmd+V 等快捷键，WebView 输入框无法粘贴。
+    // 不声明原生撤销/重做/全选：这些快捷键必须继续交给 CodeMirror 处理。
+    let cut = PredefinedMenuItem::cut(app, Some("剪切")).map_err(|e| e.to_string())?;
+    let copy = PredefinedMenuItem::copy(app, Some("复制")).map_err(|e| e.to_string())?;
+    let paste = PredefinedMenuItem::paste(app, Some("粘贴")).map_err(|e| e.to_string())?;
     let edit_menu = SubmenuBuilder::new(app, "编辑")
+        .item(&cut)
+        .item(&copy)
+        .item(&paste)
+        .separator()
         .item(&copy_left)
         .item(&copy_right)
         .separator()
