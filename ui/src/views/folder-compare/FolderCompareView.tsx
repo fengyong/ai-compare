@@ -100,7 +100,7 @@ import {
   ContentComparePickDialog,
   type ContentComparePickState,
 } from './ContentComparePickDialog';
-import { BasePathBar } from './BasePathBar';
+import { PathCombo, SwapSidesButton } from './BasePathBar';
 import { RowIcon } from './rowIcons';
 import { renamesToOps } from './renameTemplate';
 import { copyText } from './clipboard';
@@ -1001,10 +1001,18 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     const headRef = side === 'left' ? leftHeadRef : rightHeadRef;
     const sel = paneSel[side];
     return (
-      <div
-        className={`aic-dir-pane${activeSide === side ? ' active' : ''}${hoverSide === side ? ' drop-hover' : ''}`}
+      <div className={`aic-dir-pane${activeSide === side ? ' active' : ''}${hoverSide === side ? ' drop-hover' : ''}`}
         data-side={side}
       >
+        {/* BC：每一侧的基路径就在**自己这侧窗格的正上方**（地址栏 ⇄ 目录区一一对应） */}
+        <div className="aic-dir-pane-path">
+          <PathCombo
+            side={side}
+            value={folder[side]}
+            entries={pathHistory[side]}
+            onCommit={(p) => applyBasePath(side, p)}
+          />
+        </div>
         <div className="aic-dir-pane-head" ref={headRef}>
           <div className="aic-dir-grid" style={{ minWidth: PANE_MIN_WIDTH }}>
             {/* P6b：表头排序（FR-DIR-042）——两侧共用排序规格以保持行对齐 */}
@@ -1111,6 +1119,10 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
   // ---- 中央 gutter：内容状态图标 + 左右复制箭头（源侧存在才可点） ----
   const renderGutter = (): React.ReactNode => (
     <div className="aic-dir-gutter">
+      {/* 与两侧地址栏同高的一行：放「交换左右」（BC 的交换也在中间列） */}
+      <div className="aic-dir-gutter-path">
+        <SwapSidesButton onSwap={swapBaseSides} />
+      </div>
       <div className="aic-dir-gutter-head" title={S.folder.contentCol}>
         {S.folder.contentCol}
       </div>
@@ -1309,22 +1321,6 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
         ]}
       />
 
-      <div className="aic-folder-toolbar">
-        {/* BC 式基路径栏（FR-DIR-003）：可编辑 combo + 最近使用下拉 + 上一级 + 交换左右 */}
-        <BasePathBar
-          left={folder.left}
-          right={folder.right}
-          history={pathHistory}
-          onSetPath={applyBasePath}
-          onSwap={swapBaseSides}
-        />
-        {ready ? (
-          <DirStatsBar snapshot={cache.getStats()} />
-        ) : (
-          <span style={{ color: 'var(--aic-text-dim)' }}>{S.engine.connecting}</span>
-        )}
-      </div>
-
       {/* 操作结果反馈条（OP-002 部分成功语义） */}
       {running != null && (
         <div className="aic-ops-result">
@@ -1367,6 +1363,15 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
         {renderPane('left')}
         {renderGutter()}
         {renderPane('right')}
+      </div>
+
+      {/* BC 式状态条（比较统计）：地址栏只管路径，对比信息放这里 */}
+      <div className="aic-dir-statusbar">
+        {ready ? (
+          <DirStatsBar snapshot={cache.getStats()} />
+        ) : (
+          <span style={{ color: 'var(--aic-text-dim)' }}>{S.engine.connecting}</span>
+        )}
       </div>
 
       {/* BC 式底部操作日志 */}

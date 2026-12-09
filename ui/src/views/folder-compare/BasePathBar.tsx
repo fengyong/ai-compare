@@ -1,7 +1,12 @@
 /**
- * 基文件夹路径栏（BC 版式对齐）：每侧一个「可编辑下拉框（combo）」。
+ * 基文件夹路径栏（BC 版式对齐）：**单侧**一个「可编辑下拉框（combo）」。
  *
- * BC5 的文件夹比较把两侧基路径放在工具栏上，每个都是 combo box：
+ * BC5 的文件夹比较把**每一侧的基路径放在自己那一侧窗格的正上方** ——
+ * 地址栏与下面的目录区**一一对应**，中间是内容比较列（gutter）。
+ * 故本模块只导出**单侧**的 `PathCombo`，由视图分别放进左/右窗格；
+ * 不再有「左右两个地址栏挤在同一行、右侧还塞着统计信息」的横排布局。
+ *
+ * combo 的形状：
  * - 框内**直接输入**路径，回车提交；
  * - 右侧 ▼ 列出**最近使用过的路径**（目录与文件都在同一份历史里），点选即用；
  * - 旁边的 ↑ = 上一级目录。
@@ -18,15 +23,14 @@ import { S } from '../../strings';
 import { probePathKind } from '../../lib/nativeDrop';
 import { PathIcon, type PathIconKind } from './rowIcons';
 
-export interface BasePathBarProps {
-  left: string;
-  right: string;
+export interface PathComboProps {
+  side: 'left' | 'right';
+  /** 当前基路径 */
+  value: string;
   /** 最近使用过的路径（按侧）：目录与文件都可能出现在同一列表里 */
-  history: { left: string[]; right: string[] };
-  /** 提交某一侧的新路径（就地重比较）；实现方负责存在性/目录校验 */
-  onSetPath(side: 'left' | 'right', path: string): void;
-  /** 交换左右基文件夹（就地） */
-  onSwap(): void;
+  entries: string[];
+  /** 提交新路径（就地重比较）；实现方负责存在性/目录校验 */
+  onCommit(path: string): void;
 }
 
 export function parentPath(p: string): string {
@@ -47,18 +51,8 @@ function toIconKind(kind: Awaited<ReturnType<typeof probePathKind>>): PathIconKi
   return 'unknown';
 }
 
-/** 某一侧的 combo（输入框 + 历史下拉） */
-function PathCombo({
-  side,
-  value,
-  entries,
-  onCommit,
-}: {
-  side: 'left' | 'right';
-  value: string;
-  entries: string[];
-  onCommit(path: string): void;
-}) {
+/** 某一侧的 combo（输入框 + 历史下拉 + 上一级） */
+export function PathCombo({ side, value, entries, onCommit }: PathComboProps) {
   const [draft, setDraft] = useState(value);
   const [open, setOpen] = useState(false);
   const [kinds, setKinds] = useState<Record<string, PathIconKind>>({});
@@ -192,32 +186,19 @@ function PathCombo({
   );
 }
 
-export function BasePathBar({ left, right, history, onSetPath, onSwap }: BasePathBarProps) {
+/** 交换左右基文件夹的按钮（放在两窗格之间的内容列上方：BC 的「交换」也在中间） */
+export function SwapSidesButton({ onSwap }: { onSwap(): void }) {
   return (
-    <span className="aic-path-bar">
-      <PathCombo
-        side="left"
-        value={left}
-        entries={history.left}
-        onCommit={(p) => onSetPath('left', p)}
-      />
-      <PathCombo
-        side="right"
-        value={right}
-        entries={history.right}
-        onCommit={(p) => onSetPath('right', p)}
-      />
-      <button
-        type="button"
-        className="aic-path-combo-btn"
-        title={S.folder.pathSwap}
-        aria-label={S.folder.pathSwap}
-        onClick={onSwap}
-      >
-        <svg viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M2.8 5.4h8.6M9.2 3.2l2.2 2.2-2.2 2.2M13.2 10.6H4.6M6.8 8.4 4.6 10.6l2.2 2.2" />
-        </svg>
-      </button>
-    </span>
+    <button
+      type="button"
+      className="aic-path-combo-btn aic-path-swap"
+      title={S.folder.pathSwap}
+      aria-label={S.folder.pathSwap}
+      onClick={onSwap}
+    >
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M2.8 5.4h8.6M9.2 3.2l2.2 2.2-2.2 2.2M13.2 10.6H4.6M6.8 8.4 4.6 10.6l2.2 2.2" />
+      </svg>
+    </button>
   );
 }

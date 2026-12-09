@@ -1,41 +1,39 @@
 // @vitest-environment jsdom
 /**
- * BC 式基路径栏（可编辑 combo + 最近使用下拉 + 上一级 + 交换左右）。
+ * BC 式基路径 combo（每侧一个，放在自己那侧窗格的正上方）：
+ * 可编辑输入 + 最近使用下拉 + 上一级；交换按钮（中间内容列上方）。
  */
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { S } from '../../strings';
-import { BasePathBar } from './BasePathBar';
+import { PathCombo, SwapSidesButton } from './BasePathBar';
 
 afterEach(cleanup);
 
-const setup = (over: Partial<React.ComponentProps<typeof BasePathBar>> = {}) => {
+const setup = (over: Partial<React.ComponentProps<typeof PathCombo>> = {}) => {
   const props = {
-    left: '/Users/me/project',
-    right: '/Users/me/project2',
-    history: { left: ['/Users/me/project', '/Users/me/old'], right: ['/Users/me/project2'] },
-    onSetPath: vi.fn(),
-    onSwap: vi.fn(),
+    side: 'left' as const,
+    value: '/Users/me/project',
+    entries: ['/Users/me/project', '/Users/me/old'],
+    onCommit: vi.fn(),
     ...over,
   };
-  render(<BasePathBar {...props} />);
+  render(<PathCombo {...props} />);
   return props;
 };
 
-it('两侧各一个可编辑输入框，默认显示当前基路径', () => {
+it('输入框显示当前基路径', () => {
   setup();
-  const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-  expect(inputs).toHaveLength(2);
-  expect(inputs[0].value).toBe('/Users/me/project');
-  expect(inputs[1].value).toBe('/Users/me/project2');
+  const input = screen.getByRole('textbox') as HTMLInputElement;
+  expect(input.value).toBe('/Users/me/project');
 });
 
 it('输入路径后回车 → 提交该侧路径（trim）', () => {
   const props = setup();
-  const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-  fireEvent.change(inputs[0], { target: { value: '  /tmp/new  ' } });
-  fireEvent.keyDown(inputs[0], { key: 'Enter' });
-  expect(props.onSetPath).toHaveBeenCalledWith('left', '/tmp/new');
+  const input = screen.getByRole('textbox');
+  fireEvent.change(input, { target: { value: '  /tmp/new  ' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  expect(props.onCommit).toHaveBeenCalledWith('/tmp/new');
 });
 
 it('▼ 展开最近使用列表；点条目 → 提交该路径', () => {
@@ -49,11 +47,11 @@ it('▼ 展开最近使用列表；点条目 → 提交该路径', () => {
     '/Users/me/old',
   ]);
   fireEvent.click(items[1]);
-  expect(props.onSetPath).toHaveBeenCalledWith('left', '/Users/me/old');
+  expect(props.onCommit).toHaveBeenCalledWith('/Users/me/old');
 });
 
 it('历史为空时给出空态文案', () => {
-  setup({ history: { left: [], right: [] } });
+  setup({ entries: [] });
   fireEvent.click(screen.getByLabelText(`${S.folder.pathLeft}${S.folder.pathHistory}`));
   expect(screen.getByText(S.folder.pathHistoryEmpty)).toBeTruthy();
 });
@@ -61,19 +59,27 @@ it('历史为空时给出空态文案', () => {
 it('「上一级」→ 提交父目录', () => {
   const props = setup();
   fireEvent.click(screen.getByLabelText(`${S.folder.pathLeft}${S.folder.pathUp}`));
-  expect(props.onSetPath).toHaveBeenCalledWith('left', '/Users/me');
+  expect(props.onCommit).toHaveBeenCalledWith('/Users/me');
 });
 
-it('「交换左右」→ 回调 onSwap', () => {
-  const props = setup();
-  fireEvent.click(screen.getByLabelText(S.folder.pathSwap));
-  expect(props.onSwap).toHaveBeenCalledTimes(1);
+it('右侧 combo 用「右」标签，标题与查询独立', () => {
+  setup({ side: 'right' });
+  expect(screen.getByLabelText(S.folder.pathRight)).toBeTruthy();
+  fireEvent.click(screen.getByLabelText(`${S.folder.pathRight}${S.folder.pathHistory}`));
+  expect(screen.getByLabelText(S.folder.pathHistory)).toBeTruthy();
 });
 
 it('Escape 放弃编辑：草稿还原为当前路径', () => {
   setup();
-  const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-  fireEvent.change(inputs[0], { target: { value: '/tmp/typo' } });
-  fireEvent.keyDown(inputs[0], { key: 'Escape' });
-  expect(inputs[0].value).toBe('/Users/me/project');
+  const input = screen.getByRole('textbox') as HTMLInputElement;
+  fireEvent.change(input, { target: { value: '/tmp/typo' } });
+  fireEvent.keyDown(input, { key: 'Escape' });
+  expect(input.value).toBe('/Users/me/project');
+});
+
+it('交换按钮 → 回调 onSwap', () => {
+  const onSwap = vi.fn();
+  render(<SwapSidesButton onSwap={onSwap} />);
+  fireEvent.click(screen.getByLabelText(S.folder.pathSwap));
+  expect(onSwap).toHaveBeenCalledTimes(1);
 });

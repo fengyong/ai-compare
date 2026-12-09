@@ -823,6 +823,43 @@ input:focus {
 }
 
 /* ---- BC 式基路径栏：每侧一个「可编辑下拉框（combo）」 ---- */
+/* 地址栏行放在**各自窗格的正上方**，与下面的目录区一一对应 */
+.aic-dir-pane-path {
+  flex: none;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  padding: 3px 12px;
+  background: var(--aic-bg-panel);
+  border-bottom: 1px solid var(--aic-border);
+}
+.aic-dir-gutter-path {
+  flex: none;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--aic-bg-panel);
+  border-bottom: 1px solid var(--aic-border);
+}
+.aic-path-swap {
+  width: 24px;
+  height: 22px;
+}
+.aic-dir-statusbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 12px;
+  border-top: 1px solid var(--aic-border);
+  background: var(--aic-bg-panel);
+  color: var(--aic-text-dim);
+  font-size: 11px;
+}
+.aic-dir-statusbar .spacer {
+  flex: 1;
+}
 .aic-path-bar {
   display: flex;
   align-items: center;

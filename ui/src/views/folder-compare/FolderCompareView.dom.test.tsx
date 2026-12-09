@@ -198,3 +198,19 @@ it('探测通道不可用（非 Tauri 环境返回 null）→ 不阻塞提交', 
   fireEvent.keyDown(input, { key: 'Enter' });
   await waitFor(() => expect(folderTab()?.left).toBe('/Whatever'));
 });
+
+it('地址栏各压在自己那侧窗格上方；对比统计移到底部状态条（不在地址栏行）', () => {
+  render(<FolderCompareView tab={tab} />);
+  const panes = document.querySelectorAll('.aic-dir-pane');
+  expect(panes).toHaveLength(2);
+  const leftInput = panes[0].querySelector('.aic-path-combo input') as HTMLInputElement;
+  const rightInput = panes[1].querySelector('.aic-path-combo input') as HTMLInputElement;
+  // 地址栏与下面的目录区一一对应：左 combo = 左路径，右 combo = 右路径
+  expect(leftInput.value).toBe('/L');
+  expect(rightInput.value).toBe('/R');
+  // 交换按钮在两窗格之间的内容列上方
+  expect(document.querySelector('.aic-dir-gutter-path .aic-path-swap')).toBeTruthy();
+  // 对比统计不在地址栏行里
+  expect(document.querySelector('.aic-dir-pane-path .aic-stats')).toBeNull();
+  expect(document.querySelector('.aic-dir-statusbar')).toBeTruthy();
+});
