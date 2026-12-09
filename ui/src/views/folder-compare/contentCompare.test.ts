@@ -129,6 +129,41 @@ describe('compareTargetIdsWithOptions（BC「选择内容」前置步骤的数�
     const rows = [row('sub', { kind: 'dir' }), row('sub/x.txt'), row('sub/deep', { kind: 'dir' })];
     expect(descendantFileIds(rows, 'sub')).toEqual(['sub/x.txt']);
   });
+
+  it('后代判定按**真实相对路径**，不用行 id（平铺模式 id 是显示消歧名）', () => {
+    // 平铺模式：id = name / name#i（左上），真实地址在 leftPath/rightPath
+    const flatRows: DirRow[] = [
+      {
+        ...row('sub', { kind: 'dir' }),
+        id: 'sub',
+        name: 'sub',
+        leftPath: 'a/sub',
+        rightPath: 'b/sub',
+      },
+      {
+        ...row('x.txt'),
+        id: 'x.txt',
+        name: 'x.txt',
+        leftPath: 'a/sub/x.txt',
+        rightPath: 'b/sub/x.txt',
+      },
+      {
+        ...row('y.txt'),
+        id: 'y.txt',
+        name: 'y.txt',
+        leftPath: 'a/other/y.txt',
+        rightPath: 'b/other/y.txt',
+      },
+    ];
+    // 用 id 前缀匹配会一个都匹配不到（'x.txt' 不以 'sub/' 开头）
+    expect(descendantFileIds(flatRows, 'sub')).toEqual(['x.txt']);
+  });
+
+  it('平铺模式下没有目录行 → 目录展开分支不触发（不会误比较）', () => {
+    const flatRows = [row('a.txt', { id: 'a.txt' }), row('b.txt', { id: 'b.txt#1' })];
+    expect(descendantFileIds(flatRows, 'a.txt')).toEqual([]);
+    expect(compareTargetIdsWithOptions(flatRows, new Set(['a.txt']))).toEqual(['a.txt']);
+  });
 });
 
 describe('compareSideSummary（BC「选择内容」对话框的左右摘要）', () => {

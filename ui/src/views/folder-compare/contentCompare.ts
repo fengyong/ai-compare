@@ -50,18 +50,64 @@ export function compareTargetIds(rows: readonly DirRow[], selected: ReadonlySet<
 }
 
 /**
+ * 行的「真实相对路径」（寻址口径，R3-03）。
+ *
+ * **不能拿行 id 当地址**：树形 id 恰好等于 rel 路径，但**平铺模式 id 是
+ * `name` / `name#i`**（同名消歧），左右异名手动对齐时两侧路径也不同 ——
+ * 都不是可靠的后代判定依据。leftPath / rightPath 才是每侧的真实相对路径。
+ */
+function relPathOf(row: DirRow): string | null {
+  return row.leftPath ?? row.rightPath ?? null;
+}
+
+/** a 是否 b 的祖先目录（按同侧真实相对路径判定） */
+function isAncestorDir(dir: DirRow, candidate: DirRow): boolean {
+  const dirPath = relPathOf(dir);
+  const candPath = relPathOf(candidate);
+  if (dirPath && candPath && dirPath !== candPath) {
+    // 两侧分别判定（手动对齐时左右路径不同，只看一侧会漏判）
+    const dirLeft = dir.leftPath;
+    const candLeft = candidate.leftPath;
+    if (
+      dirLeft &&
+      candLeft &&
+      candLeft.startsWith(dirLeft.endsWith('/') ? dirLeft : `${dirLeft}/`)
+    ) {
+      return true;
+    }
+    const dirRight = dir.rightPath;
+    const candRight = candidate.rightPath;
+    if (
+      dirRight &&
+      candRight &&
+      candRight.startsWith(dirRight.endsWith('/') ? dirRight : `${dirRight}/`)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  // 退化路径：行上没有真实相对路径（老数据/测试夹具）→ 退回行 id 前缀
+  // （树形模式 id 恰等于 rel 路径；平铺模式本就没有目录行，不会走到这里）
+  const prefix = dir.id.endsWith('/') ? dir.id : `${dir.id}/`;
+  return candidate.id.startsWith(prefix);
+}
+
+/**
  * 目录 id → 其后代**文件** id 列表（BC 语义：选中文件夹 → 递归比较其下所有文件）。
  *
- * 判定用行 id 的前缀（树形 id = 相对路径，目录 id 是其后代 id 的前缀）。
- * 后代必须是两侧都在的文件行（单侧文件没有可比内容）。
+ * 后代判定按**同侧真实相对路径**（`leftPath` / `rightPath`），不用行 id ——
+ * 平铺模式的 id 是显示消歧名（`name` / `name#i`），拿它做前缀匹配会一个都
+ * 匹配不到。后代必须是两侧都在的文件行（单侧文件没有可比内容）。
  */
 export function descendantFileIds(rows: readonly DirRow[], dirId: string): string[] {
-  const prefix = dirId.endsWith('/') ? dirId : `${dirId}/`;
+  const dir = rows.find((r) => r.id === dirId);
+  if (!dir || dir.kind !== 'dir') return [];
   const out: string[] = [];
   for (const r of rows) {
-    if (r.id === dirId || !r.id.startsWith(prefix)) continue;
+    if (r.id === dirId) continue;
     if (r.kind !== 'file') continue;
     if (r.left == null || r.right == null) continue;
+    if (!isAncestorDir(dir, r)) continue;
     out.push(r.id);
   }
   return out;
@@ -157,8 +203,10 @@ function scopeRows(rows: readonly DirRow[], selected: ReadonlySet<string>): read
     if (!selected.has(r.id)) continue;
     ids.add(r.id);
     if (r.kind !== 'dir') continue;
-    const prefix = r.id.endsWith('/') ? r.id : `${r.id}/`;
-    for (const c of rows) if (c.id.startsWith(prefix)) ids.add(c.id);
+    // 后代按同侧真实相对路径判定（平铺模式 id 是显示消歧名，不能做前缀匹配）
+    for (const c of rows) {
+      if (isAncestorDir(r, c)) ids.add(c.id);
+    }
   }
   return rows.filter((r) => ids.has(r.id));
 }
