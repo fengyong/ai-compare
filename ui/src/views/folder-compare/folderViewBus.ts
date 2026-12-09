@@ -16,6 +16,8 @@ export interface FolderViewActions {
   /** BC 搜索菜单：上一个/下一个差异项 */
   prevDiff(): void;
   nextDiff(): void;
+  /** BC「操作 > 比较内容」：开前置对话框（选择内容 + 方法 + 开始） */
+  compareContent(): void;
 }
 
 interface Registration {

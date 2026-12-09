@@ -189,6 +189,7 @@ describe('shell/shortcuts 键位引擎', () => {
       copyToLeft: () => runLog.push('copyToLeft'),
       copyToRight: () => runLog.push('copyToRight'),
       markSelection: () => runLog.push('markSelection'),
+      compareContent: () => runLog.push('compareContent'),
       prevDiff: () => runLog.push('prevDiff'),
       nextDiff: () => runLog.push('nextDiff'),
     });

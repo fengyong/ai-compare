@@ -14,6 +14,7 @@ function actions(log: string[], tag: string): FolderViewActions {
     copyToLeft: () => log.push(`${tag}:left`),
     copyToRight: () => log.push(`${tag}:right`),
     markSelection: () => log.push(`${tag}:mark`),
+    compareContent: () => log.push(`${tag}:compareContent`),
     prevDiff: () => log.push(`${tag}:prevDiff`),
     nextDiff: () => log.push(`${tag}:nextDiff`),
   };

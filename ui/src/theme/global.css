@@ -311,6 +311,193 @@ input:focus {
   flex: none;
   flex-wrap: wrap;
 }
+/* ---- BC 式文件夹比较工具栏（图标 + 图下文字；右侧过滤区） ---- */
+.aic-folder-toolbar-bc {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 10px 2px;
+  border-bottom: 1px solid var(--aic-border);
+  background: var(--aic-bg-panel);
+  flex: none;
+}
+.aic-tb-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+.aic-tb-item {
+  position: relative;
+  display: inline-flex;
+}
+.aic-tb-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  min-width: 44px;
+  padding: 3px 6px 2px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--aic-text);
+  cursor: pointer;
+  font: inherit;
+}
+.aic-tb-btn:hover:not(:disabled) {
+  background: var(--aic-bg-raised);
+  border-color: var(--aic-border);
+}
+.aic-tb-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+.aic-tb-btn.on {
+  background: color-mix(in srgb, var(--aic-accent, #3b82f6) 16%, transparent);
+  border-color: color-mix(in srgb, var(--aic-accent, #3b82f6) 45%, transparent);
+}
+.aic-tb-btn.mini {
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.aic-tb-icon {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.aic-tb-label {
+  font-size: 10px;
+  line-height: 1.25;
+  white-space: nowrap;
+  color: var(--aic-text-dim);
+}
+.aic-tb-btn.on .aic-tb-label {
+  color: var(--aic-text);
+}
+.aic-tb-menu {
+  position: absolute;
+  top: calc(100% + 2px);
+  left: 0;
+  z-index: 61;
+  min-width: 190px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  background: var(--aic-bg-panel);
+  border: 1px solid var(--aic-border);
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+}
+.aic-tb-menu button {
+  text-align: left;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--aic-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.aic-tb-menu button:hover:not(:disabled) {
+  background: var(--aic-accent, #3b82f6);
+  color: #fff;
+}
+.aic-tb-menu button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.aic-tb-menu-sep {
+  height: 1px;
+  background: var(--aic-border);
+  margin: 3px 0;
+}
+.aic-tb-menu-header {
+  padding: 3px 10px 1px;
+  font-size: 10px;
+  color: var(--aic-text-dim);
+}
+.aic-tb-filter {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-top: 3px;
+}
+.aic-tb-filter-label {
+  font-size: 11px;
+  color: var(--aic-text-dim);
+}
+.aic-tb-filter-input {
+  width: 220px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
+  border: 1px solid var(--aic-border);
+  border-radius: 4px;
+  background: var(--aic-bg);
+  color: var(--aic-text);
+}
+
+/* ---- BC 式底部操作日志 ---- */
+.aic-dir-log {
+  flex: none;
+  border-top: 1px solid var(--aic-border);
+  background: var(--aic-bg-panel);
+  display: flex;
+  flex-direction: column;
+  max-height: 132px;
+  min-height: 74px;
+}
+.aic-dir-log-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-bottom: 1px solid var(--aic-border);
+}
+.aic-dir-log-gear,
+.aic-dir-log-clear {
+  border: none;
+  background: transparent;
+  color: var(--aic-text-dim);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+  padding: 1px 4px;
+}
+.aic-dir-log-gear:hover,
+.aic-dir-log-clear:hover {
+  color: var(--aic-text);
+}
+.aic-dir-log-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 3px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.aic-dir-log-line {
+  display: flex;
+  gap: 8px;
+  white-space: pre-wrap;
+}
+.aic-dir-log-time {
+  color: var(--aic-text-dim);
+  flex: none;
+}
+.aic-dir-log-text {
+  color: var(--aic-text);
+}
+
 .aic-folder-paths {
   font-family: ui-monospace, Menlo, Consolas, monospace;
   font-size: 12px;

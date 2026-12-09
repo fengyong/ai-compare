@@ -353,6 +353,29 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
     run: () => activeFolderView()?.nextDiff(),
   });
 
+  // ---- 重新比较（BC 工具栏「刷新」/ 会话菜单的等价入口）----
+  // 换新会话句柄 → 引擎重扫全树（引擎对同句柄同参数幂等，不重扫）。
+  reg.register({
+    id: 'folder.restartCompare',
+    title: '重新比较',
+    category: '操作',
+    when: (ctx) => ctx.activeTabKind === 'folder',
+    run: (ctx) => {
+      if (!ctx.activeTabId) return;
+      useShell.getState().restartFolderCompare(ctx.activeTabId);
+    },
+  });
+
+  // ---- 比较内容（FR-DIR-012）：BC 是两步——先「选择内容」前置对话框，
+  //      点「开始」才执行。此处只开前置步骤（动作由视图经 folderViewBus 提供）。
+  reg.register({
+    id: 'folder.compareContent',
+    title: '比较内容…',
+    category: '操作',
+    when: (ctx) => ctx.activeTabKind === 'folder',
+    run: () => activeFolderView()?.compareContent(),
+  });
+
   // ---- 搜索菜单：子会话差异文件遍历（FR-DIR-071，仅文件夹子会话可用） ----
 
   const childDiffNav = (ctx: CommandContext, dir: 'next' | 'prev', copyTo?: 'left' | 'right') => {

@@ -231,6 +231,11 @@ export interface TabsSlice {
    * 有未落盘编辑时拒绝切换并提示，返回 false。
    */
   retargetTextSideFile(tabId: string, side: 'left' | 'right', path: string): boolean;
+  /**
+   * 重新比较同一对基文件夹（BC 工具栏「刷新」）：换新会话句柄重开 →
+   * 引擎重新全递归扫描。返回是否真的重开了。
+   */
+  restartFolderCompare(tabId: string): boolean;
   /** 子会话差异文件遍历（FR-DIR-071）：跳到父会话下一/上一差异文件对，可先整文件复制到对侧 */
   navigateDiffFile(tabId: string, dir: 'next' | 'prev', copyTo?: 'left' | 'right'): Promise<void>;
   /** 记录三向合并的"合并到"目标（R3-20：下次保存默认预填该路径） */

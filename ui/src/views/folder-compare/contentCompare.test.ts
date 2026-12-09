@@ -3,8 +3,11 @@ import type { DirContentCompareRow, DirRow, EngineCapabilities } from '../../pro
 import { F } from './localStrings';
 import {
   buildCompareContentParams,
+  compareSideSummary,
   compareTargetIds,
+  compareTargetIdsWithOptions,
   contentCompareSupported,
+  descendantFileIds,
   isContentComparable,
   summarizeContentCompare,
 } from './contentCompare';
@@ -64,14 +67,96 @@ describe('isContentComparable / compareTargetIds', () => {
       row('d', { kind: 'dir' }),
       row('l.txt', { right: undefined }),
     ];
+    // 目录也参与：引擎侧把目录 id 展开为其后代文件（BC 语义：选中文件夹 →
+    // 递归比较其下所有文件）。单侧目录（右侧缺失）仍跳过。
     expect(compareTargetIds(rows, new Set(['a.txt', 'b.txt', 'd', 'l.txt']))).toEqual([
       'a.txt',
       'b.txt',
+      'd',
     ]);
+  });
+
+  it('单侧目录不可比（缺侧目录没有配对文件）', () => {
+    const rows = [
+      row('d', { kind: 'dir' }),
+      row('only-left-dir', { kind: 'dir', right: undefined }),
+    ];
+    expect(compareTargetIds(rows, new Set(['d', 'only-left-dir']))).toEqual(['d']);
   });
 
   it('空选择 → 空数组 = 交引擎比较全部已配对文件（FR-DIR-012）', () => {
     expect(compareTargetIds([row('a.txt')], new Set())).toEqual([]);
+  });
+});
+
+describe('compareTargetIdsWithOptions（BC「选择内容」前置步骤的数据面）', () => {
+  const tree = (): DirRow[] => [
+    row('sub', { kind: 'dir', hasChildren: true }),
+    row('sub/a.txt'),
+    row('sub/b.txt'),
+    row('sub/hidden.txt', { hidden: true }),
+    row('other.txt'),
+  ];
+
+  it('默认：目录 id 原样送引擎（引擎侧展开后代）', () => {
+    expect(compareTargetIdsWithOptions(tree(), new Set(['sub']))).toEqual(['sub']);
+  });
+
+  it('expandDirs：目录展开成后代**文件** id（不含目录自身）', () => {
+    const ids = compareTargetIdsWithOptions(tree(), new Set(['sub']), { expandDirs: true });
+    expect(ids).toContain('sub/a.txt');
+    expect(ids).toContain('sub/b.txt');
+    expect(ids).not.toContain('sub');
+  });
+
+  it('includeHidden=false：被显示过滤器隐藏的行不参与（BC「在操作中包含隐藏的项目」未勾选）', () => {
+    const ids = compareTargetIdsWithOptions(tree(), new Set(['sub']), {
+      expandDirs: true,
+      includeHidden: false,
+    });
+    expect(ids).not.toContain('sub/hidden.txt');
+  });
+
+  it('includeHidden=true：隐藏行也参与比较', () => {
+    const ids = compareTargetIdsWithOptions(tree(), new Set(['sub']), {
+      expandDirs: true,
+      includeHidden: true,
+    });
+    expect(ids).toContain('sub/hidden.txt');
+  });
+
+  it('descendantFileIds：只取后代文件，目录本身与孤儿子树排除', () => {
+    const rows = [row('sub', { kind: 'dir' }), row('sub/x.txt'), row('sub/deep', { kind: 'dir' })];
+    expect(descendantFileIds(rows, 'sub')).toEqual(['sub/x.txt']);
+  });
+});
+
+describe('compareSideSummary（BC「选择内容」对话框的左右摘要）', () => {
+  it('分别统计两侧的文件数/文件夹数/字节数', () => {
+    const rows = [
+      row('a.txt', { left: { size: 10, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 }, right: { size: 20, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 } }),
+      row('sub', { kind: 'dir' }),
+      row('only-left.txt', { right: undefined }),
+    ];
+    const s = compareSideSummary(rows, new Set());
+    expect(s.left.files).toBe(2); // a.txt + only-left.txt
+    expect(s.right.files).toBe(1); // a.txt（only-left 右侧不存在）
+    expect(s.left.folders).toBe(1);
+    expect(s.right.folders).toBe(1);
+    expect(s.left.bytes).toBe(11); // 10 + 1
+    expect(s.right.bytes).toBe(20);
+  });
+
+  it('有选中项时只统计选中项及其后代（未选中的不计入）', () => {
+    const rows = [
+      row('sub', { kind: 'dir' }),
+      row('sub/a.txt', { left: { size: 5, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 }, right: { size: 5, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 } }),
+      row('other.txt', { left: { size: 99, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 }, right: { size: 99, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 } }),
+    ];
+    const s = compareSideSummary(rows, new Set(['sub']));
+    expect(s.left.files).toBe(1); // 只有 sub/a.txt
+    expect(s.left.folders).toBe(1); // sub
+    expect(s.left.bytes).toBe(5);
   });
 });
 

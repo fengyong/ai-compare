@@ -1,6 +1,15 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  type ContentCompareMethod,
   type DirExecuteOp,
   type DirExecuteResult,
   type DirRow,
@@ -10,6 +19,7 @@ import type { Tab } from '../../shell/store';
 import { useShell } from '../../shell/store';
 import { ContextMenu, type ContextMenuItem } from '../../shell/ContextMenu';
 import {
+  cancelEngineSession,
   compareDirContent,
   executeOperations,
   expandDir,
@@ -80,9 +90,15 @@ import { ContentCompareDialog, type ContentCompareDialogState } from './ContentC
 import { effectiveDirCriteria, effectiveDirRules } from './dirCriteria';
 import {
   buildCompareContentParams,
-  compareTargetIds,
+  compareSideSummary,
+  compareTargetIdsWithOptions,
   contentCompareSupported,
+  isContentComparable,
 } from './contentCompare';
+import {
+  ContentComparePickDialog,
+  type ContentComparePickState,
+} from './ContentComparePickDialog';
 import { BasePathBar } from './BasePathBar';
 import { renamesToOps } from './renameTemplate';
 import { copyText } from './clipboard';
@@ -90,6 +106,8 @@ import { F } from './localStrings';
 import { registerFolderView, type FolderViewActions } from './folderViewBus';
 import { nextDirDiffIndex } from './dirDiffNav';
 import { usePaneDrop } from './usePaneDrop';
+import { FolderToolbar } from './FolderToolbar';
+import { DirLogPanel, formatLogTime, type DirLogEntry } from './DirLogPanel';
 import { probePathKind } from '../../lib/nativeDrop';
 
 /**
@@ -144,19 +162,6 @@ const markBadgeStyle: React.CSSProperties = {
   flex: 'none',
 };
 
-const editMenuItemStyle: React.CSSProperties = {
-  border: 'none',
-  background: 'transparent',
-  color: 'inherit',
-  textAlign: 'left',
-  padding: '4px 10px',
-  borderRadius: 4,
-  cursor: 'pointer',
-  font: 'inherit',
-  fontSize: 12,
-  whiteSpace: 'nowrap',
-};
-
 /** 编辑菜单命令表（§3.1.6：较新的/较旧的/孤立的，左/右/两侧；全选等复用既有按钮文案） */
 const EDIT_MENU_ITEMS: { key: string; label: string; cmd?: EditSelectCommand; sep?: boolean }[] = [
   { key: 'files', label: F.editSelectFiles, cmd: 'selectFiles' },
@@ -189,6 +194,8 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
   const openFolderTab = useShell((st) => st.openFolderTab);
   // 拖放换基文件夹（BC 语义：拖到哪一侧就换哪一侧，在当前标签内重开比较）
   const retargetFolderSide = useShell((st) => st.retargetFolderSide);
+  // 重新比较（BC 工具栏「刷新」）：换新会话句柄 → 引擎全递归重扫
+  const restartFolderCompare = useShell((st) => st.restartFolderCompare);
 
   // ---- 拖放：把目录拖到某个窗格 → 替换该侧基文件夹并重开比较 ----
   const { hoverSide } = usePaneDrop({
@@ -233,14 +240,23 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
   const [filterText, setFilterText] = useState(savedView?.filterText ?? '');
   const [appliedFilterText, setAppliedFilterText] = useState(savedView?.appliedFilterText ?? '');
   const [execReport, setExecReport] = useState<ExecReport | null>(null);
+
+  // ---- BC 式底部操作日志（BC 版式：时间戳 + 事件行）----
+  const [logEntries, setLogEntries] = useState<DirLogEntry[]>([]);
+  const logSeqRef = useRef(0);
+  const scanStartedRef = useRef(Date.now());
+  const loggedDoneRef = useRef(false);
+  const pushLog = useCallback((text: string): void => {
+    const id = ++logSeqRef.current;
+    setLogEntries((prev) => [...prev.slice(-200), { id, time: formatLogTime(new Date()), text }]);
+  }, []);
   const [showDetail, setShowDetail] = useState(false);
   const [running, setRunning] = useState<number | null>(null);
   const [confirmState, setConfirmState] = useState<ConfirmOpsDialogState | null>(null);
   const [planState, setPlanState] = useState<PlanPreviewDialogState | null>(null);
   const [renameState, setRenameState] = useState<RenameDialogState | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; rowId: string } | null>(null);
-  // ---- P6b：编辑菜单 / 标记过滤 / 表头排序 / 批量重命名 / 快速比较 ----
-  const [editMenuOpen, setEditMenuOpen] = useState(false);
+  // ---- P6b：标记过滤 / 表头排序 / 批量重命名 / 快速比较 ----
   const [markOnly, setMarkOnly] = useState(savedView?.markOnly ?? false);
   const [sortSpec, setSortSpec] = useState<DirSortSpec | null>(savedView?.sortSpec ?? null);
   const [batchRenameState, setBatchRenameState] = useState<BatchRenameDialogState | null>(null);
@@ -295,16 +311,21 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     // R3-16：判据来自生效设置（含内容比较方法），不再硬编码默认值
     const criteria = effectiveDirCriteria(tab.sessionLink?.sessionId);
     const rules = effectiveDirRules(tab.sessionLink?.sessionId);
+    // 计时起点（BC 日志的「在 X 秒内完成」）
+    scanStartedRef.current = Date.now();
+    loggedDoneRef.current = false;
     void cache
       .ensureOpened(() =>
         openFolder({
           sessionId: cache.sessionId,
           left: folder.left,
           right: folder.right,
-          depth: 1,
+          // 不传 depth = **全递归**（BC 语义）：顶层立即应答，后台把整棵树扫完，
+          // 目录状态由其内容聚合（FR-DIR-002）。此前固定 depth:1 → 只比较顶层，
+          // 子目录必须逐个展开才能看到差异，等于没有「全面比较」。
           criteria,
           rules,
-          // P6：惰性会话 —— 顶层立即应答，目录展开经 dir/expand 惰性补推
+          // P6：惰性会话 —— 顶层立即应答，后续经 dir/delta + dir/progress 补推
           lazyScan: true,
         }),
       )
@@ -313,13 +334,13 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
           trackSession(cache.sessionId, 'dir', {
             left: folder.left,
             right: folder.right,
-            depth: 1,
             criteria,
             rules,
             lazyScan: true,
           });
           setReady(true);
           setError(null);
+          pushLog(S.folder.logLoadCompare(folder.left, folder.right));
         }
       })
       .catch((err: unknown) => {
@@ -328,7 +349,22 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     return () => {
       disposed = true;
     };
-  }, [cache, folder.left, folder.right, tab.sessionLink?.sessionId]);
+  }, [cache, folder.left, folder.right, tab.sessionLink?.sessionId, pushLog]);
+
+  // 扫描完成 → 记一条 BC 式汇总（「成功比较 N 个项目。在 X 秒内完成。」）
+  const scanState = ready ? cache.getStats().scanState : 'running';
+  useEffect(() => {
+    if (!ready) return;
+    if (scanState === 'running') {
+      loggedDoneRef.current = false;
+      return;
+    }
+    if (loggedDoneRef.current) return;
+    loggedDoneRef.current = true;
+    const total = cache.getStats().total;
+    const secs = Math.max(0, (Date.now() - scanStartedRef.current) / 1000);
+    pushLog(S.folder.logCompareDone(total, secs));
+  }, [scanState, ready, cache, version, pushLog]);
 
   // ---- 可见行（树形 DFS 序 / 平铺名称序；表头排序 + 仅显示标记过滤；版本号触发重算） ----
   const allRows = cache.getRows();
@@ -558,7 +594,6 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
   const applyEditCommand = (cmd: EditSelectCommand, label: string): void => {
     const next = runEditSelectCommand(cmd, selection, editMenuRows, visibleIds);
     setSelection(next);
-    setEditMenuOpen(false);
     // 文案局部常量（待并入 strings.ts）
     setNotice(`${label} — ${F.editSelectedByCommand(next.selected.size)}`);
   };
@@ -603,6 +638,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     markSelection: toggleSelectionMarks,
     prevDiff: () => gotoDirDiff(-1),
     nextDiff: () => gotoDirDiff(1),
+    compareContent: () => openContentComparePick(),
   };
   useEffect(
     () =>
@@ -612,6 +648,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
         markSelection: () => folderActionsRef.current?.markSelection(),
         prevDiff: () => folderActionsRef.current?.prevDiff(),
         nextDiff: () => folderActionsRef.current?.nextDiff(),
+        compareContent: () => folderActionsRef.current?.compareContent(),
       }),
     [],
   );
@@ -680,11 +717,60 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     setQuickCompareState({ rows: target, onClose: () => setQuickCompareState(null) });
   };
 
-  // ---- R3-16：手动内容比较（FR-DIR-012「操作 > 比较内容」） ----
-  const runContentCompare = async (): Promise<void> => {
+  // ---- R3-16：手动内容比较（FR-DIR-012「操作 > 比较内容」）——
+  // BC 是**两步**：先弹「选择内容」前置对话框（两侧摘要 + 三选一 + 开始），
+  // 点「开始」才真正比较。此处保留该前置步骤，并允许用户在开始前改方法。
+  const [pickState, setPickState] = useState<ContentComparePickState | null>(null);
+  const [includeHidden, setIncludeHidden] = useState(false);
+
+  /** 打开前置对话框（不直接比较） */
+  const openContentComparePick = (): void => {
     const { rows, ids } = targetRows();
-    const targets = compareTargetIds(rows, ids);
+    const picked = rows.filter((r) => ids.has(r.id));
+    const hasPickable = picked.some(
+      (r) =>
+        (r.kind === 'dir' ? r.left != null && r.right != null : isContentComparable(r)),
+    );
+    if (picked.length > 0 && !hasPickable) {
+      setNotice(S.folder.contentCompareNoComparable);
+      return;
+    }
+    const summary = compareSideSummary(rows, ids);
     const method = effectiveDirCriteria(tab.sessionLink?.sessionId).contentMethod;
+    setPickState({
+      method,
+      onMethodChange: (m) => setPickState((prev) => (prev ? { ...prev, method: m } : prev)),
+      left: {
+        files: summary.left.files,
+        folders: summary.left.folders,
+        size: formatSize(summary.left.bytes),
+      },
+      right: {
+        files: summary.right.files,
+        folders: summary.right.folders,
+        size: formatSize(summary.right.bytes),
+      },
+      scopeLabel:
+        ids.size > 0
+          ? S.folder.contentPickScopeSelected(ids.size)
+          : S.folder.contentPickScopeAll,
+      includeHidden,
+      onIncludeHiddenChange: setIncludeHidden,
+      onStart: (m) => {
+        void runContentCompare(m);
+      },
+      onCancel: () => setPickState(null),
+    });
+  };
+
+  const runContentCompare = async (methodOverride?: ContentCompareMethod): Promise<void> => {
+    const { rows, ids } = targetRows();
+    // 客户端展开目录 → 才能按「在操作中包含隐藏的项目」过滤隐藏行
+    const targets = compareTargetIdsWithOptions(rows, ids, {
+      expandDirs: true,
+      includeHidden,
+    });
+    const method = methodOverride ?? effectiveDirCriteria(tab.sessionLink?.sessionId).contentMethod;
     const scopeLabel =
       targets.length > 0 ? F.contentCompareScopeSelected(targets.length) : F.contentCompareScopeAll;
     const onClose = () => setContentCompareState(null);
@@ -698,6 +784,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
       });
       return;
     }
+    setPickState(null);
     setContentCompareState({ method, scopeLabel, results: null, error: null, onClose });
     try {
       const result = await compareDirContent(
@@ -807,8 +894,10 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     });
     items.push({
       label: F.contentCompare,
-      disabled: pickedFiles.length === 0,
-      onSelect: () => void runContentCompare(),
+      // 目录也可比（BC 语义：选中文件夹 → 递归比较其下所有文件）；
+      // 未选中任何项时 = 比较全部已配对文件（引擎 ids 空语义）。
+      disabled: false,
+      onSelect: () => openContentComparePick(),
     });
     items.push(sep);
     // ---- P6b：复制文件名/完整路径/相对路径（FR-DIR-066） ----
@@ -1060,6 +1149,133 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
 
   return (
     <div className="aic-folder">
+      {/* BC 式工具栏（图标 + 图下文字，右侧过滤区） */}
+      <FolderToolbar
+        ready={ready}
+        displayPreset={displayPreset}
+        flat={flat}
+        suppress={suppress}
+        markOnly={markOnly}
+        filterText={filterText}
+        appliedFilterText={appliedFilterText}
+        onFilterTextChange={setFilterText}
+        onFilterApply={(t) => {
+          setAppliedFilterText(t);
+          void applyFilters({ filterText: t });
+        }}
+        onFilterClear={() => {
+          setFilterText('');
+          setAppliedFilterText('');
+          void applyFilters({ filterText: '' });
+        }}
+        onHome={() => useShell.getState().addHomeTab()}
+        onOpenDisplay={(preset) => {
+          setDisplayPreset(preset);
+          void applyFilters({ display: preset });
+        }}
+        onSetFlat={(next) => {
+          setFlat(next);
+          void applyFilters({ flat: next });
+        }}
+        onOpenRules={() =>
+          useShell
+            .getState()
+            .openSettings({ page: 'compare', kind: 'folder-compare', sessionTabId: tab.id })
+        }
+        onToggleSuppress={() => {
+          const next = !suppress;
+          setSuppress(next);
+          void applyFilters({ suppress: next });
+        }}
+        onToggleMarkOnly={() => setMarkOnly((v) => !v)}
+        onExpandAll={() => void expandAllLazy()}
+        onCollapseAll={() => {
+          expandGeneration.current++;
+          setExpanded(collapseAll());
+        }}
+        onSwapSides={() => useShell.getState().swapSides(tab.id)}
+        onRefresh={() => restartFolderCompare(tab.id)}
+        onStop={() => cancelEngineSession(cache.sessionId)}
+        sessionMenu={[
+          { key: 'newTab', label: '新建标签页', onClick: () => useShell.getState().addHomeTab() },
+          { key: 'newWindow', label: '新建窗口', onClick: () => useShell.getState().openNewWindow() },
+          {
+            key: 'save',
+            label: '保存会话',
+            onClick: () => void useShell.getState().saveSessionForTab(tab.id),
+          },
+          {
+            key: 'saveAs',
+            label: '会话另存为…',
+            onClick: () => useShell.getState().saveAsForTab(tab.id),
+          },
+        ]}
+        copyMenu={[
+          {
+            key: 'toLeft',
+            label: S.folder.ctxCopyToLeft,
+            onClick: () => runOps(commandOps('copyToLeft'), S.folder.ctxCopyToLeft),
+          },
+          {
+            key: 'toRight',
+            label: S.folder.ctxCopyToRight,
+            onClick: () => runOps(commandOps('copyToRight'), S.folder.ctxCopyToRight),
+          },
+          { key: 'sep1', label: '', sep: true },
+          { key: 'h', label: S.folder.syncTitle, header: true },
+          ...SYNC_PRESETS.map((preset) => ({
+            key: preset,
+            label: SYNC_PRESET_LABELS[preset],
+            onClick: () => void openPreset(preset),
+          })),
+        ]}
+        selectMenu={[
+          {
+            key: 'all',
+            label: S.folder.selectAll,
+            onClick: () => setSelection(selectAll(visibleIds)),
+          },
+          {
+            key: 'invert',
+            label: S.folder.invertSel,
+            onClick: () => setSelection(invertSelection(selection, visibleIds)),
+          },
+          {
+            key: 'clear',
+            label: S.folder.clearSel,
+            onClick: () => setSelection(clearSelection()),
+          },
+          { key: 'sep1', label: '', sep: true },
+          {
+            key: 'mark',
+            label: markCount > 0 ? `${F.markOnly} (${markCount})` : F.markOnly,
+            onClick: () => setMarkOnly((v) => !v),
+          },
+          ...EDIT_MENU_ITEMS.filter((mi) => !mi.sep).map((mi) => ({
+            key: mi.key,
+            label: mi.label,
+            onClick: () => applyEditCommand(mi.cmd!, mi.label),
+          })),
+        ]}
+        fileMenu={[
+          {
+            key: 'compare',
+            label: F.contentCompare,
+            onClick: () => openContentComparePick(),
+          },
+          {
+            key: 'quick',
+            label: F.quickCompare,
+            onClick: () => openQuickCompare(),
+          },
+          {
+            key: 'report',
+            label: '会话报告',
+            onClick: () => useShell.getState().openReportDialog(),
+          },
+        ]}
+      />
+
       <div className="aic-folder-toolbar">
         {/* P6b：基文件夹导航（FR-DIR-003）——可编辑面包屑，点击层级/↑/⇄ 打开新会话 */}
         <BasePathBar left={folder.left} right={folder.right} onOpen={openBaseSession} />
@@ -1067,260 +1283,6 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
           <DirStatsBar snapshot={cache.getStats()} />
         ) : (
           <span style={{ color: 'var(--aic-text-dim)' }}>{S.engine.connecting}</span>
-        )}
-      </div>
-
-      {/* P6 第二行工具栏：同步预设 / 视图切换 / 显示过滤 / 名称过滤 / 选择 */}
-      <div className="aic-folder-toolbar2">
-        <span className="dim">{S.folder.syncTitle}</span>
-        {SYNC_PRESETS.map((p) => (
-          <button
-            key={p}
-            className="preset"
-            disabled={!ready}
-            title={SYNC_PRESET_LABELS[p]}
-            onClick={() => void openPreset(p)}
-          >
-            {SYNC_PRESET_LABELS[p]}
-          </button>
-        ))}
-        <span className="sep" />
-        <button
-          className={`toggle${flat ? '' : ' on'}`}
-          disabled={!ready}
-          onClick={() => {
-            setFlat(false);
-            void applyFilters({ flat: false });
-          }}
-        >
-          {S.folder.treeMode}
-        </button>
-        <button
-          className={`toggle${flat ? ' on' : ''}`}
-          disabled={!ready}
-          onClick={() => {
-            setFlat(true);
-            void applyFilters({ flat: true });
-          }}
-        >
-          {S.folder.flatMode}
-        </button>
-        <span className="sep" />
-        <select
-          className="aic-mini-select"
-          value={displayPreset}
-          disabled={!ready}
-          onChange={(e) => {
-            setDisplayPreset(e.target.value);
-            void applyFilters({ display: e.target.value });
-          }}
-        >
-          <option value="all">{S.folder.displayAll}</option>
-          <option value="diffOnly">{S.folder.displayDiff}</option>
-          <option value="sameOnly">{S.folder.displaySame}</option>
-          <option value="leftNewer">{S.folder.displayLeftNewer}</option>
-          <option value="rightNewer">{S.folder.displayRightNewer}</option>
-          <option value="leftOnly">{S.folder.displayLeftOnly}</option>
-          <option value="rightOnly">{S.folder.displayRightOnly}</option>
-        </select>
-        <button
-          className={`toggle${suppress ? ' on' : ''}`}
-          disabled={!ready}
-          title={S.folder.suppressHint}
-          onClick={() => {
-            const next = !suppress;
-            setSuppress(next);
-            void applyFilters({ suppress: next });
-          }}
-        >
-          {S.folder.suppress}
-        </button>
-        <span className="sep" />
-        <input
-          className="filter-input"
-          placeholder={S.folder.filterPlaceholder}
-          value={filterText}
-          disabled={!ready}
-          onChange={(e) => setFilterText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              setAppliedFilterText(filterText.trim());
-              void applyFilters({ filterText: filterText.trim() });
-            }
-          }}
-        />
-        <button
-          className="mini"
-          disabled={!ready || !filterText.trim()}
-          onClick={() => {
-            setAppliedFilterText(filterText.trim());
-            void applyFilters({ filterText: filterText.trim() });
-          }}
-        >
-          {S.folder.filterApply}
-        </button>
-        <button
-          className="mini"
-          disabled={!ready || (!appliedFilterText && !filterText)}
-          onClick={() => {
-            setFilterText('');
-            setAppliedFilterText('');
-            void applyFilters({ filterText: '' });
-          }}
-        >
-          {S.folder.filterClear}
-        </button>
-        <span className="sep" />
-        {/* P6b：编辑菜单（FR-DIR-050/§3.1.6 编辑菜单命令） */}
-        <span style={{ position: 'relative' }}>
-          <button className="mini" disabled={!ready} onClick={() => setEditMenuOpen((v) => !v)}>
-            {F.editMenu} ▾
-          </button>
-          {editMenuOpen && (
-            <>
-              <div
-                style={{ position: 'fixed', inset: 0, zIndex: 60 }}
-                onClick={() => setEditMenuOpen(false)}
-              />
-              <div
-                style={{
-                  position: 'absolute',
-                  top: 'calc(100% + 2px)',
-                  left: 0,
-                  zIndex: 61,
-                  background: 'var(--aic-bg-panel)',
-                  border: '1px solid var(--aic-border)',
-                  borderRadius: 6,
-                  boxShadow: '0 6px 20px rgba(0,0,0,0.3)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  minWidth: 220,
-                  padding: 4,
-                }}
-                role="menu"
-              >
-                {EDIT_MENU_ITEMS.map((mi) =>
-                  mi.sep ? (
-                    <span
-                      key={mi.key}
-                      style={{ height: 1, background: 'var(--aic-border)', margin: '3px 0' }}
-                    />
-                  ) : (
-                    <button
-                      key={mi.key}
-                      role="menuitem"
-                      style={editMenuItemStyle}
-                      onClick={() => applyEditCommand(mi.cmd!, mi.label)}
-                    >
-                      {mi.label}
-                    </button>
-                  ),
-                )}
-                <span style={{ height: 1, background: 'var(--aic-border)', margin: '3px 0' }} />
-                <button
-                  style={editMenuItemStyle}
-                  onClick={() => {
-                    setSelection(selectAll(visibleIds));
-                    setEditMenuOpen(false);
-                  }}
-                >
-                  {S.folder.selectAll}
-                </button>
-                <button
-                  style={editMenuItemStyle}
-                  onClick={() => {
-                    setSelection(invertSelection(selection, visibleIds));
-                    setEditMenuOpen(false);
-                  }}
-                >
-                  {S.folder.invertSel}
-                </button>
-                <button
-                  style={editMenuItemStyle}
-                  onClick={() => {
-                    setSelection(clearSelection());
-                    setEditMenuOpen(false);
-                  }}
-                >
-                  {S.folder.clearSel}
-                </button>
-              </div>
-            </>
-          )}
-        </span>
-        {/* R3-16：手动内容比较（FR-DIR-012「操作 > 比较内容」），方法取自生效设置 */}
-        <button
-          className="mini"
-          disabled={!ready}
-          title={F.contentCompareHint}
-          onClick={() => void runContentCompare()}
-        >
-          {F.contentCompare}
-        </button>
-        <button
-          className="mini"
-          disabled={!ready}
-          onClick={() => setSelection(selectAll(visibleIds))}
-        >
-          {S.folder.selectAll}
-        </button>
-        <button
-          className="mini"
-          disabled={!ready}
-          onClick={() => setSelection(invertSelection(selection, visibleIds))}
-        >
-          {S.folder.invertSel}
-        </button>
-        <button className="mini" disabled={!ready} onClick={() => setSelection(clearSelection())}>
-          {S.folder.clearSel}
-        </button>
-        {/* P6b：空格标记 —— 仅显示标记过滤 + 标记计数 */}
-        <span className="sep" />
-        <button
-          className={`toggle${markOnly ? ' on' : ''}`}
-          disabled={!ready}
-          title={F.markOnlyHint}
-          onClick={() => setMarkOnly((v) => !v)}
-        >
-          {F.markOnly}
-        </button>
-        {markCount > 0 && (
-          <span className="sel-chip" style={{ color: MARK_ORANGE }} title={F.markHint}>
-            {F.markedCount(markCount)}
-          </span>
-        )}
-        {(['left', 'right'] as PaneSide[]).map((side) =>
-          paneSel[side].selected.size > 0 ? (
-            <span
-              key={side}
-              className="sel-chip"
-              style={{ opacity: activeSide === side ? 1 : 0.5 }}
-              title={
-                activeSide === side
-                  ? F.paneActive(SIDE_LABEL[side])
-                  : F.paneInactive(SIDE_LABEL[side])
-              }
-            >
-              {F.paneSelChip(SIDE_LABEL[side], paneSel[side].selected.size)}
-            </span>
-          ) : null,
-        )}
-        {!flat && (
-          <>
-            <span className="sep" />
-            <button className="mini" onClick={() => void expandAllLazy()}>
-              {S.folder.expandAll}
-            </button>
-            <button
-              className="mini"
-              onClick={() => {
-                expandGeneration.current++;
-                setExpanded(collapseAll());
-              }}
-            >
-              {S.folder.collapseAll}
-            </button>
-          </>
         )}
       </div>
 
@@ -1368,6 +1330,12 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
         {renderPane('right')}
       </div>
 
+      {/* BC 式底部操作日志 */}
+      <DirLogPanel
+        entries={logEntries}
+        onClear={() => setLogEntries([])}
+      />
+
       {ctxMenu && (
         <ContextMenu
           x={ctxMenu.x}
@@ -1381,6 +1349,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
       {renameState && <RenameDialog state={renameState} />}
       {batchRenameState && <BatchRenameDialog state={batchRenameState} />}
       {quickCompareState && <QuickCompareDialog state={quickCompareState} />}
+      {pickState && <ContentComparePickDialog state={pickState} />}
       {contentCompareState && <ContentCompareDialog state={contentCompareState} />}
     </div>
   );

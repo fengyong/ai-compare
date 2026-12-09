@@ -831,6 +831,34 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
     return true;
   },
 
+  /**
+   * 重新比较（BC 工具栏「刷新」/「开始比较」）：**同一对基文件夹**重新开始比较。
+   *
+   * 换新会话句柄是必须的：引擎 dir/open 对同句柄同参数是幂等的（不重扫），
+   * 换句柄才会以新参数重开会话（→ 全递归扫描）。
+   */
+  restartFolderCompare(tabId): boolean {
+    const found = get().findTab(tabId);
+    const folder = found?.tab.folder;
+    if (!folder) return false;
+    const oldSessionId = folder.sessionId;
+    const newSessionId = engine.newSessionId('dir');
+    if (oldSessionId) {
+      releaseDirCache(oldSessionId);
+      engine.untrackSession(oldSessionId);
+      void engine.closeSession({ sessionId: oldSessionId }).catch(() => undefined);
+    }
+    set((st) => ({
+      windows: st.windows.map((w) => {
+        const tabs = w.tabs.map((t) =>
+          t.id === tabId && t.folder ? { ...t, folder: { ...t.folder, sessionId: newSessionId } } : t,
+        );
+        return { ...w, tabs, title: titleOf(w.activeTabId, tabs) };
+      }),
+    }));
+    return true;
+  },
+
   setMerge3OutputPath(tabId, path) {
     set((st) => ({
       windows: st.windows.map((w) => ({
