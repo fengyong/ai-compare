@@ -867,3 +867,33 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
 - **语义细节**：空侧行尾标志为 false（`LineTable` 为空 → `ends_with_eol()` 为 false），与 mock 的 `rightTrailingEol: false` 一致；缺侧路径判断用 `||`（同时覆盖 `null`/`undefined` 与空字符串）。
 - **门禁（本次实测）**：Rust `cargo test --workspace` **1168/0 全绿**（含新增跨四视图引擎回归 `orphan_file_opens_against_empty_side_in_all_file_views`）；`ai-protocol` 的 `generated_bindings_match_ui` 守卫通过 → `ui/src/protocol/generated/*OpenParams.ts` 确由 ts-rs 产出且与 Rust 同步；UI `vitest run` **985/0**（94 文件，含新增 3 项 `openChildFlow` 孤立项用例）；`tsc -b` 零错误；`eslint` **零错误零警告**。
 - **待实测（本轮未做）**：真实 `.app` 上双击孤立项的端到端行为（文本/表格/十六进制/图片四视图）、保存空侧后重开读落盘内容、崩溃重放参数一致性。
+
+## 拖放换比较对象（BC「拖到哪侧换哪侧」）+ 首页拖放修复（2026-12-09）
+
+- **用户需求**：① Beyond Compare 支持把一个目录拖到「目录对比」窗格、切换到拖入的目录；② 文本比较同样支持拖入切换；③ 顺带修好首页拖放（拖文件/文件夹到主页开始比较）。三项均经用户明确确认语义后实现。
+- **产品决策（本次明确记录）**：
+  1. 替换该侧根路径/文件后**在当前标签内重开比较**，不新开标签（BC 语义）；
+  2. 按**落点所在的窗格**判定左右侧，不按活动侧；
+  3. 落点判定失败时**不猜**——不瞎换侧（换错侧等于把用户的数据比到不相干的对象上）。
+- **机制要点（真机为何必须走原生通道）**：Tauri WebView 里，浏览器 DOM 的 `onDrop` / `onDragOver` 对**操作系统级文件拖放**不触发——原生窗口层（wry 的 NSDraggingDestination）先截走。必须用 `Webview.onDragDropEvent`，其 payload 直接给**绝对路径**。浏览器 mock 模式（`pnpm dev`）没有原生事件，保留 DOM 通道，两条通道并存，由 `isTauriRuntime()` 分流。
+- **落点判定**：`document.elementFromPoint(cssX, cssY)` 反查落点元素 → 读元素上的 `data-side`（左右窗格）/ `data-drop-kind`（首页类型大按钮）→ 向上冒泡找最近的带标记祖先（落点常是文字/图标等子节点）。
+- **坐标单位（本轮查证 wry 源码得出，容易踩坑）**：原生 `position` 的**单位随平台而异**，Tauri 的类型名 `PhysicalPosition` 在 macOS/Linux 上与实际单位并不一致——
+  - macOS：wry 取 NSView 的**点坐标**（逻辑像素）并按视图高度翻转 y → **已是 CSS 像素，不能再除以 devicePixelRatio**（否则 Retina 上落点偏到左上半屏，会拖到错误窗格）；
+  - Linux(GTK)：GTK 控件坐标（逻辑像素）→ 1:1；
+  - Windows：`ScreenToClient` 给的是**设备像素** → 要除以缩放比。
+  实现按平台给除数（`nativePositionDivisor()`），并加**另一种单位的兜底探测**：主规则没命中任何带标记元素时才试另一种解释，且**只在它命中带标记元素时**才采纳（落点判不出侧仍然「不猜」）。
+- **换比较对象必须换会话句柄（真实引擎实测确认）**：
+  - `dir/open` 同句柄换根路径 → 引擎回 **411 会话已存在: d1**；
+  - `text/open` 同句柄换文件 → 引擎回 **411 会话已存在且打开参数不同: t1**；
+  - 换新句柄后 `dir/open` / `text/open` 正常返回**新树**（实测 A/f.txt ⇄ B/f.txt 换成 A2/g.txt ⇄ B2/g.txt）。
+  故 `retargetFolderSide` / `retargetTextSideFile` 都换 `sessionId`，让视图的 `ensureOpened` 以新参数重建会话。
+- **旧会话必须回收**：换比较对象后旧会话没人再用 → 目录侧释放 `releaseDirCache`（行缓存 + delta 前送订阅）、文本侧释放模型缓存，两侧都 `untrackSession` + `session/close`（否则引擎侧内存只增不减，且崩溃重放会拿旧句柄继续请求）。
+- **本轮修掉的真实缺陷（自查发现，非推测）**：
+  1. **`emptySide` 被无条件清空会搞挂孤立项会话** —— 孤立项会话里 `emptySide='right'` 表示右侧是「空侧」；若用户把文件拖到**左侧**，右侧仍是空侧，清掉标记后引擎会去读一个并不存在的路径。改为**只有被替换的正是空侧时才清**（与既有 `retargetTextSide` 同一判据）。
+  2. **拖回同一个路径会白白重扫一遍** —— 换句柄 = 换会话 = 重扫；路径没变时直接忽略，不重开会话。
+  3. **类型判错会把会话换成跑不起来的路径** —— 视图只能报错，用户还得再拖一次才能恢复。新增只读 Tauri 命令 `drop_probe_path`（一次 stat，返回 `dir`/`file`/`other`/`missing`）：基文件夹只收目录、文本一侧只收文件、路径不存在另有提示。
+  4. **拖非文件内容也会触发原生 drag 事件** —— 原生 `enter` 事件才带路径（`over` 只带坐标），据此区分「拖的是文件」与「拖的是别的东西」，后者不点亮窗格高亮。
+- **实现分层**：新 `ui/src/lib/nativeDrop.ts`（原生通道 + 坐标换算 + 落点判定 + 路径类型探测）、新 `ui/src/views/folder-compare/usePaneDrop.ts`（视图接入 hook，双通道）；store 新增 `retargetFolderSide` / `retargetTextSideFile`；`FolderCompareView` / `TextCompareView` / `AlignedPane` 接 `data-side` 与 `drop-hover` 高亮；`HomeView` 接入同一通道并给类型大按钮加 `data-drop-kind`（首页在 Tauri 真机下 DOM drop 不派发，此前拖放实际是失效的）。
+- **未落盘编辑守卫**：文本比较有未落盘编辑时**拒绝**拖放替换并提示（与差异文件跳转同一判据）——拖放会换掉整个会话，编辑不能被悄悄丢弃。只拦内容守卫，命名会话参数变脏不作为拦截理由。
+- **门禁（本次实测）**：UI `vitest run` **1017/0**（97 文件，含新增 3 文件 33 项：`nativeDrop.dom.test.ts` 坐标/落点/单位兜底、`dropRetargetFlow.test.ts` 换侧编排与脏编辑守卫、`usePaneDrop.dom.test.tsx` DOM 通道）；`tsc -b` 零错误；`eslint` 零错误零警告；Rust `cargo test --workspace` **全绿**；Tauri 壳 `cargo test` 24/0。真实引擎端到端验证了 411 与换句柄两条路径。
+- **待实测（本轮未做）**：真实 `.app` 上从 Finder 拖目录到文件夹比较窗格、拖文件到文本比较窗格、拖到首页类型大按钮的端到端行为（含落点坐标在真机上的最终校验、悬停高亮、类型不符提示）。
