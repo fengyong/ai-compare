@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { sessionService } from '../../session/service';
-import { KIND_META, type SessionKind } from '../../session/model';
+import { KIND_META, isSessionKind, type SessionKind } from '../../session/model';
 import { viewRegistry, type ViewPlugin } from '../../shell/viewRegistry';
 import { useShell } from '../../shell/store';
 import { extractPathsFromDataTransfer, pickTwoPaths } from './dropPaths';
@@ -10,6 +10,8 @@ import { S } from '../../strings';
 import { isMockEngineActive } from '../../ipc/engineProcess';
 import { resolveAppDirs, TauriFileStore } from '../../session/storageAdapter';
 import { seedDemoDirs } from '../../lib/demoSeed';
+import { isTauriRuntime } from '../../lib/env';
+import { subscribeNativeDragDrop } from '../../lib/nativeDrop';
 
 /**
  * 主页视图（FR-HOME-001，BC 风格）：
@@ -153,11 +155,13 @@ export function HomeView() {
     }
   };
 
-  const onDrop = async (e: React.DragEvent, kind?: SessionKind) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setDragOver(false);
-    const paths = await extractPathsFromDataTransfer(e.dataTransfer);
+  /**
+   * 拖入路径 → 填充左右路径 / 直接开对应类型的会话。
+   *
+   * DOM 通道（浏览器 mock）与原生通道（Tauri 真机）共用这一段语义，
+   * 只是取路径的来源不同。
+   */
+  const applyDroppedPaths = async (paths: string[], kind?: SessionKind): Promise<void> => {
     // D2：文本编辑只取第一个文件（拖入多文件时不猜"打开哪一个集合"）
     if (kind === 'text-edit') {
       const first = paths[0];
@@ -183,6 +187,44 @@ export function HomeView() {
       else openFolderTab(pair.left, pair.right);
     }
   };
+  // 原生通道的回调在订阅时定型，但要用最新一次渲染的闭包（base/路径等）
+  const applyRef = useRef(applyDroppedPaths);
+  applyRef.current = applyDroppedPaths;
+
+  const onDrop = async (e: React.DragEvent, kind?: SessionKind) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOver(false);
+    // Tauri 真机：系统文件拖放走原生通道（DOM drop 不派发），此处让给原生通道
+    if (isTauriRuntime()) return;
+    const paths = await extractPathsFromDataTransfer(e.dataTransfer);
+    await applyDroppedPaths(paths, kind);
+  };
+
+  // 原生拖放通道（Tauri 真机）：系统级文件拖放在 WebView 里不派发 DOM drop，
+  // 必须走 Webview.onDragDropEvent（payload 直接给绝对路径）。
+  // 落点类型由元素上的 data-drop-kind 决定（拖到某个类型大按钮＝以该类型打开）。
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let dispose: (() => void) | null = null;
+    let cancelled = false;
+    void subscribeNativeDragDrop(
+      (paths, target) => {
+        setDragOver(false);
+        const kind = isSessionKind(target.kind) ? target.kind : undefined;
+        void applyRef.current(paths, kind);
+      },
+      () => setDragOver(true),
+      () => setDragOver(false),
+    ).then((unlisten) => {
+      if (cancelled) unlisten();
+      else dispose = unlisten;
+    });
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
+  }, []);
 
   return (
     <div
@@ -209,6 +251,8 @@ export function HomeView() {
                 key={p.id}
                 className={`aic-type-btn${p.implemented ? '' : ' disabled'}`}
                 disabled={!p.implemented}
+                // 原生拖放通道靠它判定「拖到哪个类型大按钮」
+                data-drop-kind={p.id}
                 title={p.implemented ? `${p.title}（可拖入两个路径直接开始）` : (p.phaseNote ?? '')}
                 onClick={() => startKind(p.id)}
                 onDrop={(e) => void onDrop(e, p.id)}

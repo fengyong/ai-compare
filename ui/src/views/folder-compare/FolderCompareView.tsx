@@ -89,6 +89,8 @@ import { copyText } from './clipboard';
 import { F } from './localStrings';
 import { registerFolderView, type FolderViewActions } from './folderViewBus';
 import { nextDirDiffIndex } from './dirDiffNav';
+import { usePaneDrop } from './usePaneDrop';
+import { probePathKind } from '../../lib/nativeDrop';
 
 /**
  * 文件夹比较视图（docs/03 §3.4.2 folder-compare / P6 完备化 + P6b 遗留批）：
@@ -185,6 +187,31 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
   const setNotice = useShell((st) => st.setNotice);
   // P6b：基文件夹导航（FR-DIR-003）——复用既有 store 动作（新标签 = 新会话）
   const openFolderTab = useShell((st) => st.openFolderTab);
+  // 拖放换基文件夹（BC 语义：拖到哪一侧就换哪一侧，在当前标签内重开比较）
+  const retargetFolderSide = useShell((st) => st.retargetFolderSide);
+
+  // ---- 拖放：把目录拖到某个窗格 → 替换该侧基文件夹并重开比较 ----
+  const { hoverSide } = usePaneDrop({
+    onDropOnPane: (side, path) => {
+      void (async () => {
+        // 基文件夹只能是目录：拖文件进来会得到一个跑不起来的会话，
+        // 视图只能报错，用户还得再拖一次才能恢复。
+        const kind = await probePathKind(path);
+        if (kind === 'missing') {
+          setNotice(S.folder.dropPathMissing);
+          return;
+        }
+        if (kind !== null && kind !== 'dir') {
+          setNotice(S.folder.dropNotFolder);
+          return;
+        }
+        // 拖回同一个路径＝无变化：不重开会话（换句柄重扫一遍纯属浪费）
+        if (folder[side] === path) return;
+        if (!retargetFolderSide(tab.id, side, path)) return;
+        setNotice(S.folder.dropReplacedBase(side === 'left' ? S.folder.leftTag : S.folder.rightTag, path));
+      })();
+    },
+  });
 
   // sessionId 由客户端分配（生成协议 DirOpenParams），标签创建时即确定；
   // delta 前送在 dir/open 之前挂好，无应答/首批通知的竞态
@@ -852,7 +879,10 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     const headRef = side === 'left' ? leftHeadRef : rightHeadRef;
     const sel = paneSel[side];
     return (
-      <div className={`aic-dir-pane${activeSide === side ? ' active' : ''}`} data-side={side}>
+      <div
+        className={`aic-dir-pane${activeSide === side ? ' active' : ''}${hoverSide === side ? ' drop-hover' : ''}`}
+        data-side={side}
+      >
         <div className="aic-dir-pane-head" ref={headRef}>
           <div className="aic-dir-grid" style={{ minWidth: PANE_MIN_WIDTH }}>
             {/* P6b：表头排序（FR-DIR-042）——两侧共用排序规格以保持行对齐 */}

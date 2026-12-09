@@ -79,6 +79,8 @@ export interface AlignedPaneProps {
   initial: PaneContentInput;
   hooks: AlignedPaneHooks;
   registerHandle(handle: AlignedPaneHandle | null): void;
+  /** 拖放悬停高亮：该侧将被拖入的文件替换 */
+  dropHover?: boolean;
 }
 
 function docLines(doc: Text): string[] {
@@ -87,7 +89,14 @@ function docLines(doc: Text): string[] {
   return out;
 }
 
-export function AlignedPane({ side, head, initial, hooks, registerHandle }: AlignedPaneProps) {
+export function AlignedPane({
+  side,
+  head,
+  initial,
+  hooks,
+  registerHandle,
+  dropHover,
+}: AlignedPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const dataRef = useRef<PaneContentInput>(initial);
@@ -267,7 +276,7 @@ export function AlignedPane({ side, head, initial, hooks, registerHandle }: Alig
   }, []);
 
   return (
-    <div className="aic-pane">
+    <div className={`aic-pane${dropHover ? ' drop-hover' : ''}`} data-side={side}>
       <div className="aic-pane-head" title={head}>
         {head}
       </div>

@@ -221,6 +221,16 @@ export interface TabsSlice {
   activate(tabId: string): void;
   /** 另存文件为后改指标签上的该侧路径/名称/标题（R3-04：会话保存与关闭守卫据此取正确目标） */
   retargetTextSide(tabId: string, side: 'left' | 'right', path: string): void;
+  /**
+   * 拖放替换文件夹比较的某一侧基文件夹（BC 语义：拖到哪侧换哪侧，在当前标签内重开）。
+   * 换句柄 → 视图按新路径重建引擎 dir 会话。返回是否真的切换了。
+   */
+  retargetFolderSide(tabId: string, side: 'left' | 'right', path: string): boolean;
+  /**
+   * 拖放替换文本比较的某一侧文件（换句柄 → 视图按新路径重开引擎 text 会话）。
+   * 有未落盘编辑时拒绝切换并提示，返回 false。
+   */
+  retargetTextSideFile(tabId: string, side: 'left' | 'right', path: string): boolean;
   /** 子会话差异文件遍历（FR-DIR-071）：跳到父会话下一/上一差异文件对，可先整文件复制到对侧 */
   navigateDiffFile(tabId: string, dir: 'next' | 'prev', copyTo?: 'left' | 'right'): Promise<void>;
   /** 记录三向合并的"合并到"目标（R3-20：下次保存默认预填该路径） */

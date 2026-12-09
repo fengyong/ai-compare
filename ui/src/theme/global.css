@@ -399,6 +399,12 @@ input:focus {
   display: flex;
   flex-direction: column;
 }
+/* 拖放悬停：该侧窗格将被替换（BC 语义：拖到哪侧换哪侧） */
+.aic-dir-pane.drop-hover {
+  outline: 2px dashed var(--aic-accent, #3b82f6);
+  outline-offset: -2px;
+  background: color-mix(in srgb, var(--aic-accent, #3b82f6) 6%, transparent);
+}
 /* 单侧三列：名称 / 大小 / 已修改（两侧同构，行按名称对齐） */
 .aic-dir-grid {
   display: grid;
@@ -816,6 +822,12 @@ input:focus {
 }
 .aic-pane:last-child {
   border-right: none;
+}
+/* 拖放悬停：该侧窗格将被拖入的文件替换（BC 语义：拖到哪侧换哪侧） */
+.aic-pane.drop-hover {
+  outline: 2px dashed var(--aic-accent, #3b82f6);
+  outline-offset: -2px;
+  background: color-mix(in srgb, var(--aic-accent, #3b82f6) 6%, transparent);
 }
 .aic-pane-head {
   padding: 3px 10px;

@@ -108,6 +108,8 @@ import { registerTextView } from './textViewBus';
 import { LineDetailsPanel, type LineDetailsCursor } from './LineDetailsPanel';
 import type { LineDetailsMode } from './lineDetailsModel';
 import { CompareStatusBar } from './CompareStatusBar';
+import { usePaneDrop } from '../folder-compare/usePaneDrop';
+import { probePathKind } from '../../lib/nativeDrop';
 
 type FindMatch = { pane: 'left' | 'right'; line: number; from: number; to: number };
 type FindInfo = { matches: FindMatch[]; compiled: CompiledQuery; error: string | null };
@@ -133,6 +135,32 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   const text = tab.text!;
   const [error, setError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  /** 拖放：把文件拖到某个窗格 → 替换该侧文件并重开比较（BC 语义） */
+  const retargetTextSideFile = useShell((st) => st.retargetTextSideFile);
+  const setNotice = useShell((st) => st.setNotice);
+  const { hoverSide } = usePaneDrop({
+    onDropOnPane: (side, path) => {
+      void (async () => {
+        // 文本比较的一侧只能是文件：拖目录进来会得到一个跑不起来的会话
+        const kind = await probePathKind(path);
+        if (kind === 'missing') {
+          setNotice(S.folder.dropPathMissing);
+          return;
+        }
+        if (kind !== null && kind !== 'file') {
+          setNotice(S.folder.dropNotFile);
+          return;
+        }
+        // 拖回同一个路径＝无变化：不重开会话
+        if (text[side].path === path) return;
+        // 有未落盘编辑时 store 会拒绝切换并自行提示（这里不要再覆盖提示）
+        if (!retargetTextSideFile(tab.id, side, path)) return;
+        setNotice(
+          S.folder.dropReplacedFile(side === 'left' ? S.folder.leftTag : S.folder.rightTag, path),
+        );
+      })();
+    },
+  });
   /** UI 渲染版本号（model 存 ref，重 diff 后自增触发渲染） */
   const [uiVersion, setUiVersion] = useState(0);
   const [navIndex, setNavIndex] = useState(-1);
@@ -1600,6 +1628,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
             onSelection: () => syncCursor('left'),
           }}
           registerHandle={registerPaneHandle('left')}
+          dropHover={hoverSide === 'left'}
         />
         <AlignedPane
           side="right"
@@ -1615,6 +1644,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
             onSelection: () => syncCursor('right'),
           }}
           registerHandle={registerPaneHandle('right')}
+          dropHover={hoverSide === 'right'}
         />
         <OverviewBar
           rows={derived.rows}

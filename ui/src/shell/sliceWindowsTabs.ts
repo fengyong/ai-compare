@@ -15,7 +15,7 @@ import { deleteTextSession, getTextSession, isTextModified } from '../views/text
 import { basename, joinPath } from '../lib/env';
 import { S } from '../strings';
 import { useShell } from './store';
-import { closeGuardKind, firstPendingGuard, guardOf } from './closeGuard';
+import { closeGuardKind, firstPendingGuard, guardOf, hasContentEdits } from './closeGuard';
 import { resolveViewKind } from './settings/formatsModel';
 import { effectiveFormatsFromSettings } from './settings/formatsRuntime';
 import { effectiveRulesFor } from '../views/text-compare/rulesRuntime';
@@ -744,6 +744,91 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
         return { ...w, tabs, title: titleOf(w.activeTabId, tabs) };
       }),
     }));
+  },
+
+  /**
+   * 拖放替换某一侧的比较对象（BC 语义：拖到哪一侧就换哪一侧）。
+   *
+   * 文件夹比较：替换该侧基文件夹并**在当前标签内**重开比较（不新开标签）。
+   * 引擎侧 dir 会话按「打开参数指纹」复用，换根路径必须换句柄，否则引擎会
+   * 拿旧参数命中幂等缓存、返回旧树。因此这里换新的 sessionId，让视图的
+   * ensureOpened 以新参数重建会话。
+   *
+   * 文本比较：替换该侧文件路径，同样换句柄（text/open 同样按参数指纹幂等）。
+   *
+   * 两条路径都要回收旧会话：换比较对象后旧会话没人再用，不关就是引擎侧内存
+   * 泄漏（且崩溃重放会拿旧句柄继续请求）。
+   */
+  retargetFolderSide(tabId, side, path): boolean {
+    const found = get().findTab(tabId);
+    const folder = found?.tab.folder;
+    if (!folder) return false;
+    const oldSessionId = folder.sessionId;
+    const newSessionId = engine.newSessionId('dir');
+    if (oldSessionId) {
+      // 目录会话另有 UI 侧行缓存与 delta 前送订阅要一起释放
+      releaseDirCache(oldSessionId);
+      engine.untrackSession(oldSessionId);
+      void engine.closeSession({ sessionId: oldSessionId }).catch(() => undefined);
+    }
+    set((st) => ({
+      windows: st.windows.map((w) => {
+        const tabs = w.tabs.map((t) => {
+          if (t.id !== tabId || !t.folder) return t;
+          const next = {
+            ...t.folder,
+            [side]: path,
+            // 换根路径 = 换会话句柄：引擎 dir/open 按参数指纹幂等，
+            // 同句柄换路径会命中旧缓存返回旧树。
+            sessionId: newSessionId,
+          };
+          const title = `${basename(next.left)} ⇄ ${basename(next.right)}`;
+          return { ...t, folder: next, title };
+        });
+        return { ...w, tabs, title: titleOf(w.activeTabId, tabs) };
+      }),
+    }));
+    return true;
+  },
+
+  /** 拖放替换文本比较的某一侧文件（换句柄 → 视图按新路径重开引擎会话） */
+  retargetTextSideFile(tabId, side, path): boolean {
+    const found = get().findTab(tabId);
+    const text = found?.tab.text;
+    if (!text || !found) return false;
+    // 未落盘的编辑不能被拖放悄悄丢弃（与差异文件跳转同一判据）。
+    // 只拦内容守卫：命名会话参数变了本来就该变脏，那是提示用户「会话已变」，
+    // 不是拦住拖放的理由。
+    const model = getTextSession(text.sessionId);
+    if (hasContentEdits(found.tab) || (model && isTextModified(model))) {
+      get().setNotice(S.text.dropDirty);
+      return false;
+    }
+    const oldSessionId = text.sessionId;
+    const newSessionId = engine.newSessionId('text');
+    // 旧会话按关闭标签的同一套清理（句柄注销 + 模型缓存释放 + 幂等 close）
+    engine.untrackSession(oldSessionId);
+    deleteTextSession(oldSessionId);
+    void engine.closeSession({ sessionId: oldSessionId }).catch(() => undefined);
+    set((st) => ({
+      windows: st.windows.map((w) => {
+        const tabs = w.tabs.map((t) => {
+          if (t.id !== tabId || !t.text) return t;
+          const next = {
+            ...t.text,
+            [side]: { path, name: basename(path) },
+            sessionId: newSessionId,
+            // 只有被替换的正是「空侧」时才清标记：空侧换成真实文件后不再有
+            // 空侧概念；若换的是另一侧，空侧仍是空侧（否则引擎会去读一个
+            // 并不存在的路径，把孤立项会话搞挂）。
+            emptySide: t.text.emptySide === side ? undefined : t.text.emptySide,
+          };
+          return { ...t, text: next, title: `${basename(next.left.path)}（${S.tab.textTitleSuffix}）` };
+        });
+        return { ...w, tabs, title: titleOf(w.activeTabId, tabs) };
+      }),
+    }));
+    return true;
   },
 
   setMerge3OutputPath(tabId, path) {

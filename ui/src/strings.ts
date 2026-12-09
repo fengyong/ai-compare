@@ -418,6 +418,12 @@ export const S = {
     unknown: '未知',
     openFail: '打开失败',
     dirNotSupported: '目录/压缩包行不支持文本子会话（压缩包展开属 P12）',
+    /** 拖放替换比较对象后的提示（BC 语义：拖到哪侧换哪侧） */
+    dropReplacedBase: (side: string, path: string) => `已把${side}侧基文件夹切换为 ${path}`,
+    dropReplacedFile: (side: string, path: string) => `已把${side}侧文件切换为 ${path}`,
+    dropNotFolder: '只能拖入文件夹',
+    dropNotFile: '只能拖入文件',
+    dropPathMissing: '拖入的路径不存在',
     stats: {
       same: '相同',
       contentDiff: '内容不同',
@@ -529,6 +535,8 @@ export const S = {
     copyRightNext: '复制文件到右侧并打开下一个差异',
     copyLeftNext: '复制文件到左侧并打开下一个差异',
     navDirty: '当前文件有未保存的修改，请先保存或放弃后再跳转差异文件',
+    /** 拖放替换某一侧文件时的未保存编辑拦截（拖放会换掉整个会话，编辑不能被悄悄丢弃） */
+    dropDirty: '当前文件有未保存的修改，请先保存或放弃后再拖入替换',
     noDiffFiles: '父文件夹会话中没有差异文件',
     noMoreDiffFiles: '没有更多差异文件',
     navCopyTitle: '复制并打开下一个差异文件',
