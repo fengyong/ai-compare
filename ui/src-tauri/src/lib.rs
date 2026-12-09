@@ -308,6 +308,38 @@ fn engine_stop(state: State<'_, EngineState>) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// 拖放路径类型探测
+//
+// 系统文件拖放（Webview.onDragDropEvent）只给绝对路径，不给类型。拖放换比较
+// 对象前必须先判类型：目录才能当文件夹比较的基文件夹，普通文件才能作文本比较
+// 的一侧。类型判错会把会话换成一个跑不起来的路径，视图只能报错，用户还得再
+// 拖一次才能恢复。
+//
+// 只读：只做一次 stat（跟随符号链接），不读内容、不写任何东西。
+// ---------------------------------------------------------------------------
+
+/// 路径类型 → 字符串（前端契约）：
+/// - `dir`：目录（可作文件夹比较的基文件夹）
+/// - `file`：普通文件（可作文本比较的一侧）
+/// - `other`：存在但既不是目录也不是普通文件（socket / fifo 等）
+/// - `missing`：路径不存在或不可访问
+#[tauri::command]
+fn drop_probe_path(path: String) -> String {
+    match std::fs::metadata(Path::new(&path)) {
+        Ok(m) => {
+            if m.is_dir() {
+                "dir".to_string()
+            } else if m.is_file() {
+                "file".to_string()
+            } else {
+                "other".to_string()
+            }
+        }
+        Err(_) => "missing".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 设置文件存取（SET-001 / ADR-005）：设置目录 + 便携模式 + 原子写 + .bak
 // 语义对齐 ui/src/session/storage.ts 的 AtomicWritePlan（前端纯函数层单测）。
 // Tauri 壳只做字节级文件 IO，不做任何 JSON 解析（对齐 ADR-003 壳=管道的边界）。
@@ -556,7 +588,8 @@ pub fn run() {
             settings_write,
             settings_write_bytes,
             settings_delete,
-            native_menu_set_enabled
+            native_menu_set_enabled,
+            drop_probe_path
         ])
         .setup(|app| {
             let (menu, state) = build_native_menu(app.handle())?;
