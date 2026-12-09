@@ -7,6 +7,7 @@ import type { DirMergeExecuteResult } from '../../protocol/types';
 import type { Tab } from '../../shell/store';
 import { useShell } from '../../shell/store';
 import { S } from '../../strings';
+import { DirCaret } from '../folder-compare/rowIcons';
 import {
   applyDecisionToTree,
   decisionAffectsSubtree,
@@ -614,7 +615,8 @@ function MergeRowLine({
             if (isDir) onToggle();
           }}
         >
-          {isDir ? (expanded ? '▾' : '▸') : ''}
+          {/* Finder 同款：细折角箭头（此前是实心三角字符 ▸/▾） */}
+          {isDir && <DirCaret open={expanded} />}
         </span>
         {row.name}
         <i className="cat-badge">{catLabel}</i>

@@ -1025,10 +1025,12 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
 ## 目录展开/折叠图标改 Finder 式细折角；图片按 Finder 显示缩略图（2026-12-09）
 
 - **用户诉求**：「包括目录的展开和折叠的图标,都应该参考 finder」+「图片文件按 Finder 显示缩略图」。
-- **展开/折叠图标（UI）**：此前用的是实心三角字符 `▸/▾` → 改成自绘**描边细折角** SVG（Finder 的 disclosure triangle 观感）：
+- **展开/折叠图标（UI）**：此前用的是实心三角字符 `▸/▾` → 改成自绘**描边细折角** SVG（按 Finder 列表视图 disclosure 三角形的形制自绘；**未与 Finder 并排逐像素比对**）：
   - 新 `DirCaret({open})`（`ui/src/views/folder-compare/rowIcons.tsx`）：收起 `M6.2 3.6 10.4 8l-4.2 4.4`（右向）、展开 `M3.6 6.2 8 10.4l4.4-4.2`（下向）；
   - `FolderCompareView.tsx` 的 `PaneRowCells` 改用 `<DirCaret open={expanded} />`；
   - 样式 `.aic-dir-caret`（flex 居中）+ `.aic-dir-caret-svg`（11px、stroke 1.7、round）。
+  - **同源修法同步到合并视图**：`FolderMergeView.tsx` 的目录行展开/折叠也从字符 `▸/▾` 换成同一个 `DirCaret`（同一诉求下的同类目录树）；首页会话树（`SessionTreePanel`）是会话而非文件系统目录，保持原样。
+  - 点击区域仍是外层 `.aic-dir-caret`（14px 宽，`onClick` → `onToggleDir()`），换成 SVG 不影响命中。
 - **图片缩略图（壳侧，改用 macOS ImageIO）**：
   - **为什么换掉 `image` crate**：纯 Rust 解码器只认 png/jpeg 等少数格式，HEIC/HEIF/TIFF/BMP/ICO 会**静默回退成类型图标**（白名单里有但解不了 → 看不出差别）；ImageIO 是 Finder/QuickLook 的同款解码器，原生支持这些格式。
   - `image_thumbnail()`：`CGImageSourceCreateThumbnailAtIndex` 降采样解码（**大图不整图入内存**）+ `kCGImageSourceCreateThumbnailWithTransform`（自动应用 EXIF 方向）+ `CGImageDestination` 编码 PNG → base64 data URL；边长 32px，小图不放大。
@@ -1046,7 +1048,7 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
     - `images/logo.png` → 32×32 圆形 logo 缩略图；
     - `/System/Library/CoreServices/DefaultDesktop.heic` → 32×16 **HEIC 缩略图**（旧 `image` crate 路径对 HEIC 只能回退成类型图标，这条已根除）；
     - `settings.toml`（非图片）→ 32×32 的系统类型图标（正确回退）；
-    - `/tmp` → 32×32 蓝色系统文件夹图标（带别名角标，与 Finder 一致）。
+    - `/tmp` → 32×32 蓝色系统文件夹图标（`/tmp` 是 `/private/tmp` 的别名 → 图标带别名角标，符合 macOS 惯例）。
   - 临时测试已在提交前删除（`git diff` 中无残留）。
 - **如实登记（待人工实测）**：
   1. **app 窗口内的最终观感未实拍**（屏幕锁定）——展开演示目录 `images/` 目录，肉眼确认行内是图片缩略图、目录行左侧是细折角；
