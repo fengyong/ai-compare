@@ -478,6 +478,17 @@ export const S = {
     contentPickScopeSelected: (n: number) => `已选择 ${n} 项`,
     contentPickScopeAll: '全部已配对文件',
     contentCompareNoComparable: '所选项没有可比内容（单侧文件/目录不参与内容比较）',
+    // ---- BC 式路径栏（可编辑下拉框 + 最近使用历史）----
+    pathLeft: '左',
+    pathRight: '右',
+    pathPlaceholder: '输入路径后回车',
+    pathHistory: '最近使用',
+    pathHistoryEmpty: '（还没有用过的路径）',
+    pathUp: '上一级',
+    pathSwap: '交换左右',
+    pathInvalid: '路径不存在',
+    pathNotDir: '文件夹比较的基路径必须是目录',
+    pathChanged: (side: string, path: string) => `已把${side}侧基文件夹切换为 ${path}`,
     stats: {
       same: '相同',
       contentDiff: '内容不同',

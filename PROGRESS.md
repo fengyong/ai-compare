@@ -939,3 +939,32 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
 - **真机取证中发现并修掉的真实缺陷**（`3d3cbc8`）：状态栏永远停在「扫描中 N / N」、BC 的「成功比较 N 个项目。在 X 秒内完成。」永不出现 —— 根因是 UI **完全没有订阅 `dir/progress`**（惰性会话的 dir/open 应答 scanState=running，完成/取消只能靠 dir/progress 推进）。已补 `subscribeDirProgress` + `DirRowCache.applyProgress`（cancelled 也算终态，否则状态栏永久卡住）+ `protocol/types.ts` re-export 生成的 `DirProgressEvent`。回归：`dirRowCache.test.ts` +1、`FolderCompareView.dom.test.tsx` +1（dir/open 应答 running → 收到 dir/progress(completed) → 汇总行出现）。UI 门禁升到 **1034/0**。
 - **待实测（交由用户人工实测）**：真实 `.app` 上的文件夹比较窗口与 BC 逐项对照（BC 本体已从 `/Applications` 删除，需重新安装后对照）；「选择内容」对话框真机交互（开前置框 → 换方法 → 勾选隐藏项 → 开始）；`native_menu_set_profile` 真机路径（切标签时菜单档案跟着变）；修复后的「成功比较 N 个项目」汇总行在真机出现；真机 OS 拖放（沿用上一轮结论，见上）。
 - **测试数据**：`/tmp/aic-e2e/L` 与 `/tmp/aic-e2e/R`（含 `sub/deep/{same,diff}.txt` 与顶层 `top.txt`，用于验证「选中目录 → 递归比较其后代、且不含目录外文件」）；`/tmp/aic-drag`（拖放手测，沿用上一轮）。
+
+## BC 式路径栏（可输入 + 历史下拉）与目录树「文件/目录不同图标」（2026-12-09）
+
+- **用户诉求（本轮两条）**：
+  1. 「beyondcompare 在对比目录的时候,文件和目录是不一样的图标.你现在完全一样」；
+  2. 目录比较的两个目录地址栏要像 BC：**默认能直接输入**路径，**也能选择曾经使用过的目录或文件**（历史下拉）。
+- **行图标（`rowIcons.tsx` 新增）**：此前 `PaneRowCells` 对每一行都渲染同一个彩色圆点（`.aic-dot`），文件与目录完全无法区分 —— 现在按 `EntryKind` 分形：
+  - 目录 = **文件夹**图标（收起/展开两态，展开时前板前移）；
+  - 文件 = **折角文档**图标；
+  - 符号链接 = 文档 + 角上跳转箭头。
+  图标为自绘描边 SVG（非 BC 美术资源），描边取 `currentColor` → 颜色**自动跟随行状态**（same 黑 / diff 红 / orphan 紫 / filtered 青绿），统计栏的 `.aic-dot` 图例**保持不变**。
+  ⚠️ 事实登记：本地 VFS 的 `metadata` 跟随符号链接 → 真机扫描里软链按 **file** 上报（实测 `/tmp/aic-e2e/L/link-to-top.txt` 显示的是文档图标），故软链分支目前实际不可达（保留给 FTP/zip 等会回报 symlink 的源）。
+- **路径栏（`BasePathBar.tsx` 重写）**：从「面包屑 chips + ✎」改为 BC 式 **combo**：
+  - 每侧 = 标签（左/右）+ **可直接输入的路径框**（回车提交、Escape 还原）+ **▼ 最近使用下拉** + **↑ 上一级**；行尾 **⇄ 交换左右**。
+  - 下拉按条目探测类型并给**不同图标**（目录=文件夹 / 文件=文档 / 缺失=打叉文档），当前路径加粗。
+  - 长路径用 `direction:rtl` 从**尾部**截断；文本前加 **LRM（U+200E）** 否则开头的 `/` 会被 bidi 挪到行尾（真机实测发现并修复）。
+- **提交语义改为「就地重比较」（对齐 BC）**：此前改路径会**新开标签**（BC 是当前标签内换掉这一侧并重开比较）。现在：
+  - 改某一侧 → `retargetFolderSide(tabId, side, path)`（换句柄 → 视图按新参数重建引擎会话 → 全递归重扫）；
+  - 交换左右 → **新增** `retargetFolderSides(tabId, left, right)`（两侧一起换、**只换一次句柄、只关一次旧会话**）；
+  - 工具栏「交换」按钮此前走 `swapSides`（只换字符串、不换句柄 → 引擎会话仍是旧参数、树是旧的），一并改为走 `retargetFolderSides`。
+- **路径校验**：提交前用既有的只读 Tauri 命令 `drop_probe_path`（`probePathKind`）判类型 —— 不存在 → 「路径不存在」；是文件/其他 → 「文件夹比较的基路径必须是目录」；**探测通道不可用（非 Tauri 环境返回 null）→ 不阻塞提交**。基路径必须是目录是引擎侧的硬约束（`dir/open` 的根必须是目录）。
+- **历史（MRU）真正会积累**：此前 `recordOpened` **只被命名会话调用**，临时开的文件夹比较从不进 MRU → 历史永远是空的。现在 `openFolderTab` / `retargetFolderSide` / `retargetFolderSides` 都登记 MRU；并新增 `sessionService.getMruPathsAll()` —— **跨会话类型合并**（目录比较的基路径下拉里因此能同时出现目录与文件，符合 BC「路径下拉是全局最近位置」的口径）。
+- **门禁（本次实测）**：UI `vitest run` **1056/0**（101 文件，含新增 `basePathBar.dom.test.tsx` 7 项、`rowIcons.dom.test.tsx` 2 项、`pathBarActions.test.ts` 6 项、`FolderCompareView.dom.test.tsx` +4 项路径提交/校验用例、`service.test.ts` +1 项跨类型 MRU 合并）；`tsc -b` 零错误；`eslint` 零错误零警告；Rust `cargo test --workspace` 全绿；Tauri 壳 `cargo test` 24/0。
+- **真机截图取证（安装版 `/Applications/ai-compare.app`，纯点击驱动，未用合成键盘）**：
+  - 路径栏：两侧 combo + ▼ + ↑ 均在位，输入框显示完整路径；
+  - ▼ 下拉：「最近使用」标题 + 3 条历史（各自带**文件夹图标**，当前项加粗），长路径尾部截断且开头 `/` 完整；
+  - 点选历史条目 → **就地重比较**：左基文件夹切成 `/tmp/aic-e2e/L`，日志出现「重新比较: /tmp/aic-e2e/L」，底部提示「已把左侧基文件夹切换为 /tmp/aic-e2e/L」，**没有新开标签**；
+  - 行图标：目录行=文件夹图标、文件行=折角文档图标（config.json 红=内容不同，DEMO-GUIDE.md 黑=相同），中央 gutter 仍有 `=` / `≠`。
+- **待人工实测**：「浏览…」原生文件选择器（未实现：无 `tauri-plugin-dialog`，本轮只做「输入 + 历史下拉」）；路径下拉里选中**文件**条目时提示「必须是目录」但不能直接比较（BC 支持文件⇄目录比较，属引擎层能力，未做）。

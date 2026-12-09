@@ -30,10 +30,11 @@ import {
   trackSession,
 } from '../../ipc/engineProcess';
 import { formatSize, formatTime } from '../../lib/env';
+import { sessionService } from '../../session/service';
 import { S } from '../../strings';
 import { ensureDirCacheAttached } from './dirRowCache';
 import { DirStatsBar } from './DirStatsBar';
-import { statusDotClass, statusVisual, toneClass } from './statusDisplay';
+import { statusVisual, toneClass } from './statusDisplay';
 import {
   buildOpsForCommand,
   hasIrreversible,
@@ -100,6 +101,7 @@ import {
   type ContentComparePickState,
 } from './ContentComparePickDialog';
 import { BasePathBar } from './BasePathBar';
+import { RowIcon } from './rowIcons';
 import { renamesToOps } from './renameTemplate';
 import { copyText } from './clipboard';
 import { F } from './localStrings';
@@ -190,12 +192,16 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
   const folder = tab.folder!;
   const openChild = useShell((st) => st.openChild);
   const setNotice = useShell((st) => st.setNotice);
-  // P6b：基文件夹导航（FR-DIR-003）——复用既有 store 动作（新标签 = 新会话）
-  const openFolderTab = useShell((st) => st.openFolderTab);
   // 拖放换基文件夹（BC 语义：拖到哪一侧就换哪一侧，在当前标签内重开比较）
   const retargetFolderSide = useShell((st) => st.retargetFolderSide);
+  // 路径栏「交换左右」：两侧一起换（一次换句柄 → 一次重开比较）
+  const retargetFolderSides = useShell((st) => st.retargetFolderSides);
   // 重新比较（BC 工具栏「刷新」）：换新会话句柄 → 引擎全递归重扫
   const restartFolderCompare = useShell((st) => st.restartFolderCompare);
+
+  // BC 式路径栏的「最近使用」下拉：全类型 MRU 合并（目录与文件同列）
+  const [pathHistory, setPathHistory] = useState(() => sessionService.getMruPathsAll());
+  useEffect(() => sessionService.subscribe(() => setPathHistory(sessionService.getMruPathsAll())), []);
 
   // ---- 拖放：把目录拖到某个窗格 → 替换该侧基文件夹并重开比较 ----
   const { hoverSide } = usePaneDrop({
@@ -663,13 +669,40 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     runOps(buildOpsForCommand(cmd, allRows, new Set([row.id])), title);
   };
 
-  // ---- P6b：基文件夹导航（FR-DIR-003）——面包屑/上一级/交换侧 → 新会话 ----
-  const openBaseSession = (newLeft: string, newRight: string): void => {
-    if (!newLeft.trim() || !newRight.trim()) {
-      setNotice(F.navInvalidPath);
+  // ---- BC 式基路径栏：输入/历史下拉 → **就地**重比较（换该侧基文件夹） ----
+  // BC 改基路径不是「新开会话」，而是当前标签内换掉这一侧并重开比较；
+  // 引擎 dir/open 按参数指纹幂等，换路径必须换 sessionId（retargetFolderSide 负责）。
+  const applyBasePath = (side: 'left' | 'right', raw: string): void => {
+    const p = raw.trim();
+    if (!p) {
+      setNotice(S.folder.pathInvalid);
       return;
     }
-    openFolderTab(newLeft, newRight);
+    void (async () => {
+      // 基路径必须是目录（引擎只接受目录根）：文件/不存在 → 明确提示，不换会话
+      const kind = await probePathKind(p);
+      if (kind === 'missing') {
+        setNotice(S.folder.pathInvalid);
+        return;
+      }
+      if (kind !== null && kind !== 'dir') {
+        setNotice(S.folder.pathNotDir);
+        return;
+      }
+      if (folder[side] === p) return;
+      if (!retargetFolderSide(tab.id, side, p)) return;
+      setNotice(S.folder.pathChanged(side === 'left' ? S.folder.pathLeft : S.folder.pathRight, p));
+    })();
+  };
+
+  // ---- BC 式路径栏「交换左右」：两侧一起换（一次换句柄 → 一次重开比较） ----
+  const swapBaseSides = (): void => {
+    const st = useShell.getState();
+    const t = st.findTab(tab.id)?.tab;
+    if (!t?.folder) return;
+    if (!retargetFolderSides(tab.id, t.folder.right, t.folder.left)) return;
+    // 命名会话的参数变了 → 标脏（关闭守卫/保存闭环据此提示）
+    if (t.sessionLink) st.markDirty(tab.id, true);
   };
 
   // ---- P6b：复制文件名/路径（FR-DIR-066；clipboard 降级提示） ----
@@ -1193,7 +1226,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
           expandGeneration.current++;
           setExpanded(collapseAll());
         }}
-        onSwapSides={() => useShell.getState().swapSides(tab.id)}
+        onSwapSides={swapBaseSides}
         onRefresh={() => restartFolderCompare(tab.id)}
         onStop={() => cancelEngineSession(cache.sessionId)}
         sessionMenu={[
@@ -1277,8 +1310,14 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
       />
 
       <div className="aic-folder-toolbar">
-        {/* P6b：基文件夹导航（FR-DIR-003）——可编辑面包屑，点击层级/↑/⇄ 打开新会话 */}
-        <BasePathBar left={folder.left} right={folder.right} onOpen={openBaseSession} />
+        {/* BC 式基路径栏（FR-DIR-003）：可编辑 combo + 最近使用下拉 + 上一级 + 交换左右 */}
+        <BasePathBar
+          left={folder.left}
+          right={folder.right}
+          history={pathHistory}
+          onSetPath={applyBasePath}
+          onSwap={swapBaseSides}
+        />
         {ready ? (
           <DirStatsBar snapshot={cache.getStats()} />
         ) : (
@@ -1389,7 +1428,6 @@ function PaneRowCells({
   const isDir = row.kind === 'dir';
   const isSuppressed = row.suppressed;
   const nameClass = isSuppressed ? 'aic-status-filtered' : toneClass(vis.tone);
-  const dotClass = isSuppressed ? 'filtered' : statusDotClass[vis.tone];
   return (
     <>
       <span
@@ -1407,7 +1445,8 @@ function PaneRowCells({
           {isDir ? (expanded ? '▾' : '▸') : ''}
         </span>
         <span className="aic-dir-name">
-          <i className={`aic-dot ${dotClass}`} />
+          {/* BC：目录 = 文件夹图标，文件 = 文档图标（此前所有行都是同一个圆点） */}
+          <RowIcon kind={row.kind} open={isDir && expanded} />
           <span className="fname">{row.name}</span>
           {marked && <span style={markBadgeStyle}>{F.markedBadge}</span>}
           {isSuppressed && <span className="sup-badge">{S.folder.suppressedBadge}</span>}

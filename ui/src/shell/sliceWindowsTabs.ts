@@ -13,6 +13,7 @@ import { deleteMergeSession } from '../views/merge3/mergeSave';
 import { deleteFolderMergeSession } from '../views/folder-merge/mergeSession';
 import { deleteTextSession, getTextSession, isTextModified } from '../views/text-compare/textModel';
 import { basename, joinPath } from '../lib/env';
+import { sessionService } from '../session/service';
 import { S } from '../strings';
 import { useShell } from './store';
 import { closeGuardKind, firstPendingGuard, guardOf, hasContentEdits } from './closeGuard';
@@ -376,6 +377,8 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
         activeWindowId: opts.windowId ? targetId : st.activeWindowId,
       };
     });
+    // BC 的路径下拉是「最近使用过的位置」：打开即登记，历史才会累积起来
+    void sessionService.recordOpened('folder-compare', { left, right });
   },
 
   /**
@@ -788,6 +791,47 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
         return { ...w, tabs, title: titleOf(w.activeTabId, tabs) };
       }),
     }));
+    // 换过基文件夹即算「最近使用过」，登记进 MRU（BC 路径下拉的数据源）
+    const after = get().findTab(tabId);
+    if (after?.tab.folder) {
+      void sessionService.recordOpened('folder-compare', {
+        left: after.tab.folder.left,
+        right: after.tab.folder.right,
+      });
+    }
+    return true;
+  },
+
+  /**
+   * 同时替换两侧基文件夹（BC 路径栏「交换左右」/ 两侧一起改）。
+   *
+   * 与 `retargetFolderSide` 的差别：一次换句柄完成两侧替换 —— 交换侧时若
+   * 分两次单侧替换，会换两次句柄、关两次会话，中间那次重开是白扫。
+   */
+  retargetFolderSides(tabId, left, right): boolean {
+    const found = get().findTab(tabId);
+    const folder = found?.tab.folder;
+    if (!folder) return false;
+    if (folder.left === left && folder.right === right) return false;
+    const oldSessionId = folder.sessionId;
+    const newSessionId = engine.newSessionId('dir');
+    if (oldSessionId) {
+      releaseDirCache(oldSessionId);
+      engine.untrackSession(oldSessionId);
+      void engine.closeSession({ sessionId: oldSessionId }).catch(() => undefined);
+    }
+    set((st) => ({
+      windows: st.windows.map((w) => {
+        const tabs = w.tabs.map((t) => {
+          if (t.id !== tabId || !t.folder) return t;
+          const next = { ...t.folder, left, right, sessionId: newSessionId };
+          const title = `${basename(left)} ⇄ ${basename(right)}`;
+          return { ...t, folder: next, title };
+        });
+        return { ...w, tabs, title: titleOf(w.activeTabId, tabs) };
+      }),
+    }));
+    void sessionService.recordOpened('folder-compare', { left, right });
     return true;
   },
 

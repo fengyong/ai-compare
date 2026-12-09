@@ -794,6 +794,163 @@ input:focus {
   overflow: hidden;
 }
 
+/* ---- BC 式行图标：目录 = 文件夹，文件 = 文档（此前所有行都是同一个圆点） ----
+   描边取 currentColor：行名所在单元格已按状态着色，图标自动跟随行状态。 */
+.aic-row-icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.25;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  opacity: 0.9;
+}
+.aic-path-icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.25;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  color: var(--aic-text-dim);
+}
+.aic-path-icon.missing {
+  color: var(--aic-st-diff);
+}
+
+/* ---- BC 式基路径栏：每侧一个「可编辑下拉框（combo）」 ---- */
+.aic-path-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.aic-path-combo {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 0;
+  border: 1px solid var(--aic-border);
+  border-radius: 4px;
+  background: var(--aic-bg);
+  padding: 1px 2px 1px 0;
+}
+.aic-path-combo:focus-within {
+  border-color: var(--aic-accent);
+}
+.aic-path-combo-tag {
+  font-size: 10px;
+  color: var(--aic-text-dim);
+  border-right: 1px solid var(--aic-border);
+  padding: 0 5px;
+  flex: none;
+  user-select: none;
+}
+.aic-path-combo-input {
+  flex: 1 1 auto;
+  min-width: 60px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--aic-text);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+.aic-path-combo-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--aic-text-dim);
+  cursor: pointer;
+}
+.aic-path-combo-btn:hover,
+.aic-path-combo-btn.on {
+  background: var(--aic-bg-raised);
+  color: var(--aic-text);
+}
+.aic-path-combo-btn svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.aic-path-combo-menu {
+  position: absolute;
+  top: calc(100% + 3px);
+  left: 0;
+  z-index: 40;
+  min-width: 260px;
+  max-width: 520px;
+  max-height: 320px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border: 1px solid var(--aic-border);
+  border-radius: 5px;
+  background: var(--aic-bg-panel);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+}
+.aic-path-combo-menu-title {
+  font-size: 10px;
+  color: var(--aic-text-dim);
+  padding: 2px 6px 4px;
+  user-select: none;
+}
+.aic-path-combo-menu-empty {
+  font-size: 11px;
+  color: var(--aic-text-dim);
+  padding: 4px 6px;
+}
+.aic-path-combo-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--aic-text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  padding: 3px 6px;
+  cursor: pointer;
+}
+.aic-path-combo-item:hover {
+  background: var(--aic-accent-soft);
+}
+.aic-path-combo-item.current {
+  font-weight: 600;
+}
+.aic-path-combo-item .p {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+
 /* P6：抑制过滤器青绿还原（FR-DIR-035） */
 .aic-status-filtered {
   color: var(--aic-st-filtered);

@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as engine from '../../ipc/engineProcess';
+import * as nativeDrop from '../../lib/nativeDrop';
 import { resetShellForTest, useShell, type Tab } from '../../shell/store';
 import type { DirRow } from '../../protocol/types';
 import { S } from '../../strings';
@@ -144,4 +145,56 @@ it('后台扫描完成（dir/progress）→ 底部日志出现 BC 式「成功�
     onProgress?.({ sessionId: SID, phase: 'completed', scanned: 1 });
   });
   await waitFor(() => expect(screen.getByText(/成功比较 1 个项目/)).toBeTruthy());
+});
+
+/** 当前唯一的 folder 标签（BC：改路径就地重比较，不新开标签） */
+function folderTab(): { left?: string; right?: string } | undefined {
+  const t = useShell
+    .getState()
+    .windows.flatMap((w) => w.tabs)
+    .find((t) => t.kind === 'folder');
+  return t?.folder;
+}
+function folderTabCount(): number {
+  return useShell.getState().windows.flatMap((w) => w.tabs).filter((t) => t.kind === 'folder').length;
+}
+
+it('路径栏输入路径回车 → 就地换该侧基文件夹（不新开标签）', async () => {
+  vi.spyOn(nativeDrop, 'probePathKind').mockResolvedValue('dir');
+  render(<FolderCompareView tab={tab} />);
+  const input = screen.getByLabelText(S.folder.pathLeft);
+  fireEvent.change(input, { target: { value: '/New' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  await waitFor(() => expect(folderTab()?.left).toBe('/New'));
+  expect(folderTab()?.right).toBe('/R');
+  expect(folderTabCount()).toBe(1);
+});
+
+it('基路径指向文件 → 提示「必须是目录」，不换会话', async () => {
+  vi.spyOn(nativeDrop, 'probePathKind').mockResolvedValue('file');
+  render(<FolderCompareView tab={tab} />);
+  const input = screen.getByLabelText(S.folder.pathLeft);
+  fireEvent.change(input, { target: { value: '/some/file.txt' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  await waitFor(() => expect(useShell.getState().notice).toBe(S.folder.pathNotDir));
+  expect(folderTab()?.left).toBe('/L');
+});
+
+it('基路径不存在 → 提示「路径不存在」，不换会话', async () => {
+  vi.spyOn(nativeDrop, 'probePathKind').mockResolvedValue('missing');
+  render(<FolderCompareView tab={tab} />);
+  const input = screen.getByLabelText(S.folder.pathLeft);
+  fireEvent.change(input, { target: { value: '/nope' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  await waitFor(() => expect(useShell.getState().notice).toBe(S.folder.pathInvalid));
+  expect(folderTab()?.left).toBe('/L');
+});
+
+it('探测通道不可用（非 Tauri 环境返回 null）→ 不阻塞提交', async () => {
+  vi.spyOn(nativeDrop, 'probePathKind').mockResolvedValue(null);
+  render(<FolderCompareView tab={tab} />);
+  const input = screen.getByLabelText(S.folder.pathLeft);
+  fireEvent.change(input, { target: { value: '/Whatever' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  await waitFor(() => expect(folderTab()?.left).toBe('/Whatever'));
 });

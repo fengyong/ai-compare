@@ -391,6 +391,23 @@ export class SessionService {
     };
   }
 
+  /**
+   * 全部会话类型的最近路径（BC 的路径下拉是全局的：目录与文件同列一份）。
+   *
+   * 目录比较的基路径下拉要能选到「曾经用过的目录或文件」——文件来自文本/
+   * 图片等会话类型的 MRU，所以这里把各 kind 的 MRU 合并去重（保持先进在前）。
+   */
+  getMruPathsAll(): { left: string[]; right: string[] } {
+    const left: string[] = [];
+    const right: string[] = [];
+    for (const kind of SESSION_KINDS) {
+      const p = this.getMruPaths(kind);
+      for (const v of p.left) if (!left.includes(v)) left.push(v);
+      for (const v of p.right) if (!right.includes(v)) right.push(v);
+    }
+    return { left, right };
+  }
+
   /** 打开会话/路径时登记：命名会话进 MRU sessions；路径按类型进 MRU paths */
   async recordOpened(kind: SessionKind, specs: SessionSpecs, sessionId?: string): Promise<void> {
     const max = this.stateDoc.mru.max;

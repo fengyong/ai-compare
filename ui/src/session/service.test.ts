@@ -131,6 +131,22 @@ describe('session/SessionService', () => {
     expect(svc.getMruPaths('folder-compare').left[0]).toBe('/L5');
   });
 
+  it('getMruPathsAll：跨类型合并（目录与文件同列一份，去重）', async () => {
+    const { svc } = await makeService();
+    await svc.recordOpened('folder-compare', { left: '/dir/L', right: '/dir/R' });
+    await svc.recordOpened('text-compare', { left: '/file/a.txt', right: '/file/b.txt' });
+    await svc.recordOpened('text-compare', { left: '/dir/L', right: '/file/a.txt' });
+
+    const all = svc.getMruPathsAll();
+    // 目录比较的基路径下拉要能选到「曾经用过的目录或文件」
+    expect(all.left).toContain('/dir/L');
+    expect(all.left).toContain('/file/a.txt');
+    expect(all.right).toContain('/dir/R');
+    expect(all.right).toContain('/file/b.txt');
+    // 去重：/dir/L 只出现一次
+    expect(all.left.filter((p) => p === '/dir/L')).toHaveLength(1);
+  });
+
   it('作用域写回：session / kind / global 三层各自落位并合并生效', async () => {
     const { svc } = await makeService();
     const node = await svc.saveSession(folderCompareInput());

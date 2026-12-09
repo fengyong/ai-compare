@@ -227,6 +227,11 @@ export interface TabsSlice {
    */
   retargetFolderSide(tabId: string, side: 'left' | 'right', path: string): boolean;
   /**
+   * 同时替换两侧基文件夹（BC 路径栏「交换左右」：两侧一起换，只需一次换句柄）。
+   * 返回是否真的切换了。
+   */
+  retargetFolderSides(tabId: string, left: string, right: string): boolean;
+  /**
    * 拖放替换文本比较的某一侧文件（换句柄 → 视图按新路径重开引擎 text 会话）。
    * 有未落盘编辑时拒绝切换并提示，返回 false。
    */
