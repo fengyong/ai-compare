@@ -854,3 +854,16 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
 - **真机实测**：重打包重装并签名通过；冷启动首个动作 = 文本编辑 → 视图正常渲染（README.md / UTF-8 / 3 行 / 工具栏齐备），**无 411、无 panic**；原生菜单 46 项齐备；「新建标签页」点击后标签栏出现两个主页标签。
 - **遗留（如实登记）**：「关于/需求与文档」仍是状态栏提示而非对话框；视图未注册时 `activeXView()?.method()` 静默无反应；50 条命令的测试覆盖仍偏低（本轮只补 2 条回归 + 4 条新用例），全面补测未做。
 - 详细结论表与验收记录：`docs/BC-VISUAL-MENU-PLAN-2026-12-02.md` 的「命令表逐项审计」章节。
+
+## 孤立项「存在侧 vs 空侧」子会话（2026-12-09，review 后提交）
+
+- **用户需求**：文件夹比较中的孤立项（另一侧不存在）双击只弹提示「孤立项（另一侧不存在），无法打开子会话」，无法打开子会话。用户判定不符合 BC：孤立文件也应能打开，另一侧按空内容比较，以便直接看到存在侧多出的全部内容。
+- **产品决策（本次明确记录）**：孤立**文件**允许打开子会话，另一侧按空内容比较；孤立**目录**仍走展开（`openRow` 对 `kind === 'dir'` 提前 `toggleDir` 返回，不进 `openChild`）。此前 `247647c` 的保守拦截在此推翻。
+- **实现分层**：协议层四类 OpenParams 增可选 `emptySide: "left" | "right"`（`engine/ai-protocol/src/types.rs`，`serde(default, skip_serializing_if)` + `ts(optional)`，缺省保持「路径不存在仍报错」的普通语义）；引擎层只在**显式收到** `emptySide` 时才把该侧按空内容读（`read_decoded_or_empty` / `read_text_or_empty` / `read_bytes_or_empty`，普通 NotFound、权限、编码错误均如实返回）；图片另加 `picture::diff_bytes_or_empty`（空字节侧按 0×0 画布参与 diff，非空但损坏的图片仍报解码错误，不把真实文件问题伪装成空侧）；UI 层从孤立行算 `emptySide`（缺侧沿用存在侧相对路径）并贯通标签数据、四类视图、`trackSession` 崩溃重放、编码切换、命名会话保存与重开。
+- **本轮修掉的真实缺陷（review 发现，非推测）**：
+  1. **编码切换会读错文件** —— `TextCompareView` 的 `onEncodingChange` 用渲染快照 `text.emptySide` 重开引擎；空侧保存成真实文件后 `retargetTextSide` 已清掉 `emptySide`，但闭包仍持旧值 → 已落盘的真实文件被当空侧读，右侧显示为空。改为从 store 读最新标签。
+  2. **浏览器 mock 与真实引擎分叉** —— `mockEngine` 只在文本路径处理 `emptySide`，表格/十六进制/图片三路完全忽略 → 演示模式下孤立表格与普通表格无异。已四视图对齐（含统计、分页行/字节状态、图片尺寸）。
+  3. **死字符串** —— `S.text.orphanHint` 移除拦截后成为无引用文案，已删除。
+- **语义细节**：空侧行尾标志为 false（`LineTable` 为空 → `ends_with_eol()` 为 false），与 mock 的 `rightTrailingEol: false` 一致；缺侧路径判断用 `||`（同时覆盖 `null`/`undefined` 与空字符串）。
+- **门禁（本次实测）**：Rust `cargo test --workspace` **1168/0 全绿**（含新增跨四视图引擎回归 `orphan_file_opens_against_empty_side_in_all_file_views`）；`ai-protocol` 的 `generated_bindings_match_ui` 守卫通过 → `ui/src/protocol/generated/*OpenParams.ts` 确由 ts-rs 产出且与 Rust 同步；UI `vitest run` **985/0**（94 文件，含新增 3 项 `openChildFlow` 孤立项用例）；`tsc -b` 零错误；`eslint` **零错误零警告**。
+- **待实测（本轮未做）**：真实 `.app` 上双击孤立项的端到端行为（文本/表格/十六进制/图片四视图）、保存空侧后重开读落盘内容、崩溃重放参数一致性。
