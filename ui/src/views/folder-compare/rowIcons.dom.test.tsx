@@ -5,7 +5,7 @@
  */
 import { cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, expect, it } from 'vitest';
-import { RowIcon, SystemRowIcon } from './rowIcons';
+import { RowIcon, SystemRowIcon, DirCaret } from './rowIcons';
 import { __setSystemIconCache, clearSystemIconCache } from './systemIcon';
 
 afterEach(() => {
@@ -61,4 +61,21 @@ it('没有系统图标 / 无路径 → 回退自绘图标', () => {
   const absent = render(<SystemRowIcon path={null} kind="file" />).container;
   expect(absent.querySelector('img.aic-row-icon-img')).toBeNull();
   expect(absent.querySelector('svg.aic-row-icon')).toBeTruthy();
+});
+
+it('目录展开/折叠用 Finder 式细折角（不用实心三角字符）', () => {
+  const closed = render(<DirCaret open={false} />).container;
+  const open = render(<DirCaret open />).container;
+
+  // 两者都是自绘 SVG（不是 ▸/▾ 字符）
+  expect(closed.querySelector('svg.aic-dir-caret-svg')).toBeTruthy();
+  expect(open.querySelector('svg.aic-dir-caret-svg')).toBeTruthy();
+  expect(closed.textContent).toBe('');
+
+  // 收起 → 指向右；展开 → 指向下（形状不同）
+  const dClosed = pathData(closed);
+  const dOpen = pathData(open);
+  expect(dClosed).not.toBe(dOpen);
+  expect(dClosed).toContain('M6.2 3.6'); // 右向折角
+  expect(dOpen).toContain('M3.6 6.2'); // 下向折角
 });

@@ -101,7 +101,7 @@ import {
   type ContentComparePickState,
 } from './ContentComparePickDialog';
 import { PathCombo, SwapSidesButton } from './BasePathBar';
-import { SystemRowIcon } from './rowIcons';
+import { DirCaret, SystemRowIcon } from './rowIcons';
 import { renamesToOps } from './renameTemplate';
 import { copyText } from './clipboard';
 import { F } from './localStrings';
@@ -1453,7 +1453,8 @@ function PaneRowCells({
             onToggleDir();
           }}
         >
-          {isDir ? (expanded ? '▾' : '▸') : ''}
+          {/* Finder 同款：细折角箭头（此前是实心三角字符） */}
+          {isDir && <DirCaret open={expanded} />}
         </span>
         <span className="aic-dir-name">
           {/* BC：目录 = 文件夹图标，文件 = 文档图标（此前所有行都是同一个圆点）；

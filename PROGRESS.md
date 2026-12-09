@@ -1021,3 +1021,34 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
 - **门禁（本次实测）**：Tauri 壳 `cargo test` **29/0**（新增 4 项：base64 与标准实现一致、目录能取到图标、**不同类型文件给出不同图标**（目录 / .png / .txt 三者互异 → 证明是按类型的文档图标而非常量）、重复请求命中缓存）；UI `vitest run` **1081/0**（104 文件，新增 `systemIcon.test.ts` 3 项）；`tsc -b` 零错误；`eslint` 零错误零警告；Rust `cargo test --workspace` **1170/0 全绿**。
 - **真机实拍确认（安装版 `/Applications/ai-compare.app`）**：目录比较两棵树的目录行已显示 **macOS 蓝色系统文件夹图标**（`.hidden` / `archives` / `binary` / `data` / `db` / `docs` / `encoding` …），与 Finder 一致；行名仍按状态着色（相同黑 / 不同红 / 孤立紫）。
 - **如实登记**：真机只实拍了**目录行**（文件行在演示树的可滚动区下方，GUI 自动化期间本机其它应用反复抢焦点，未能稳定滚到）；文件行的图标与目录行走同一代码路径，类型差异由壳侧单测（.png/.txt/目录三者图标互异）覆盖。系统图标按类型给，**不再带状态色**（像 Finder）；状态仍由行名颜色表达。
+
+## 目录展开/折叠图标改 Finder 式细折角；图片按 Finder 显示缩略图（2026-12-09）
+
+- **用户诉求**：「包括目录的展开和折叠的图标,都应该参考 finder」+「图片文件按 Finder 显示缩略图」。
+- **展开/折叠图标（UI）**：此前用的是实心三角字符 `▸/▾` → 改成自绘**描边细折角** SVG（Finder 的 disclosure triangle 观感）：
+  - 新 `DirCaret({open})`（`ui/src/views/folder-compare/rowIcons.tsx`）：收起 `M6.2 3.6 10.4 8l-4.2 4.4`（右向）、展开 `M3.6 6.2 8 10.4l4.4-4.2`（下向）；
+  - `FolderCompareView.tsx` 的 `PaneRowCells` 改用 `<DirCaret open={expanded} />`；
+  - 样式 `.aic-dir-caret`（flex 居中）+ `.aic-dir-caret-svg`（11px、stroke 1.7、round）。
+- **图片缩略图（壳侧，改用 macOS ImageIO）**：
+  - **为什么换掉 `image` crate**：纯 Rust 解码器只认 png/jpeg 等少数格式，HEIC/HEIF/TIFF/BMP/ICO 会**静默回退成类型图标**（白名单里有但解不了 → 看不出差别）；ImageIO 是 Finder/QuickLook 的同款解码器，原生支持这些格式。
+  - `image_thumbnail()`：`CGImageSourceCreateThumbnailAtIndex` 降采样解码（**大图不整图入内存**）+ `kCGImageSourceCreateThumbnailWithTransform`（自动应用 EXIF 方向）+ `CGImageDestination` 编码 PNG → base64 data URL；边长 32px，小图不放大。
+  - **格式判定交给 ImageIO 嗅探**（`CGImageSource` 能打开且帧数 > 0），不再维护扩展名白名单 → 消除「白名单里有但解不了就静默回退」的坑。
+  - `file_icons` 改 `async` 命令 + `spawn_blocking`：解码是 IO/CPU 密集活，放主线程会卡 UI。
+  - 依赖：`objc2-image-io` / `objc2-core-foundation`（仅 macOS target）；`image` crate 降为 **dev-dependency**（只用于测试造样本）。
+- **顺带修一个内存问题（review 时实测暴露）**：系统类型图标此前走 `TIFFRepresentation`，拿到的是系统图标的**最大表示 1024×1024（实测单个 508 KB）** → 一个几百行的目录树就是几百 MB。改为**显式光栅化到 32×32**（`NSBitmapImageRep` 位图 + `drawInRect`）：实测文件夹图标 508 KB → **1.3 KB**（32×32），`.toml` 类型图标 1.9 KB。新增单测锁死这个行为。
+- **门禁（本次实测）**：
+  - Tauri 壳 `cargo test` **33/0**（新增 `系统图标光栅化到32px_不吃内存`；原有 8 项图标测试全绿）；
+  - UI `npx vitest run` **1084/0**（104 文件；`rowIcons.dom.test.tsx` 新增 1 项断言 `DirCaret` 收起/展开形状不同、且不是字符三角）；
+  - `tsc -b` 零错误；`eslint` 零错误零警告；Rust `cargo test --workspace` **31 组 test result: ok / 0 失败**。
+- **取证方式（**未**在 app 窗口内实拍，原因：本机屏幕处于锁定态 `CGSSessionScreenIsLocked=true`，`screencapture` 全屏只得到黑图，窗口级/区域级抓图亦失败）**：
+  - 改用**真实代码路径导出**：临时加单测跑通 `icon_for_path`，把演示目录的真实产出物落盘后肉眼核对 →
+    - `images/banner.png` → 32×11 渐变横幅（**图片内容本身**，不是类型图标）；
+    - `images/logo.png` → 32×32 圆形 logo 缩略图；
+    - `/System/Library/CoreServices/DefaultDesktop.heic` → 32×16 **HEIC 缩略图**（旧 `image` crate 路径对 HEIC 只能回退成类型图标，这条已根除）；
+    - `settings.toml`（非图片）→ 32×32 的系统类型图标（正确回退）；
+    - `/tmp` → 32×32 蓝色系统文件夹图标（带别名角标，与 Finder 一致）。
+  - 临时测试已在提交前删除（`git diff` 中无残留）。
+- **如实登记（待人工实测）**：
+  1. **app 窗口内的最终观感未实拍**（屏幕锁定）——展开演示目录 `images/` 目录，肉眼确认行内是图片缩略图、目录行左侧是细折角；
+  2. **折角与 Finder 的逐像素比对未做**（需真机打开 Finder 列表视图并排对照）；BC 本体已从 `/Applications` 删除，与 BC 的最终逐项对照要等重装 BC；
+  3. 缩略图边长 32px、显示时缩到 15px，是按「列表视图小图标」取的；BC 的大图标模式（Icon view）下的取图尺寸未单独处理。

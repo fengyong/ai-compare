@@ -772,15 +772,25 @@ input:focus {
   white-space: nowrap;
 }
 
-/* 目录树展开箭头 */
+/* 目录树展开箭头（Finder 同款：细折角，此前是实心三角字符 ▸/▾） */
 .aic-dir-caret {
   width: 14px;
   flex: none;
-  text-align: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--aic-text-dim);
   cursor: pointer;
-  font-size: 10px;
   user-select: none;
+}
+.aic-dir-caret-svg {
+  width: 11px;
+  height: 11px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .aic-dir-caret.empty {
   visibility: hidden;

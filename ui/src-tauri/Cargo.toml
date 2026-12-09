@@ -32,6 +32,9 @@ objc2-app-kit = { version = "0.3", features = [
     "NSWorkspace",
     "NSImage",
     "NSBitmapImageRep",
+    "NSImageRep",
+    "NSGraphics",
+    "NSGraphicsContext",
 ] }
 objc2-foundation = { version = "0.3", features = [
     "NSString",
@@ -39,9 +42,26 @@ objc2-foundation = { version = "0.3", features = [
     "NSDictionary",
     "NSGeometry",
 ] }
+# 图片缩略图走 macOS ImageIO（Finder / QuickLook 同款解码器）：
+# 原生支持 HEIC/TIFF/BMP/ICO，降采样解码，自动应用 EXIF 方向。
+objc2-image-io = "0.3.2"
+# CFString/CFNumber/CFData/CFDictionary/CFURL：拼 ImageIO 的选项字典与输出缓冲
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFString",
+    "CFNumber",
+    "CFData",
+    "CFDictionary",
+    "CFURL",
+] }
 
 [dev-dependencies]
 tempfile = "3"
+# 只在测试里用来造图片样本（运行时不再依赖它）
+image = { version = "0.25.10", default-features = false, features = [
+    "png",
+    "bmp",
+] }
 
 [profile.release]
 codegen-units = 1

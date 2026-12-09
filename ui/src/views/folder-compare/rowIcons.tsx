@@ -98,6 +98,24 @@ export function PathIcon({ kind }: { kind: PathIconKind }) {
 }
 
 /**
+ * 目录展开/折叠箭头（对齐 Finder 的 disclosure triangle）。
+ *
+ * 此前用的是实心三角字符（▸/▾），Finder 用的是**细折角**（› / ⌄），
+ * 且尺寸更小、颜色更淡 —— 这里改成自绘描边 SVG。
+ */
+export function DirCaret({ open }: { open: boolean }) {
+  return (
+    <svg className="aic-dir-caret-svg" viewBox="0 0 16 16" aria-hidden="true">
+      {open ? (
+        <path d="M3.6 6.2 8 10.4l4.4-4.2" />
+      ) : (
+        <path d="M6.2 3.6 10.4 8l-4.2 4.4" />
+      )}
+    </svg>
+  );
+}
+
+/**
  * 目录树行的图标：**系统图标优先**（macOS Finder 同款：按文件类型给图标），
  * 取不到时回退自绘的文件夹/文档图标。
  *
