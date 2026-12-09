@@ -901,3 +901,38 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
   1. `CGEvent` 合成鼠标按下/移动/抬起：Finder 根本不建立 `NSDraggingSession`（无拖放会话就没有 `draggingEntered`/`performDragOperation`，目标窗口收不到文件），对照实验（拖到 Finder 窗口应复制出目录）同样失败，证明问题在合成手段而非应用；
   2. 自建 `NSDraggingSession`（`public.file-url` 粘贴板，正是 wry `collect_paths` 认的类型）+ `CGEvent` 驱动鼠标：拖放会话仍未送达目标（对照实验同样未复制成功）。
   两条路线都卡在「合成不出 OS 级文件拖放」，**不是应用侧代码的可疑点**；应用侧逻辑（原生事件 → 坐标换算 → `data-side` 落点 → 换侧动作）已由单测覆盖，坐标单位规则也已按 wry 源码逐平台核对（macOS 为逻辑像素，不除 `devicePixelRatio`）。最终以**人工真机实测**为准，测试数据已备在 `/tmp/aic-drag`（`src/`、`dst/` 两个目录与其下的 `a.txt`/`b.txt`）。
+
+## 目录比较全递归 + BC 版式对齐 + 两步「比较内容」（2026-12-09）
+
+- **用户诉求**（本轮三条）：
+  1. 「默认打开两个目录，他也能显示明显差异。选择之后，还会进行这样基于规则的比较，我们似乎少了这一步」→ BC 的**两步**内容比较（前置「选择内容」对话框）。
+  2. 「你先看好 Beyond Compare 的菜单布局，我们要做到几乎一模一样」→ 菜单栏版式。
+  3. 目录比较要**递归全面比较**（此前 UI 固定 `depth: 1`，只比较顶层）。
+- **BC 基准取证方式**：本机 BC5 的**截图逐项拆解** + **AX 枚举菜单栏**（菜单名/顺序/子项）。
+  - 菜单栏（文件夹比较上下文）：`Apple | Beyond Compare | 会话 | 操作 | 编辑 | 搜索 | 视图 | 工具 | 窗口 | 帮助` —— **无「文件」菜单**，且**上下文相关**（非比较上下文只有 7 项）。
+  - 工具栏：16 个「图标 + 图下文字」按钮 + 右侧「过滤: [条件] 过滤 不过滤」。
+  - 底部：带边框的**操作日志**面板（`加载比较: L <-> R` / `成功比较 N 个项目。在 X.XX 秒内完成。`）+ 状态栏。
+  - 「比较内容」前置对话框：标题「选择内容:」+ 两侧摘要（169 个文件/73 个文件夹/3.79 MB）+「操作: 比较选择文件、文件夹的内容。」+ 单选（CRC 比较 / 二进制比较 / 基于规则的比较）+ 过滤说明 +「在操作中包含隐藏的项目」+ 取消/开始。
+  - ⚠️ **BC 已从 `/Applications` 被删除**（本轮中途发现，`open -a` 报 No such file）→ 本轮的 BC 对照**无法再实地复核**，实现以**此前已取证的截图 + AX 记录**为准；真机与 BC 的最终逐项对照待 BC 重新安装后再做。
+- **引擎改动**（`c0e964c`）：
+  - `dir/open` **未显式给 depth = 全递归**（BC 语义；判据看原始 JSON 是否含 depth 键，DTO 缺省是 Some(1)）；显式 depth:1 = 仅顶层（P0 语义，保留）。
+  - `compare_content` 支持**目录 id** → 递归比较其下所有文件（此前目录被跳过 = 点了没反应）；符号链接不参与内容比较。
+  - 修 `EntryKind::Symlink` 未覆盖导致的编译错误。
+  - **修测试辅助 `open_cc`**：此前丢弃 `Handled` → **后台 pump 从不启动** → 后台扫描不跑 → 后代永远不进 arena（惰性会话的「全递归」根本无从验证）。现与 `server.rs` 一致：首批 delta 入队后再启动 pump。
+- **原生菜单改动**（`d9d863c`）：引入**菜单档案**（`MenuProfile::Folder` / `Text`）——
+  - 「文件」菜单（保存文件/另存文件为）**只在 text 档案**出现；文件夹比较档案 = BC 的 8 个菜单，顺序一致；
+  - 新命令 `native_menu_set_profile`：档案变化时重建菜单并重新应用 enabled 集；档案未变只更新 enabled；旧壳无该命令时前端退回仅同步 enabled。
+  - 「复制到左侧/右侧」按 BC 归入**操作**菜单（原先在编辑菜单里）。
+  - Web 菜单（`menuModel.ts`）同步 BC 顺序；「文件」组无可用命令时整组隐藏 → 文件夹比较上下文渲染顺序与 BC 一致。
+- **UI 改动**（`9689114`）：
+  - 新 `FolderToolbar.tsx`：BC 式 16 个图标按钮 + 右侧过滤区；图标为**自绘描边 SVG**（非 BC 美术资源）；可访问名用完整动作名（aria-label「全部展开」），图下文字用 BC 短名（「展开」）。
+  - 新 `DirLogPanel.tsx`：底部操作日志（带时间戳的事件行 + 齿轮按钮）。
+  - 新 `ContentComparePickDialog.tsx`：BC 两步「选择内容」前置对话框。
+  - 新数据面（`contentCompare.ts`）：`compareSideSummary`（两侧文件数/文件夹数/体积）、`descendantFileIds`、`compareTargetIdsWithOptions`（**客户端展开目录** → 才能按行级 hidden 标记过滤隐藏项；引擎侧展开做不到）。
+  - 打开即全递归（UI 不再传 depth:1）→ 顶层立即可见 + 后台全量扫描。
+  - 新命令 `folder.restartCompare`（重新比较）/ `folder.compareContent`（比较内容…），经 `folderViewBus` 调视图内真实动作。
+  - 右键「比较内容」不再因未选文件而禁用（选中目录 → 递归比较其下所有文件）。
+  - 文案归属：新文案一律进 `ui/src/strings.ts`（`S.folder.tb.*` / `S.folder.contentPick*`），工具栏与日志面板不再硬编码中文。
+- **门禁（本次实测）**：UI `vitest run` **1032/0**（98 文件，含新增 `ContentComparePickDialog.dom.test.tsx` 3 项 + `contentCompare.test.ts` 新增 8 项 + `commandBehavior.test.ts` 新增 3 项）；`tsc -b` 零错误；`eslint` **零错误零警告**；Rust `cargo test --workspace` **1170/0 全绿**（含新增 2 个引擎回归）；Tauri 壳 `cargo test` 24/0。
+- **真实引擎实测（release 二进制，NDJSON 直喂）**：`dir/open`（无 depth）→ `scanState=running` → 后台 `dir/progress completed` → `dir/compareContent {ids:["sub"]}` → 返回 `sub/deep/diff.txt(binaryDiff)`、`sub/deep/same.txt(binarySame)`，**不含目录外的 `top.txt`**。
+- **待实测（本轮未做）**：真实 `.app` 上的文件夹比较窗口版式（图标工具栏/底部日志/两棵树为主区域）与 BC 逐项对照；「选择内容」对话框真机交互；原生菜单切换上下文时档案真的变化（`native_menu_set_profile` 的真机路径）；真机 OS 拖放（沿用上一轮结论，见上）。
