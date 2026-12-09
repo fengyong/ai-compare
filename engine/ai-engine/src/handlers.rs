@@ -268,14 +268,17 @@ async fn dir_open(
     cancel: &ai_dir::CancelFlag,
     out: crate::outbound::OutboundTx,
 ) -> Result<Handled, RpcErrorObject> {
-    // 平铺模式按文件名**跨目录**对齐，而 DTO 的 depth 缺省为 Some(1)（P0
-    // 顶层比较的语义）。若不给 depth 就沿用 1，模型只展开根目录、flat_rows
-    // 只收 File 节点 → 首屏 0 行、dir/operate 得到空计划（R3-03 复现时的
-    // 附带缺陷）。平铺下顶层语义没有意义，故「未显式给 depth」按全递归处理；
-    // 显式 depth:1 与 lazyScan 的既有语义保持不变。
+    // 扫描深度：**未显式给 depth = 全递归**（BC 语义：打开文件夹比较即全量扫描，
+    // 目录状态由其内容聚合得出，FR-DIR-002；后台惰性推进，扫完的子目录状态
+    // 由内容回写为 dirDiff 等）。显式给 depth:1 = 仅顶层（P0 语义，保留给
+    // 只需要顶层的调用方）。
+    //
+    // DTO 的 depth 缺省是 Some(1)（P0 顶层比较的语义），所以必须看**原始 JSON**
+    // 才能区分「客户端没给」与「客户端显式给了 1」——这与平铺模式的既有处理
+    // 同一套判据（平铺按文件名跨目录对齐，顶层语义无意义）。
     let depth_explicit = params.as_ref().and_then(|v| v.get("depth")).is_some();
     let mut params: ai_protocol::DirOpenParams = parse_params(params)?;
-    if params.flat == Some(true) && !depth_explicit {
+    if !depth_explicit {
         params.depth = None;
     }
     if params.session_id.is_empty() {
@@ -4093,7 +4096,7 @@ mod p2_tests {
         for (k, v) in extra.as_object().unwrap() {
             params[k] = v.clone();
         }
-        dispatch(
+        let handled = dispatch(
             "dir/open",
             Some(params),
             c,
@@ -4102,6 +4105,71 @@ mod p2_tests {
         )
         .await
         .unwrap();
+        // 与 server.rs 的处理一致：首批 delta 入队后再启动后台 pump。
+        // 不启动 pump → 后台扫描不跑 → 后代永远不进 arena（惰性会话的
+        // 「全递归」也就无从验证）。
+        match handled {
+            Handled::WithDeferredPump { handled, pump } => {
+                if let Handled::WithNotifications {
+                    response,
+                    notifications,
+                } = *handled
+                {
+                    let _ = tx
+                        .send(Outbound::Response(
+                            ai_protocol::RpcResponse::success(ai_protocol::RequestId::String(id.to_string()), response),
+                        ))
+                        .await;
+                    for n in notifications {
+                        let _ = tx.send(Outbound::Notification(n)).await;
+                    }
+                }
+                pump.start();
+            }
+            Handled::WithNotifications {
+                response,
+                notifications,
+            } => {
+                let _ = tx
+                    .send(Outbound::Response(
+                        ai_protocol::RpcResponse::success(ai_protocol::RequestId::String(id.to_string()), response),
+                    ))
+                    .await;
+                for n in notifications {
+                    let _ = tx.send(Outbound::Notification(n)).await;
+                }
+            }
+            Handled::Value(v) => {
+                let _ = tx
+                    .send(Outbound::Response(
+                        ai_protocol::RpcResponse::success(ai_protocol::RequestId::String(id.to_string()), v),
+                    ))
+                    .await;
+            }
+        }
+    }
+
+    /// 等后台扫描完成（dir/progress phase=completed）。
+    ///
+    /// 惰性会话只把顶层内联进应答，后代由后台泵逐批推进 —— 不等完成就查
+    /// arena，后代可能还没到（比较内容选中目录就会漏掉后代）。
+    async fn wait_scan_completed(rx: &mut tokio::sync::mpsc::Receiver<Outbound>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            while let Ok(msg) = rx.try_recv() {
+                if let Outbound::Notification(n) = msg {
+                    if n.method == "dir/progress" {
+                        if let Some(phase) = n.params.get("phase").and_then(|v| v.as_str()) {
+                            if phase == "completed" {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("等待 dir/progress completed 超时");
     }
 
     async fn compare_cc(
@@ -4295,6 +4363,101 @@ mod p2_tests {
             got,
             vec![("diff.txt", "binaryDiff"), ("same.txt", "binarySame")],
             "目录/孤立项不参与内容比较: {v}"
+        );
+    }
+
+    /// 选中**目录** → 递归比较其下所有文件（BC 语义：比较内容选中文件夹时
+    /// 不是「什么都不做」）。目录行本身不出现在结果里，结果是它的后代文件。
+    #[tokio::test]
+    async fn compare_content_with_directory_id_recurses_into_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = dir.path().join("L");
+        let r = dir.path().join("R");
+        std::fs::create_dir_all(l.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(r.join("sub/deep")).unwrap();
+        std::fs::write(l.join("sub/deep/a.txt"), b"x").unwrap();
+        std::fs::write(r.join("sub/deep/a.txt"), b"x").unwrap();
+        std::fs::write(l.join("sub/deep/b.txt"), b"x").unwrap();
+        std::fs::write(r.join("sub/deep/b.txt"), b"yy").unwrap();
+        // 目录外的文件不应被目录 id 带进来
+        std::fs::write(l.join("top.txt"), b"x").unwrap();
+        std::fs::write(r.join("top.txt"), b"x").unwrap();
+        let c = ctx();
+        let (tx, mut rx) = chan();
+        // depth=null = 全递归（BC 语义）；lazyScan 走 P2 模型，后台扫完整棵树
+        open_cc(
+            &c,
+            &tx,
+            "cc-dir",
+            &l,
+            &r,
+            json!({"depth": null, "lazyScan": true}),
+        )
+        .await;
+        // 等后台扫描完成（后代进 arena）
+        wait_scan_completed(&mut rx).await;
+        let v = compare_cc(&c, &tx, "cc-dir", json!({"ids": ["sub"]})).await;
+        let mut got: Vec<(&str, &str)> = v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["id"].as_str().unwrap(), r["result"].as_str().unwrap()))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("sub/deep/a.txt", "binarySame"),
+                ("sub/deep/b.txt", "binaryDiff")
+            ],
+            "选中目录应递归比较其下所有文件，且不含目录外文件: {v}"
+        );
+    }
+
+    /// 未显式给 depth = **全递归**（BC 语义）：打开即比较整棵树，
+    /// 不需要逐个展开子目录。
+    #[tokio::test]
+    async fn dir_open_without_depth_scans_recursively() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = dir.path().join("L");
+        let r = dir.path().join("R");
+        std::fs::create_dir_all(l.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(r.join("sub/deep")).unwrap();
+        std::fs::write(l.join("sub/deep/a.txt"), b"x").unwrap();
+        std::fs::write(r.join("sub/deep/a.txt"), b"yy").unwrap();
+        let c = ctx();
+        let (tx, mut rx) = chan();
+        // 不给 depth → 引擎按「未显式给 = 全递归」处理（BC 语义）
+        open_cc(
+            &c,
+            &tx,
+            "rec-1",
+            &l,
+            &r,
+            json!({"depth": null, "lazyScan": true}),
+        )
+        .await;
+        // 收齐 delta：应能看到 sub/deep/a.txt（不需手动 expand）
+        let mut seen = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && !seen {
+            while let Ok(msg) = rx.try_recv() {
+                if let crate::server::Outbound::Notification(n) = msg {
+                    if n.method.contains("dir") {
+                        let text = serde_json::to_string(&n.params).unwrap_or_default();
+                        if text.contains("sub/deep/a.txt") {
+                            seen = true;
+                        }
+                    }
+                }
+            }
+            if !seen {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        assert!(
+            seen,
+            "未显式给 depth 时应全递归扫描（delta 含 sub/deep/a.txt）"
         );
     }
 

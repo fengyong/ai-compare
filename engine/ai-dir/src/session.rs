@@ -1945,7 +1945,9 @@ impl DirModel {
     /// 手动内容比较（R3-16，FR-DIR-012）：对指定行（空 = 全部已配对文件行）
     /// 按方法判等，回写状态并上推祖先聚合。返回每行的四态结果。
     ///
-    /// 目录行与孤立项跳过（BC：内容比较只适用于两侧都存在的文件）。
+    /// **目录行会递归展开**（BC 语义：选中文件夹 → 「比较内容」→ 比较该文件夹
+    /// 下的所有文件，而不是什么都不做）；孤立项跳过（内容比较只适用于两侧都
+    /// 存在的文件）。
     pub async fn compare_content(
         &self,
         ids: &[String],
@@ -1962,9 +1964,28 @@ impl DirModel {
                     })
                     .collect()
             } else {
-                ids.iter()
+                // 选中目录 → 递归取其下所有「两侧都存在」的文件（BC）
+                let mut stack: Vec<NodeId> = ids
+                    .iter()
                     .filter_map(|id| st.index.get(id).copied())
-                    .collect()
+                    .collect();
+                let mut files: Vec<NodeId> = Vec::new();
+                while let Some(id) = stack.pop() {
+                    let n = &st.arena[id as usize];
+                    match n.kind {
+                        EntryKind::File => {
+                            if n.left.is_some() && n.right.is_some() {
+                                files.push(id);
+                            }
+                        }
+                        EntryKind::Dir => stack.extend(n.children.iter().copied()),
+                        // 符号链接不参与内容比较（两侧都在也不是可比文件）
+                        EntryKind::Symlink => {}
+                    }
+                }
+                // arena 序 = BFS 序（父先于子、同层名字典序）→ 稳定可预期
+                files.sort_unstable();
+                files
             }
         };
         let mut out = Vec::with_capacity(targets.len());
