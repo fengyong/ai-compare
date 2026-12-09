@@ -92,8 +92,8 @@ import { AlignedPane, type AlignedPaneHandle, type PaneContentInput } from './Al
 import { FindPanel, type FindPanelState } from './FindPanel';
 import { OverviewBar } from './OverviewBar';
 import { DiffListPanel } from './DiffListPanel';
-import { detectLangId } from './langDetect';
-import { loadLangExtension } from './langPacks';
+import { loadSyntaxExtension } from './syntaxExt';
+import { effectiveFormatsFromSettings } from '../../shell/settings/formatsRuntime';
 import {
   BOOKMARK_SLOTS,
   bookmarkLabel,
@@ -364,9 +364,12 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       const version = { ...model.editSync.version };
       const derived = computeDerived(model);
       const marks = await computeInlineMarks(model);
-      const langId = syntaxOnRef.current ? detectLangId(model.leftName) : null;
-      const ext = await loadLangExtension(langId);
-      // 在途重建可能属于已被跳转替换掉的旧会话：提交前核对，否则新文件显示旧文件内容
+      // 语法高亮：格式注册表优先（TOML/YAML/…），无语言包时按格式自带 grammar 兜底
+      const ext = await loadSyntaxExtension(
+        model.leftName,
+        effectiveFormatsFromSettings(),
+        syntaxOnRef.current,
+      );      // 在途重建可能属于已被跳转替换掉的旧会话：提交前核对，否则新文件显示旧文件内容
       if (!mountedRef.current || liveSessionRef.current !== model.sessionId) return;
       // adopt 等待期间有新输入时，不能把旧派生文档灌回 CM；后续 drain 会重建。
       if (

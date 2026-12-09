@@ -980,3 +980,19 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
   - **对比统计移到目录区底部的状态条**（新的 `.aic-dir-statusbar`：相同 / 内容不同 / 疑似不同 / 相似 / 仅左侧 / 仅右侧 / 目录相同 / 目录不同 + 右侧扫描进度与「扫描完成」），承接 BC 状态栏的角色；地址栏行只剩路径。
 - **门禁（本次实测）**：UI `vitest run` **1058/0**（101 文件；`basePathBar.dom.test.tsx` 改为按单侧 `PathCombo` + `SwapSidesButton` 断言，`FolderCompareView.dom.test.tsx` +1 项「地址栏各压在自己那侧窗格上方、统计不在地址栏行」）；`tsc -b` 零错误；`eslint` 零错误零警告；Rust `cargo test --workspace` **1170/0 全绿**（本轮未改 Rust，仅复跑确认）。
 - **真机实拍确认（安装版 `/Applications/ai-compare.app`）**：左 combo 压左树、右 combo 压右树、中间内容列上方是 ⇄，三列列头（名称/大小/已修改、内容）仍横向对齐；目录区底部状态条显示「21 相同 · 19 内容不同 · 0 疑似不同 · 10 仅左侧 · 7 仅右侧 · 5 目录相同」+ 右侧「扫描完成」，地址栏行已无统计信息。
+
+## 语法高亮扩到「常规格式」，并改用文件格式注册表驱动（2026-12-09）
+
+- **用户诉求**：「toml 等常规格式的文件,加载展现的时候是否应该有格式化颜色的能力?」
+- **先查清现状（本项目不是没有高亮，是覆盖面太窄）**：
+  - 已有机制：CodeMirror 6 + Lezer/语言包，`langDetect.ts`（扩展名 → 语言）+ `langPacks.ts`（按需动态 import）+ `cmDecorations.ts` 的 `aicHighlightStyle`（BC 浅色主题）；文本比较与文本编辑都已接入，工具栏有「语法 / 纯文本」开关。
+  - 但映射表只有 **JS/TS、JSON、Markdown、Python、Rust** 六项 → **TOML/YAML/XML/HTML/CSS/SQL/Shell/C 系/Go/Perl/Ruby/Lua/INI 全部回退纯文本**（真机截图里 `config.toml` 就是一片纯黑字）。
+- **改成 BC 的机制：语法由「文件格式」决定**（BC5 的格式自带 grammar：注释/字符串/关键字…，用户自定义格式同样带语法）：
+  - 新 `langDetect.ts`：`resolveLangId(fileName, formats)` = **格式注册表优先**（掩码命中内置格式 → 该格式的语言）→ 扩展名兜底；新增 `FORMAT_LANG`（builtin-toml/yaml/xml/json/ini/sql/sh/python/rust/go/perl/ruby/lua/cpp/csharp/java → 语言）。
+  - 新 `grammarLang.ts`：**格式自带语法的高亮兜底** —— 没有专属语言包的格式（自定义格式、分页报表等）按它自己的 grammar 上色：元素名（注释/字符串/数字/关键字/变量/函数/类型/属性/标题/链接，中英文皆可）→ 配色标签；语法项支持 `delimited`（行注释 / 成对分隔符 + 转义）与 `text`（字面量 / 正则，行内匹配）。
+  - 新 `syntaxExt.ts`：统一入口 `loadSyntaxExtension(fileName, formats, enabled)` —— 语言包 → grammar 兜底 → null（纯文本）；`enabled=false` 对应工具栏开关。
+  - 文本比较（`TextCompareView`）与文本编辑（`TextEditView`）都改走该入口，格式列表取 `effectiveFormatsFromSettings()`（内置 + 用户自定义，与设置页同源）。
+- **新增语言包依赖**（均为 CodeMirror 官方/Lezer，动态 import 不进主 bundle）：`@codemirror/legacy-modes`（TOML/Shell/C/C++/C#/Java/Kotlin/Go/Perl/Ruby/Lua/INI/Dockerfile/Diff）、`@codemirror/lang-html`、`@codemirror/lang-css`、`@codemirror/lang-sql`、`@codemirror/lang-xml`、`@lezer/yaml`（YAML 用 Lezer 官方解析器）。语言包清单从 6 种扩到 **26 种**。
+- **门禁（本次实测）**：UI `vitest run` **1072/0**（103 文件；新增 `grammarLang.test.ts` 5 项——用真实 CM 语法树断言注释/字符串确实成节点、`syntaxExt.test.ts` 5 项、`langDetect.test.ts` 扩到 8 项含「常规格式」映射与「格式优先、扩展名兜底」）；`tsc -b` 零错误；`eslint` 零错误零警告；Rust `cargo test --workspace` **1170/0 全绿**（本轮未改 Rust，仅复跑确认）。
+- **真机实拍确认（安装版 `/Applications/ai-compare.app`）**：打开演示目录里的 `config.toml` → 文本比较**已按 TOML 上色**：`# 注释` 灰斜体、键名蓝、字符串橙、数字/布尔青绿、`[server]` 表头青绿；与差异行红底并存；底部状态栏显示「语法高亮：config.toml（TOML）」。验证用的临时 TOML 已删除（演示目录自带 `settings.toml`/`config.yaml`/`config.xml`/`app.ini` 可复现）。
+- **未做**：BC 的「语法元素可选哪些颜色」的自定义界面（当前元素名→颜色的映射是固定的）；二进制/图片等非文本视图不着色（无意义）。

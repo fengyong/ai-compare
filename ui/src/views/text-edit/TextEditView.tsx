@@ -3,8 +3,8 @@ import { useShell } from '../../shell/store';
 import type { Tab } from '../../shell/shellState';
 import { S } from '../../strings';
 import * as engine from '../../ipc/engineProcess';
-import { detectLangId } from '../text-compare/langDetect';
-import { loadLangExtension } from '../text-compare/langPacks';
+import { loadSyntaxExtension } from '../text-compare/syntaxExt';
+import { effectiveFormatsFromSettings } from '../../shell/settings/formatsRuntime';
 import {
   compileQuery,
   expandReplacement,
@@ -202,7 +202,8 @@ export function TextEditView({ tab }: { tab: Tab }) {
       setReadOnly(!editable);
       // 只读降级必须说明原因：用户否则会以为"能编辑但点不动"
       if (!editable) notify(S.edit.editUnsupported);
-      void loadLangExtension(detectLangId(doc.name)).then((ext) => {
+      // 语法高亮：格式注册表优先（TOML/YAML/…），无语言包时按格式自带 grammar 兜底
+      void loadSyntaxExtension(doc.name, effectiveFormatsFromSettings(), true).then((ext) => {
         if (!disposedRef.current && ext) pane.setLanguage(ext);
       });
       setLoading(false);

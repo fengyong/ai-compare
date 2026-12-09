@@ -1,10 +1,48 @@
 /**
- * 语法高亮语言探测（FR-TXT-013/014 简化版）：按文件扩展名映射 Lezer 语言包。
- * 纯映射层（可单测）；语言包动态加载见 langPacks.ts（CM 层，按需 import）。
+ * 语法高亮语言探测（FR-TXT-013/014）：**以「文件格式注册表」为准**。
+ *
+ * BC5 的文本比较按**文件格式**决定语法元素（格式自带 grammar：注释/字符串/
+ * 关键字…），不是按扩展名硬编码一张表。这里同构：
+ * 1. 先用格式注册表（内置目录 + 用户自定义）按掩码匹配文件 → 命中格式 id；
+ * 2. 格式 id → 语言包（内置目录里语言唯一确定的那些）；
+ * 3. 该格式没有专属语言包（如 jsts 要按扩展名分 JS/TS）→ 回退**扩展名映射**；
+ * 4. 仍无 → null（纯文本）。
+ *
+ * 纯映射层（可单测）；语言包动态加载见 langPacks.ts（CM 层，按需 import），
+ * 语法（grammar）兜底见 grammarLang.ts。
  */
 
-export type LangId = 'javascript' | 'typescript' | 'json' | 'markdown' | 'python' | 'rust';
+import { firstMatchingFormat } from '../../shell/settings/formatsModel';
+import type { FileFormatSpec } from '../../protocol/types';
 
+export type LangId =
+  | 'javascript'
+  | 'typescript'
+  | 'json'
+  | 'markdown'
+  | 'python'
+  | 'rust'
+  | 'toml'
+  | 'yaml'
+  | 'xml'
+  | 'html'
+  | 'css'
+  | 'sql'
+  | 'shell'
+  | 'c'
+  | 'cpp'
+  | 'csharp'
+  | 'java'
+  | 'kotlin'
+  | 'go'
+  | 'perl'
+  | 'ruby'
+  | 'lua'
+  | 'ini'
+  | 'dockerfile'
+  | 'diff';
+
+/** 扩展名 → 语言（格式注册表没命中或格式不唯一时的兜底） */
 const EXT_MAP: Record<string, LangId> = {
   js: 'javascript',
   mjs: 'javascript',
@@ -21,14 +59,111 @@ const EXT_MAP: Record<string, LangId> = {
   py: 'python',
   pyi: 'python',
   rs: 'rust',
+  toml: 'toml',
+  yml: 'yaml',
+  yaml: 'yaml',
+  xml: 'xml',
+  svg: 'xml',
+  xsl: 'xml',
+  html: 'html',
+  htm: 'html',
+  xhtml: 'html',
+  vue: 'html',
+  svelte: 'html',
+  css: 'css',
+  scss: 'css',
+  less: 'css',
+  sql: 'sql',
+  sh: 'shell',
+  bash: 'shell',
+  zsh: 'shell',
+  fish: 'shell',
+  c: 'c',
+  h: 'c',
+  cc: 'cpp',
+  cpp: 'cpp',
+  cxx: 'cpp',
+  hpp: 'cpp',
+  cs: 'csharp',
+  java: 'java',
+  kt: 'kotlin',
+  kts: 'kotlin',
+  swift: 'cpp',
+  m: 'cpp',
+  mm: 'cpp',
+  go: 'go',
+  pl: 'perl',
+  pm: 'perl',
+  rb: 'perl',
+  lua: 'lua',
+  ini: 'ini',
+  cfg: 'ini',
+  conf: 'ini',
+  properties: 'ini',
+  dockerfile: 'dockerfile',
+  diff: 'diff',
+  patch: 'diff',
 };
 
-/** 由文件名取语言 id；无语言包命中返回 null（回退纯文本） */
+/**
+ * 内置格式 id → 语言（只列语言唯一的；jsts 这类要按扩展名再分的留空 → 走兜底）。
+ */
+const FORMAT_LANG: Record<string, LangId> = {
+  'builtin-toml': 'toml',
+  'builtin-yaml': 'yaml',
+  'builtin-xml': 'xml',
+  'builtin-json': 'json',
+  'builtin-ini': 'ini',
+  'builtin-python': 'python',
+  'builtin-rust': 'rust',
+  'builtin-sql': 'sql',
+  'builtin-sh': 'shell',
+  'builtin-perl': 'perl',
+  'builtin-ruby': 'ruby',
+  'builtin-lua': 'lua',
+  'builtin-go': 'go',
+  'builtin-cpp': 'cpp',
+  'builtin-csharp': 'csharp',
+  'builtin-java': 'java',
+};
+
+/** 由文件名取语言 id（纯扩展名口径）；无命中返回 null（回退纯文本） */
 export function detectLangId(fileName: string): LangId | null {
   const dot = fileName.lastIndexOf('.');
-  if (dot < 0 || dot === fileName.length - 1) return null;
+  if (dot < 0 || dot === fileName.length - 1) {
+    // 无扩展名：Dockerfile 这类「无扩展名但有格式」的文件
+    const base = fileName.toLowerCase();
+    if (base === 'dockerfile' || base === 'makefile') return 'dockerfile';
+    return null;
+  }
   const ext = fileName.slice(dot + 1).toLowerCase();
   return EXT_MAP[ext] ?? null;
+}
+
+/**
+ * 格式注册表口径的语言 id：命中格式 → 该格式的语言（无专属语言包则 null）。
+ * 返回 null 时调用方继续走扩展名兜底。
+ */
+export function detectLangIdByFormat(
+  fileName: string,
+  formats: readonly FileFormatSpec[],
+): LangId | null {
+  const fmt = firstMatchingFormat([...formats], fileName);
+  if (!fmt) return null;
+  return FORMAT_LANG[fmt.id] ?? null;
+}
+
+/**
+ * 解析语言 id（BC 口径：格式优先，扩展名兜底）。
+ *
+ * @param fileName 文件名（决定格式与语言）
+ * @param formats 生效格式列表（内置 + 用户自定义）
+ */
+export function resolveLangId(
+  fileName: string,
+  formats: readonly FileFormatSpec[],
+): LangId | null {
+  return detectLangIdByFormat(fileName, formats) ?? detectLangId(fileName);
 }
 
 /** 语言显示名（视图工具栏/状态提示） */
@@ -39,4 +174,28 @@ export const LANG_LABELS: Record<LangId, string> = {
   markdown: 'Markdown',
   python: 'Python',
   rust: 'Rust',
+  toml: 'TOML',
+  yaml: 'YAML',
+  xml: 'XML',
+  html: 'HTML',
+  css: 'CSS',
+  sql: 'SQL',
+  shell: 'Shell',
+  c: 'C',
+  cpp: 'C++',
+  csharp: 'C#',
+  java: 'Java',
+  kotlin: 'Kotlin',
+  go: 'Go',
+  perl: 'Perl',
+  ruby: 'Ruby',
+  lua: 'Lua',
+  ini: 'INI',
+  dockerfile: 'Dockerfile',
+  diff: 'Diff',
 };
+
+/** 该格式是否带语法定义（grammar）——带但无语言包时走 grammar 兜底高亮 */
+export function formatHasGrammar(fmt: FileFormatSpec): boolean {
+  return (fmt.grammar ?? []).some((el) => (el.items ?? []).length > 0);
+}
