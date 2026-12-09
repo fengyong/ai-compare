@@ -812,6 +812,48 @@ async fn push_delta(
     }
 }
 
+/// 文件比较的空侧语义（BC orphan）：只有调用方显式标记的空侧才跳过读盘。
+/// 普通文件打开保持原行为，NotFound、权限、编码等错误均如实返回。
+async fn read_bytes_or_empty(
+    vfs: &Arc<dyn ai_vfs::VfsProvider>,
+    path: &VfsPath,
+    empty: bool,
+) -> Result<Vec<u8>, RpcErrorObject> {
+    if empty {
+        return Ok(Vec::new());
+    }
+    vfs.read_file_bytes(path)
+        .await
+        .map_err(|e| mapping::vfs_error_to_rpc(&e))
+}
+
+async fn read_text_or_empty(
+    vfs: &Arc<dyn ai_vfs::VfsProvider>,
+    path: &VfsPath,
+    empty: bool,
+) -> Result<String, RpcErrorObject> {
+    if empty {
+        return Ok(String::new());
+    }
+    vfs.read_file_text(path)
+        .await
+        .map_err(|e| mapping::vfs_error_to_rpc(&e))
+}
+
+async fn read_decoded_or_empty(
+    vfs: &Arc<dyn ai_vfs::VfsProvider>,
+    path: &VfsPath,
+    encoding: Option<&str>,
+    empty: bool,
+) -> Result<ai_vfs::DecodedText, RpcErrorObject> {
+    if empty {
+        return ai_vfs::decode_text(&[], encoding).map_err(|e| mapping::vfs_error_to_rpc(&e));
+    }
+    vfs.read_file_decoded(path, encoding)
+        .await
+        .map_err(|e| mapping::vfs_error_to_rpc(&e))
+}
+
 /// text/open：读两侧文本 -> diff（P3 起走 DiffConfig：重要性 + 手动对齐）
 /// -> 存会话（含两侧行表）-> 应答统计
 async fn text_open(
@@ -871,19 +913,15 @@ async fn text_open(
         None => None,
     };
     let opts_dto = params.options.clone().unwrap_or_default();
+    let empty_left = params.empty_side == Some(ai_protocol::DiffSide::Left);
+    let empty_right = params.empty_side == Some(ai_protocol::DiffSide::Right);
 
-    let left_dec = ctx
-        .vfs
-        .read_file_decoded(&left_path, params.encoding.as_deref())
-        .await
-        .map_err(|e| mapping::vfs_error_to_rpc(&e))?;
+    let left_dec =
+        read_decoded_or_empty(&ctx.vfs, &left_path, params.encoding.as_deref(), empty_left).await?;
     let right_dec = match &right_path {
-        Some(p) => Some(
-            ctx.vfs
-                .read_file_decoded(p, params.encoding.as_deref())
-                .await
-                .map_err(|e| mapping::vfs_error_to_rpc(&e))?,
-        ),
+        Some(p) => {
+            Some(read_decoded_or_empty(&ctx.vfs, p, params.encoding.as_deref(), empty_right).await?)
+        }
         None => None,
     };
 
@@ -2137,16 +2175,18 @@ async fn table_open(
     }
     let left_path = VfsPath::parse(&params.left).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
     let right_path = VfsPath::parse(&params.right).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
-    let left_text = ctx
-        .vfs
-        .read_file_text(&left_path)
-        .await
-        .map_err(|e| mapping::vfs_error_to_rpc(&e))?;
-    let right_text = ctx
-        .vfs
-        .read_file_text(&right_path)
-        .await
-        .map_err(|e| mapping::vfs_error_to_rpc(&e))?;
+    let left_text = read_text_or_empty(
+        &ctx.vfs,
+        &left_path,
+        params.empty_side == Some(ai_protocol::DiffSide::Left),
+    )
+    .await?;
+    let right_text = read_text_or_empty(
+        &ctx.vfs,
+        &right_path,
+        params.empty_side == Some(ai_protocol::DiffSide::Right),
+    )
+    .await?;
 
     let opts = table_options_from_dto(params.options.as_ref());
     let left = ai_core::table::parse_table(&left_text, &opts.parse).map_err(|e| {
@@ -2322,16 +2362,18 @@ async fn picture_open(
     }
     let left_path = VfsPath::parse(&params.left).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
     let right_path = VfsPath::parse(&params.right).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
-    let left = ctx
-        .vfs
-        .read_file_bytes(&left_path)
-        .await
-        .map_err(|e| mapping::vfs_error_to_rpc(&e))?;
-    let right = ctx
-        .vfs
-        .read_file_bytes(&right_path)
-        .await
-        .map_err(|e| mapping::vfs_error_to_rpc(&e))?;
+    let left = read_bytes_or_empty(
+        &ctx.vfs,
+        &left_path,
+        params.empty_side == Some(ai_protocol::DiffSide::Left),
+    )
+    .await?;
+    let right = read_bytes_or_empty(
+        &ctx.vfs,
+        &right_path,
+        params.empty_side == Some(ai_protocol::DiffSide::Right),
+    )
+    .await?;
 
     let mut opts = picture::PictureDiffOptions::default();
     if let Some(spec) = &params.options {
@@ -2343,7 +2385,13 @@ async fn picture_open(
         }
     }
 
-    let result = picture::diff_bytes(&left, &right, &opts).map_err(|e| RpcErrorObject {
+    // 只有显式空侧使用 0×0 画布；普通空文件或损坏图片仍走原解码错误。
+    let diff = if params.empty_side.is_some() {
+        picture::diff_bytes_or_empty(&left, &right, &opts)
+    } else {
+        picture::diff_bytes(&left, &right, &opts)
+    };
+    let result = diff.map_err(|e| RpcErrorObject {
         code: codes::INVALID_PARAMS,
         message: e,
         data: None,
@@ -2415,16 +2463,18 @@ async fn hex_open(
     }
     let left_path = VfsPath::parse(&params.left).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
     let right_path = VfsPath::parse(&params.right).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
-    let left = ctx
-        .vfs
-        .read_file_bytes(&left_path)
-        .await
-        .map_err(|e| mapping::vfs_error_to_rpc(&e))?;
-    let right = ctx
-        .vfs
-        .read_file_bytes(&right_path)
-        .await
-        .map_err(|e| mapping::vfs_error_to_rpc(&e))?;
+    let left = read_bytes_or_empty(
+        &ctx.vfs,
+        &left_path,
+        params.empty_side == Some(ai_protocol::DiffSide::Left),
+    )
+    .await?;
+    let right = read_bytes_or_empty(
+        &ctx.vfs,
+        &right_path,
+        params.empty_side == Some(ai_protocol::DiffSide::Right),
+    )
+    .await?;
 
     let mut opts = ai_core::hex::HexOptions::default();
     if let Some(spec) = &params.options {
@@ -6287,6 +6337,97 @@ mod p10_tests {
             v2["sections"][1]["important"], "important",
             "无规则 = 注释差异重要（行为不变）"
         );
+    }
+
+    /// 孤立文件子会话：缺侧不是打开错误，而是空内容（BC orphan 语义）。
+    #[tokio::test]
+    async fn orphan_file_opens_against_empty_side_in_all_file_views() {
+        let c = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+
+        let text = dir.path().join("only.c");
+        std::fs::write(&text, b"one\ntwo\n").unwrap();
+        let opened = value_of(
+            text_open(
+                Some(json!({
+                    "sessionId": "orphan-text",
+                    "left": text.to_string_lossy(),
+                    "right": missing.with_extension("c").to_string_lossy(),
+                    "emptySide": "right"
+                })),
+                &c,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(opened["leftLineCount"], 2);
+        assert_eq!(opened["rightLineCount"], 0);
+        assert_eq!(opened["summary"]["deletedLines"], 2);
+
+        let csv = dir.path().join("only.csv");
+        std::fs::write(&csv, b"name,value\na,1\n").unwrap();
+        let table = value_of(
+            table_open(
+                Some(json!({
+                    "sessionId": "orphan-table",
+                    "left": csv.to_string_lossy(),
+                    "right": missing.with_extension("csv").to_string_lossy(),
+                    "emptySide": "right"
+                })),
+                &c,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(table["leftRowCount"], 1, "表头不计入数据行");
+        assert_eq!(table["rightRowCount"], 0);
+        assert_eq!(table["summary"]["removedRows"], 1);
+
+        let binary = dir.path().join("only.bin");
+        std::fs::write(&binary, [0, 1, 2, 3]).unwrap();
+        let hex = value_of(
+            hex_open(
+                Some(json!({
+                    "sessionId": "orphan-hex",
+                    "left": binary.to_string_lossy(),
+                    "right": missing.with_extension("bin").to_string_lossy(),
+                    "emptySide": "right"
+                })),
+                &c,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(hex["leftSize"], 4);
+        assert_eq!(hex["rightSize"], 0);
+        assert_eq!(hex["summary"]["deletedBytes"], 4);
+
+        let png = dir.path().join("only.png");
+        let image = image::RgbaImage::from_pixel(2, 1, image::Rgba([1, 2, 3, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&png, bytes.into_inner()).unwrap();
+        let picture = value_of(
+            picture_open(
+                Some(json!({
+                    "sessionId": "orphan-picture",
+                    "left": missing.with_extension("png").to_string_lossy(),
+                    "right": png.to_string_lossy(),
+                    "emptySide": "left"
+                })),
+                &c,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(picture["leftWidth"], 0);
+        assert_eq!(picture["leftHeight"], 0);
+        assert_eq!(picture["rightWidth"], 2);
+        assert_eq!(picture["rightHeight"], 1);
+        assert_eq!(picture["diffPixels"], 2);
     }
 
     // ---- D2：单文件编辑会话（text/open 省略 right）----

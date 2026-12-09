@@ -858,6 +858,10 @@ pub struct TextOpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub right: Option<String>,
+    /// 目录孤立项子会话的显式空侧。缺省保持普通文件打开语义：路径不存在仍报错。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub empty_side: Option<DiffSide>,
     /// 缺省用引擎默认选项（docs/03 §6.1：忽略行尾风格）
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -1906,6 +1910,10 @@ pub struct TableOpenParams {
     pub session_id: String,
     pub left: String,
     pub right: String,
+    /// 目录孤立项子会话的显式空侧。缺省保持普通文件打开语义：路径不存在仍报错。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub empty_side: Option<DiffSide>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub options: Option<TableOptionsSpec>,
@@ -2096,6 +2104,10 @@ pub struct HexOpenParams {
     pub session_id: String,
     pub left: String,
     pub right: String,
+    /// 目录孤立项子会话的显式空侧。缺省保持普通文件打开语义：路径不存在仍报错。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub empty_side: Option<DiffSide>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub options: Option<HexOptionsSpec>,
@@ -2160,6 +2172,10 @@ pub struct PictureOpenParams {
     pub session_id: String,
     pub left: String,
     pub right: String,
+    /// 目录孤立项子会话的显式空侧。缺省保持普通文件打开语义：路径不存在仍报错。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub empty_side: Option<DiffSide>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub options: Option<PictureOptionsSpec>,

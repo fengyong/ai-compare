@@ -153,6 +153,25 @@ pub fn diff_bytes(
     Ok(diff_rgba(&l, &r, opts))
 }
 
+/// 孤立文件比较：空字节侧按 0×0 画布参与 diff，存在侧的全部像素均为差异。
+/// 非空但损坏的图片仍返回解码错误，避免把真实文件问题伪装成空侧。
+pub fn diff_bytes_or_empty(
+    left: &[u8],
+    right: &[u8],
+    opts: &PictureDiffOptions,
+) -> Result<PictureDiffResult, String> {
+    let decode = |data: &[u8]| {
+        if data.is_empty() {
+            Ok(image::RgbaImage::new(0, 0))
+        } else {
+            decode_rgba(data)
+        }
+    };
+    let l = decode(left)?;
+    let r = decode(right)?;
+    Ok(diff_rgba(&l, &r, opts))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
