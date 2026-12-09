@@ -1,12 +1,13 @@
 import type {
   DirDelta,
+  DirProgressEvent,
   DirRow,
   DirScanIssue,
   DirStats,
   ScanProgress,
   ScanState,
 } from '../../protocol/types';
-import { subscribeDirDelta } from '../../ipc/engineProcess';
+import { subscribeDirDelta, subscribeDirProgress } from '../../ipc/engineProcess';
 import type { DirSortSpec } from './dirTree';
 import type { PaneSelections, PaneSide } from './dirPanes';
 
@@ -162,6 +163,22 @@ export class DirRowCache {
     if (rowCount > this.rows.length) this.bump();
   }
 
+  /**
+   * 合并 dir/progress 通知（后台扫描阶段推进）。
+   *
+   * 此前 UI 完全没订阅 dir/progress → scanState 永远停在 'running'
+   * （状态栏一直显示「扫描中 N / N」，BC 的「成功比较 N 个项目。在 X 秒内完成。」
+   * 也永远不可能出现）。
+   */
+  applyProgress(p: DirProgressEvent): void {
+    // ScanState 只有 running/completed 两种；cancelled 归到 completed
+    // （终态：不再有后台推进），否则状态栏会永远停在「扫描中」。
+    const next: ScanState = p.phase === 'running' ? 'running' : 'completed';
+    this.scanState = next;
+    this.progress = { scanned: p.scanned, total: p.totalEstimate };
+    this.bump();
+  }
+
   /** 合并引擎增量通知（docs/03 §4.2 DirDelta；upsert 按行 id 幂等） */
   applyDelta(d: DirDelta): void {
     for (const row of d.upserts) {
@@ -246,8 +263,12 @@ const forwarders = new Map<string, () => void>();
 export function ensureDirCacheAttached(sessionId: string): DirRowCache {
   const cache = getDirCache(sessionId);
   if (!forwarders.has(sessionId)) {
-    const off = subscribeDirDelta(sessionId, (d) => cache.applyDelta(d));
-    forwarders.set(sessionId, off);
+    const offDelta = subscribeDirDelta(sessionId, (d) => cache.applyDelta(d));
+    const offProgress = subscribeDirProgress(sessionId, (p) => cache.applyProgress(p));
+    forwarders.set(sessionId, () => {
+      offDelta();
+      offProgress();
+    });
   }
   return cache;
 }

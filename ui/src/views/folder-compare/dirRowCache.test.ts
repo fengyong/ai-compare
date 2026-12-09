@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { DirDelta, DirRow } from '../../protocol/types';
+import type { DirDelta, DirProgressEvent, DirRow } from '../../protocol/types';
 import { DirRowCache, type DirViewState } from './dirRowCache';
 import { emptySelection } from './dirSelection';
 
@@ -40,9 +40,34 @@ const delta = (over: Partial<DirDelta> & Pick<DirDelta, 'upserts'>): DirDelta =>
   ...over,
 });
 
+const progress = (
+  phase: DirProgressEvent['phase'],
+  scanned: number,
+  totalEstimate?: number,
+): DirProgressEvent => ({
+  sessionId: 's1',
+  phase,
+  scanned,
+  ...(totalEstimate === undefined ? {} : { totalEstimate }),
+});
+
 describe('DirRowCache', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('applyProgress：running → completed 推进扫描态（否则永远停在「扫描中」）', () => {
+    const c = new DirRowCache('s1');
+    c.applyOpenResult(1, 'running');
+    expect(c.getStats().scanState).toBe('running');
+    c.applyProgress(progress('running', 5, 10));
+    expect(c.getStats().scanState).toBe('running');
+    expect(c.getStats().progress).toEqual({ scanned: 5, total: 10 });
+    c.applyProgress(progress('completed', 10, 10));
+    expect(c.getStats().scanState).toBe('completed');
+    // cancelled 也是终态：不得把状态栏永久卡在「扫描中」
+    c.applyProgress(progress('cancelled', 3, 10));
+    expect(c.getStats().scanState).toBe('completed');
   });
 
   it('按到达顺序追加 delta 行，total 随行数增长', () => {

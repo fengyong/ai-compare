@@ -61,6 +61,7 @@ beforeEach(() => {
   } as never);
   vi.spyOn(engine, 'trackSession').mockImplementation(() => undefined);
   vi.spyOn(engine, 'subscribeDirDelta').mockReturnValue(() => undefined);
+  vi.spyOn(engine, 'subscribeDirProgress').mockReturnValue(() => undefined);
   vi.spyOn(engine, 'expandDir').mockImplementation(async ({ path }) => {
     if (path === 'root') upsert([row('root/deep')]);
     if (path === 'root/deep') upsert([row('root/deep/deeper')]);
@@ -120,3 +121,27 @@ it.each(['collapse', 'unmount'] as const)(
     if (cancel === 'collapse') expect(getDirCache(SID).getViewState()!.expanded.size).toBe(0);
   },
 );
+
+it('后台扫描完成（dir/progress）→ 底部日志出现 BC 式「成功比较 N 个项目」汇总', async () => {
+  // 真实引擎的惰性会话：dir/open 应答 scanState=running，完成由 dir/progress 推进
+  vi.spyOn(engine, 'openFolder').mockResolvedValue({
+    rowCount: 1,
+    scanState: 'running',
+  } as never);
+  let onProgress: ((p: { sessionId: string; phase: 'running' | 'completed'; scanned: number }) => void) | null =
+    null;
+  vi.spyOn(engine, 'subscribeDirProgress').mockImplementation((_sid, fn) => {
+    onProgress = fn as never;
+    return () => undefined;
+  });
+  render(<FolderCompareView tab={tab} />);
+  // 加载比较行先出现
+  await waitFor(() => expect(screen.getByText(/加载比较/)).toBeTruthy());
+  // 此前扫描未完成 → 不应有汇总行
+  expect(screen.queryByText(/成功比较/)).toBeNull();
+  // 后台扫描完成 → 汇总行出现
+  await act(async () => {
+    onProgress?.({ sessionId: SID, phase: 'completed', scanned: 1 });
+  });
+  await waitFor(() => expect(screen.getByText(/成功比较 1 个项目/)).toBeTruthy());
+});

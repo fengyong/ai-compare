@@ -127,6 +127,7 @@ export type { RequestId } from './generated/RequestId';
 export type { RpcErrorObject } from './generated/RpcErrorObject';
 export type { RuleAction } from './generated/RuleAction';
 export type { RuleSide } from './generated/RuleSide';
+export type { DirProgressEvent } from './generated/DirProgressEvent';
 export type { ScanProgress } from './generated/ScanProgress';
 export type { ScanState } from './generated/ScanState';
 export type { Section } from './generated/Section';

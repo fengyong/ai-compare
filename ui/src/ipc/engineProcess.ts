@@ -5,6 +5,7 @@ import type {
   DirCompareContentResult,
   DiffSide,
   DirDelta,
+  DirProgressEvent,
   DirExecuteParams,
   DirExecuteResult,
   DirExpandParams,
@@ -96,6 +97,11 @@ interface DirDeltaSubscription {
   (delta: DirDelta): void;
 }
 
+/** dir/progress 订阅回调（后台扫描阶段推进） */
+interface DirProgressSubscription {
+  (progress: DirProgressEvent): void;
+}
+
 let client: RpcClient | null = null;
 let connectPromise: Promise<RpcClient> | null = null;
 let forcedMock = false;
@@ -103,6 +109,7 @@ let engineCapabilities: EngineCapabilities | null = null;
 let sessionSeq = 0;
 const listeners = new Set<() => void>();
 const deltaSubs = new Map<string, Set<DirDeltaSubscription>>();
+const progressSubs = new Map<string, Set<DirProgressSubscription>>();
 const resyncListeners = new Set<(outcome: ResyncOutcome) => void>();
 /** 已跟踪会话（崩溃后按序恢复；sessionId → 打开参数） */
 const trackedSessions = new Map<string, TrackedSession>();
@@ -347,6 +354,23 @@ function wireNotifications(c: RpcClient): void {
         } catch (err) {
           // 一个订阅者抛错不得中断其余订阅者（否则整批 delta 丢失）
           console.warn('[dir/delta] 订阅回调异常', err);
+        }
+      }
+    }
+  });
+  c.on('dir/progress', (params) => {
+    // 后台扫描阶段推进（running → completed/cancelled）。
+    // 此前 UI **完全没订阅** dir/progress → scanState 永远停在 'running'，
+    // 状态栏一直显示「扫描中 N / N」，BC 的「成功比较 N 个项目。在 X 秒内完成。」
+    // 也因此永远不可能出现。
+    const progress = params as DirProgressEvent;
+    const subs = progressSubs.get(progress.sessionId);
+    if (subs) {
+      for (const fn of subs) {
+        try {
+          fn(progress);
+        } catch (err) {
+          console.warn('[dir/progress] 订阅回调异常', err);
         }
       }
     }
@@ -842,5 +866,27 @@ export function subscribeDirDelta(sessionId: string, fn: DirDeltaSubscription): 
   return () => {
     set.delete(fn);
     if (set.size === 0) deltaSubs.delete(sessionId);
+  };
+}
+
+/**
+ * 订阅目录会话的**后台扫描进度**（dir/progress）。
+ *
+ * 与 dir/delta 同口径：sessionId 由客户端分配，可在 dir/open 之前订阅。
+ * 没有它，UI 侧 scanState 永远停在 'running'（扫描完成/取消都收不到）。
+ */
+export function subscribeDirProgress(
+  sessionId: string,
+  fn: DirProgressSubscription,
+): () => void {
+  let set = progressSubs.get(sessionId);
+  if (!set) {
+    set = new Set();
+    progressSubs.set(sessionId, set);
+  }
+  set.add(fn);
+  return () => {
+    set.delete(fn);
+    if (set.size === 0) progressSubs.delete(sessionId);
   };
 }
