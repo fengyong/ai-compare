@@ -48,6 +48,14 @@ describe('langDetect：语法高亮语言探测（格式注册表优先 + 扩展
     expect(detectLangId('')).toBeNull();
     expect(detectLangId('trailing.')).toBeNull();
     expect(detectLangId('Dockerfile')).toBe('dockerfile');
+    // Makefile 没有对应语言包 → 纯文本（不套 Dockerfile 的词法）
+    expect(detectLangId('Makefile')).toBeNull();
+  });
+
+  it('Ruby / Perl / Lua 各归各的语言（.rb 不是 Perl）', () => {
+    expect(detectLangId('app.rb')).toBe('ruby');
+    expect(detectLangId('script.pl')).toBe('perl');
+    expect(detectLangId('main.lua')).toBe('lua');
   });
 
   it('格式注册表口径：按掩码命中的内置格式给出语言（BC 机制）', () => {

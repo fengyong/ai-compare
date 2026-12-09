@@ -996,3 +996,11 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
 - **门禁（本次实测）**：UI `vitest run` **1072/0**（103 文件；新增 `grammarLang.test.ts` 5 项——用真实 CM 语法树断言注释/字符串确实成节点、`syntaxExt.test.ts` 5 项、`langDetect.test.ts` 扩到 8 项含「常规格式」映射与「格式优先、扩展名兜底」）；`tsc -b` 零错误；`eslint` 零错误零警告；Rust `cargo test --workspace` **1170/0 全绿**（本轮未改 Rust，仅复跑确认）。
 - **真机实拍确认（安装版 `/Applications/ai-compare.app`）**：打开演示目录里的 `config.toml` → 文本比较**已按 TOML 上色**：`# 注释` 灰斜体、键名蓝、字符串橙、数字/布尔青绿、`[server]` 表头青绿；与差异行红底并存；底部状态栏显示「语法高亮：config.toml（TOML）」。验证用的临时 TOML 已删除（演示目录自带 `settings.toml`/`config.yaml`/`config.xml`/`app.ini` 可复现）。
 - **未做**：BC 的「语法元素可选哪些颜色」的自定义界面（当前元素名→颜色的映射是固定的）；二进制/图片等非文本视图不着色（无意义）。
+
+### 语法高亮的补漏（review 后修正，2026-12-09）
+
+- **扩展名映射错两处**（review 自查发现）：`.rb` 原映射到 **perl**（应为 ruby）；无扩展名的 **Makefile** 原落到 **dockerfile** 词法（legacy-modes 没有 make 模式 → 应回退纯文本）。
+- **grammar 兜底补齐三类语法项**：此前只处理 `delimited`（行注释/成对分隔符）与 `text`（字面量/正则），`list`（逐行 token 清单）、`column`（起始列-结束列）、`rowTitle`（页面标题，前 N 行/或第 1 行）三类未着色 → 现已实现。
+  - 注意：CM6 的 `StringStream` **一次只喂一行**（没有行号/行首偏移），故行号由 tokenizer 自己数（`stream.sol()` 判定行首 + 状态计数），列号用 `stream.column()`。
+- **门禁**：UI `vitest run` **1078/0**（103 文件；`grammarLang.test.ts` 扩到 8 项，新增 list/column/rowTitle 用例；`syntaxExt.test.ts` 增 YAML/TOML **真实语法树**断言——不只测「能加载」，还断言 Lezer YAML 产出 Comment/Key 节点、legacy-modes TOML 产出 comment/string 节点；`langDetect.test.ts` 增 Ruby/Perl/Lua 与 Makefile 断言）；`tsc -b` 零错误；`eslint` 零错误零警告。
+- **如实登记**：真机只实拍了 **TOML**（演示目录里其它常规格式 YAML/XML/INI/JSON 走同一条「格式注册表 → 语言包」路径，逻辑同源但未逐个实拍）；`.swift`/`.m` 借用 C++ 词法（近似）；BC 的「语法元素可选哪些颜色」自定义界面未做（当前元素名→颜色映射固定）。

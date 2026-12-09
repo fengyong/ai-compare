@@ -94,7 +94,7 @@ const EXT_MAP: Record<string, LangId> = {
   go: 'go',
   pl: 'perl',
   pm: 'perl',
-  rb: 'perl',
+  rb: 'ruby',
   lua: 'lua',
   ini: 'ini',
   cfg: 'ini',
@@ -132,8 +132,9 @@ export function detectLangId(fileName: string): LangId | null {
   const dot = fileName.lastIndexOf('.');
   if (dot < 0 || dot === fileName.length - 1) {
     // 无扩展名：Dockerfile 这类「无扩展名但有格式」的文件
+    // （Makefile 没有对应语言包 → 纯文本，不套 Dockerfile 的词法）
     const base = fileName.toLowerCase();
-    if (base === 'dockerfile' || base === 'makefile') return 'dockerfile';
+    if (base === 'dockerfile') return 'dockerfile';
     return null;
   }
   const ext = fileName.slice(dot + 1).toLowerCase();

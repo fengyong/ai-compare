@@ -84,4 +84,52 @@ describe('grammarLang：按格式自带 grammar 高亮', () => {
     expect(names).toContain('comment');
     expect(names).toContain('string');
   });
+
+  it('list 类别：关键字清单按词边界着色', () => {
+    const fmt: FileFormatSpec = {
+      id: 'custom-kw',
+      enabled: true,
+      masks: ['*.kw'],
+      viewKind: 'text',
+      grammar: [
+        {
+          name: '关键字',
+          items: [{ kind: 'list', tokens: ['true', 'false'], regex: false, caseSensitive: true }],
+        },
+      ],
+    };
+    const lang = grammarLanguageOf(fmt);
+    const names = nodeNames('true false truthful\n', lang);
+    expect(names).toContain('keyword');
+  });
+
+  it('column 类别：指定列范围内着色', () => {
+    const fmt: FileFormatSpec = {
+      id: 'custom-col',
+      enabled: true,
+      masks: ['*.col'],
+      viewKind: 'text',
+      grammar: [
+        { name: '属性', items: [{ kind: 'column', from: 5, to: 8 }] },
+      ],
+    };
+    const lang = grammarLanguageOf(fmt);
+    // 属性元素映射到 t.propertyName（语法树节点名 = 标签名）
+    expect(nodeNames('abcd efgh ijkl\n', lang)).toContain('propertyName');
+  });
+
+  it('rowTitle 类别：只在前 N 行（或第 1 行）着色', () => {
+    const fmt: FileFormatSpec = {
+      id: 'custom-title',
+      enabled: true,
+      masks: ['*.title'],
+      viewKind: 'text',
+      grammar: [
+        { name: '标题', items: [{ kind: 'rowTitle', pattern: '\\f.*', lines: 1, orFirstLine: true }] },
+      ],
+    };
+    const lang = grammarLanguageOf(fmt);
+    // 首行的 \f 标题行被着色
+    expect(nodeNames('\fTITLE\nother\n', lang)).toContain('heading');
+  });
 });

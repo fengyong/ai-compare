@@ -47,10 +47,15 @@ const TOKEN_TABLE = {
   link: t.link,
 };
 
+/** 词法状态：CM 的 StreamLanguage 每次只喂**一行**，行号由我们自己数 */
+interface GrammarState {
+  /** 当前行号（1 起） */
+  line: number;
+}
+
 /** 语法项在当前位置是否命中；命中则推进 stream 并返回 true */
-function matchItem(item: GrammarItemSpec, stream: StringStream): boolean {
-  if (item.kind === 'delimited') {
-    const start = item.start ?? '';
+function matchItem(item: GrammarItemSpec, stream: StringStream, state: GrammarState): boolean {
+  if (item.kind === 'delimited') {    const start = item.start ?? '';
     if (!start) return false;
     if (!stream.string.startsWith(start, stream.pos)) return false;
     if (item.toEol) {
@@ -104,6 +109,69 @@ function matchItem(item: GrammarItemSpec, stream: StringStream): boolean {
     for (let i = 0; i < pattern.length; i++) stream.next();
     return true;
   }
+  if (item.kind === 'list') {
+    // 逐行 token 列表（关键字清单一类）：命中即着色
+    const tokens = item.tokens ?? [];
+    for (const tk of tokens) {
+      if (!tk) continue;
+      if (item.regex) {
+        let re: RegExp | null = null;
+        try {
+          re = new RegExp(tk, item.caseSensitive === false ? 'i' : '');
+        } catch {
+          re = null;
+        }
+        if (!re) continue;
+        const m = re.exec(stream.string.slice(stream.pos));
+        if (!m || m.index !== 0 || m[0].length === 0) continue;
+        stream.pos += m[0].length;
+        return true;
+      }
+      if (!stream.string.startsWith(tk, stream.pos)) continue;
+      // 词边界：后面不能紧跟标识符字符
+      const after = stream.string[stream.pos + tk.length] ?? '';
+      if (/[\w一-龥]/.test(after)) continue;
+      for (let i = 0; i < tk.length; i++) stream.next();
+      return true;
+    }
+    return false;
+  }
+  if (item.kind === 'column') {
+    // 列类别：起始列-结束列（1 起；to 缺省 = 到行尾）
+    const col = stream.column();
+    const from = item.from ?? 1;
+    const to = item.to ?? Number.MAX_SAFE_INTEGER;
+    if (col < from || col > to) return false;
+    // 吃掉该列范围内的词（到空白/行尾/列末）
+    while (!stream.eol() && stream.column() <= to && !/\s/.test(stream.peek() ?? '')) {
+      stream.next();
+    }
+    return true;
+  }
+  if (item.kind === 'rowTitle') {
+    // 页面标题：前 lines 行（含首行）或「或第 1 行」，只在线首匹配
+    const lines = item.lines ?? 1;
+    const applies = item.orFirstLine ? state.line === 1 : state.line <= lines;
+    if (!applies) return false;
+    if (!stream.sol()) return false;
+    const pattern = item.pattern ?? '';
+    if (!pattern) return false;
+    let re: RegExp | null = null;
+    try {
+      re = new RegExp(pattern, item.caseSensitive === false ? 'i' : '');
+    } catch {
+      re = null;
+    }
+    if (re) {
+      const m = re.exec(stream.string.slice(stream.pos));
+      if (!m || m.index !== 0 || m[0].length === 0) return false;
+      stream.pos += m[0].length;
+      return true;
+    }
+    if (!stream.string.startsWith(pattern, stream.pos)) return false;
+    for (let i = 0; i < pattern.length; i++) stream.next();
+    return true;
+  }
   return false;
 }
 
@@ -121,10 +189,13 @@ export function grammarLanguageOf(fmt: FileFormatSpec | null): Extension | null 
   return StreamLanguage.define({
     name: `aic-grammar-${fmt.id}`,
     tokenTable: TOKEN_TABLE,
-    token(stream: StringStream): string | null {
+    startState: () => ({ line: 0 }),
+    token(stream: StringStream, state: GrammarState): string | null {
+      // CM 每次喂一行：行首即为新的一行
+      if (stream.sol()) state.line += 1;
       for (const el of elements) {
         for (const item of el.items) {
-          if (matchItem(item, stream)) return el.style;
+          if (matchItem(item, stream, state)) return el.style;
         }
       }
       // 没命中任何语法项：吃一个字符走默认色
