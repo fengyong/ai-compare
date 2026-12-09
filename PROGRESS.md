@@ -897,3 +897,7 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
 - **未落盘编辑守卫**：文本比较有未落盘编辑时**拒绝**拖放替换并提示（与差异文件跳转同一判据）——拖放会换掉整个会话，编辑不能被悄悄丢弃。只拦内容守卫，命名会话参数变脏不作为拦截理由。
 - **门禁（本次实测）**：UI `vitest run` **1017/0**（97 文件，含新增 3 文件 33 项：`nativeDrop.dom.test.ts` 坐标/落点/单位兜底、`dropRetargetFlow.test.ts` 换侧编排与脏编辑守卫、`usePaneDrop.dom.test.tsx` DOM 通道）；`tsc -b` 零错误；`eslint` 零错误零警告；Rust `cargo test --workspace` **全绿**；Tauri 壳 `cargo test` 24/0。真实引擎端到端验证了 411 与换句柄两条路径。
 - **待实测（本轮未做）**：真实 `.app` 上从 Finder 拖目录到文件夹比较窗格、拖文件到文本比较窗格、拖到首页类型大按钮的端到端行为（含落点坐标在真机上的最终校验、悬停高亮、类型不符提示）。
+- **真机 OS 拖放未能自动验证（如实登记）**：本轮尝试用合成事件自动完成这条端到端验证，两条路线都**没能把拖放会话送达目标窗口**——
+  1. `CGEvent` 合成鼠标按下/移动/抬起：Finder 根本不建立 `NSDraggingSession`（无拖放会话就没有 `draggingEntered`/`performDragOperation`，目标窗口收不到文件），对照实验（拖到 Finder 窗口应复制出目录）同样失败，证明问题在合成手段而非应用；
+  2. 自建 `NSDraggingSession`（`public.file-url` 粘贴板，正是 wry `collect_paths` 认的类型）+ `CGEvent` 驱动鼠标：拖放会话仍未送达目标（对照实验同样未复制成功）。
+  两条路线都卡在「合成不出 OS 级文件拖放」，**不是应用侧代码的可疑点**；应用侧逻辑（原生事件 → 坐标换算 → `data-side` 落点 → 换侧动作）已由单测覆盖，坐标单位规则也已按 wry 源码逐平台核对（macOS 为逻辑像素，不除 `devicePixelRatio`）。最终以**人工真机实测**为准，测试数据已备在 `/tmp/aic-drag`（`src/`、`dst/` 两个目录与其下的 `a.txt`/`b.txt`）。
