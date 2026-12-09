@@ -807,6 +807,15 @@ input:focus {
   stroke-linecap: round;
   opacity: 0.9;
 }
+/* 系统图标（macOS Finder 同款：NSWorkspace 取的类型图标） */
+.aic-row-icon-img {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  object-fit: contain;
+  /* 系统图标自带内边距，缩到 15px 略小 → 视觉上放大一点 */
+  transform: scale(1.06);
+}
 .aic-path-icon {
   width: 13px;
   height: 13px;

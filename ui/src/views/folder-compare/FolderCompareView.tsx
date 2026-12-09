@@ -29,7 +29,7 @@ import {
   planOperations,
   trackSession,
 } from '../../ipc/engineProcess';
-import { formatSize, formatTime } from '../../lib/env';
+import { formatSize, formatTime, joinPath } from '../../lib/env';
 import { sessionService } from '../../session/service';
 import { S } from '../../strings';
 import { ensureDirCacheAttached } from './dirRowCache';
@@ -101,7 +101,7 @@ import {
   type ContentComparePickState,
 } from './ContentComparePickDialog';
 import { PathCombo, SwapSidesButton } from './BasePathBar';
-import { RowIcon } from './rowIcons';
+import { SystemRowIcon } from './rowIcons';
 import { renamesToOps } from './renameTemplate';
 import { copyText } from './clipboard';
 import { F } from './localStrings';
@@ -1095,6 +1095,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
                     <PaneRowCells
                       row={row}
                       side={side}
+                      basePath={side === 'left' ? folder.left : folder.right}
                       depth={rowDepth(row.id)}
                       expanded={expanded.has(row.id)}
                       marked={marks.has(row.id)}
@@ -1416,6 +1417,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
 function PaneRowCells({
   row,
   side,
+  basePath,
   depth,
   expanded,
   marked,
@@ -1423,6 +1425,8 @@ function PaneRowCells({
 }: {
   row: DirRow;
   side: PaneSide;
+  /** 该侧的基路径（拼出行的绝对路径 → 取系统图标） */
+  basePath: string;
   depth: number;
   expanded: boolean;
   marked: boolean;
@@ -1431,6 +1435,8 @@ function PaneRowCells({
   const vis = statusVisual(row.status);
   const info = row[side];
   const isDir = row.kind === 'dir';
+  // 该侧的真实相对路径（寻址用；平铺模式下 id 不是路径）
+  const rowPath = side === 'left' ? row.leftPath : row.rightPath;
   const isSuppressed = row.suppressed;
   const nameClass = isSuppressed ? 'aic-status-filtered' : toneClass(vis.tone);
   return (
@@ -1450,8 +1456,13 @@ function PaneRowCells({
           {isDir ? (expanded ? '▾' : '▸') : ''}
         </span>
         <span className="aic-dir-name">
-          {/* BC：目录 = 文件夹图标，文件 = 文档图标（此前所有行都是同一个圆点） */}
-          <RowIcon kind={row.kind} open={isDir && expanded} />
+          {/* BC：目录 = 文件夹图标，文件 = 文档图标（此前所有行都是同一个圆点）；
+              有系统图标时用系统的（macOS Finder 同款：按文件类型给图标） */}
+          <SystemRowIcon
+            path={rowPath ? joinPath(basePath, rowPath) : null}
+            kind={row.kind}
+            open={isDir && expanded}
+          />
           <span className="fname">{row.name}</span>
           {marked && <span style={markBadgeStyle}>{F.markedBadge}</span>}
           {isSuppressed && <span className="sup-badge">{S.folder.suppressedBadge}</span>}

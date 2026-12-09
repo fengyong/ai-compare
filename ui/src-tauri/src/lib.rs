@@ -20,7 +20,9 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
+mod file_icon;
 mod native_menu;
+use file_icon::file_icons;
 use native_menu::{
     build_native_menu, forward_menu_event, native_menu_set_enabled, native_menu_set_profile,
     MenuProfile, NativeMenuState,
@@ -593,7 +595,8 @@ pub fn run() {
             settings_delete,
             native_menu_set_enabled,
             native_menu_set_profile,
-            drop_probe_path
+            drop_probe_path,
+            file_icons
         ])
         .setup(|app| {
             let (menu, items) = build_native_menu(app.handle(), MenuProfile::Text)?;

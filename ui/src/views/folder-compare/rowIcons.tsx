@@ -9,9 +9,15 @@
  * 图标为本项目自绘的描边 SVG（非 BC 美术资源），描边取 `currentColor` ——
  * 行名所在的单元格已经按状态着色（same/diff/orphan/filtered），因此图标
  * 自动跟随行状态，无需再单独传色。
+ *
+ * **系统图标（macOS Finder 同款）**：有系统图标时优先用系统的（Launch Services
+ * 按文件类型给图标：PDF/图片/应用/文件夹…），系统图标不可用（非 macOS / 取失败）
+ * 时回退到下面的自绘图标。系统图标不带状态色（像 Finder），状态仍由行名颜色表达。
  */
 
+import { useEffect, useState } from 'react';
 import type { EntryKind } from '../../protocol/types';
+import { systemIconUrl } from './systemIcon';
 
 /** 文件：文档 + 右上折角 */
 const FILE_PATH = 'M3.6 1.8h5.1l3.5 3.5v8.9H3.6zM8.7 1.8v3.5h3.5';
@@ -33,8 +39,7 @@ const LINK_PATHS = [
 ];
 
 /** 目录树行的类型图标 */
-export function RowIcon({ kind, open }: { kind: EntryKind; open?: boolean }) {
-  if (kind === 'dir') {
+export function RowIcon({ kind, open }: { kind: EntryKind; open?: boolean }) {  if (kind === 'dir') {
     return (
       <svg className="aic-row-icon" viewBox="0 0 16 16" aria-hidden="true">
         {open ? (
@@ -90,4 +95,41 @@ export function PathIcon({ kind }: { kind: PathIconKind }) {
       ))}
     </svg>
   );
+}
+
+/**
+ * 目录树行的图标：**系统图标优先**（macOS Finder 同款：按文件类型给图标），
+ * 取不到时回退自绘的文件夹/文档图标。
+ *
+ * @param path 该行在**这一侧**的绝对路径（null = 该侧没有此行 → 不画图标）
+ */
+export function SystemRowIcon({
+  path,
+  kind,
+  open,
+}: {
+  path: string | null;
+  kind: EntryKind;
+  open?: boolean;
+}) {
+  const [url, setUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!path) {
+      setUrl(null);
+      return;
+    }
+    let alive = true;
+    void systemIconUrl(path).then((u) => {
+      if (alive) setUrl(u);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [path]);
+
+  if (url) {
+    return <img className="aic-row-icon-img" src={url} alt="" draggable={false} />;
+  }
+  return <RowIcon kind={kind} open={open} />;
 }

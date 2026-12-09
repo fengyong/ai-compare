@@ -1004,3 +1004,20 @@ UI `vitest` **772/0**（75 文件，基线 763 + 本轮 9 组件级；另新增 
   - 注意：CM6 的 `StringStream` **一次只喂一行**（没有行号/行首偏移），故行号由 tokenizer 自己数（`stream.sol()` 判定行首 + 状态计数），列号用 `stream.column()`。
 - **门禁**：UI `vitest run` **1078/0**（103 文件；`grammarLang.test.ts` 扩到 8 项，新增 list/column/rowTitle 用例；`syntaxExt.test.ts` 增 YAML/TOML **真实语法树**断言——不只测「能加载」，还断言 Lezer YAML 产出 Comment/Key 节点、legacy-modes TOML 产出 comment/string 节点；`langDetect.test.ts` 增 Ruby/Perl/Lua 与 Makefile 断言）；`tsc -b` 零错误；`eslint` 零错误零警告。
 - **如实登记**：真机只实拍了 **TOML**（演示目录里其它常规格式 YAML/XML/INI/JSON 走同一条「格式注册表 → 语言包」路径，逻辑同源但未逐个实拍）；`.swift`/`.m` 借用 C++ 词法（近似）；BC 的「语法元素可选哪些颜色」自定义界面未做（当前元素名→颜色映射固定）。
+
+## 目录树图标改用系统图标（macOS Finder 同款逻辑）（2026-12-09）
+
+- **用户诉求**：「目录和文件的图标应该和 finder 里面一样的逻辑.能否研究下如何实现」。
+- **Finder 的图标机制（研究结论）**：不是按扩展名硬编码，而是 IconServices 按文件的 **UTI** 找「文档类型图标」——`.pdf` → Adobe PDF、`.png` → 图片、`.app` → 应用图标、未知类型 → 通用文档；目录用系统文件夹图标（部分目录有专属图标，如「下载」）。在 macOS 上这条链路由 Launch Services 提供，入口是 `NSWorkspace.iconForFile`。
+- **实现**：
+  - **壳侧**（新 `ui/src-tauri/src/file_icon.rs`）：`NSWorkspace::sharedWorkspace().iconForFile(path)` → `NSImage`（32pt）→ TIFF → `NSBitmapImageRep` → PNG → base64 data URL；命令 `file_icons(paths)` 批量返回。
+    - 依赖：`objc2` / `objc2-app-kit` / `objc2-foundation`（本就随 Tauri 进 lock，显式直连；仅 macOS 目标）。
+    - 缓存：进程内 `路径 → (mtime|size 指纹, data URL)`，**失败结果也缓存**（避免取不到的路径被反复重试）；文件变了指纹变 → 缓存失效。
+    - 非 macOS → None → UI 回退自绘图标。
+  - **UI 侧**（新 `ui/src/views/folder-compare/systemIcon.ts` + `rowIcons.tsx` 的 `SystemRowIcon`）：
+    - **合批**：滚动时一帧冒出几十行图标 → 攒 24ms 一次 IPC 批量取，避免每行一次往返；同路径在途请求去重；路径 → data URL 缓存（滚动来回不再重取）。
+    - 行的绝对路径 = 该侧基路径 + 该侧真实相对路径（`row.leftPath` / `row.rightPath`，不是行 id —— 平铺模式下 id 是显示消歧名）。
+    - 有系统图标 → 渲染 `<img>`（15px，系统图标自带内边距故略微放大）；取不到 → 回退自绘的文件夹/文档 SVG（**状态色仍由行名颜色表达**，系统图标本身不带状态色，与 Finder 一致）。
+- **门禁（本次实测）**：Tauri 壳 `cargo test` **29/0**（新增 4 项：base64 与标准实现一致、目录能取到图标、**不同类型文件给出不同图标**（目录 / .png / .txt 三者互异 → 证明是按类型的文档图标而非常量）、重复请求命中缓存）；UI `vitest run` **1081/0**（104 文件，新增 `systemIcon.test.ts` 3 项）；`tsc -b` 零错误；`eslint` 零错误零警告；Rust `cargo test --workspace` **1170/0 全绿**。
+- **真机实拍确认（安装版 `/Applications/ai-compare.app`）**：目录比较两棵树的目录行已显示 **macOS 蓝色系统文件夹图标**（`.hidden` / `archives` / `binary` / `data` / `db` / `docs` / `encoding` …），与 Finder 一致；行名仍按状态着色（相同黑 / 不同红 / 孤立紫）。
+- **如实登记**：真机只实拍了**目录行**（文件行在演示树的可滚动区下方，GUI 自动化期间本机其它应用反复抢焦点，未能稳定滚到）；文件行的图标与目录行走同一代码路径，类型差异由壳侧单测（.png/.txt/目录三者图标互异）覆盖。系统图标按类型给，**不再带状态色**（像 Finder）；状态仍由行名颜色表达。
