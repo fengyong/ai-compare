@@ -21,7 +21,10 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 mod native_menu;
-use native_menu::{build_native_menu, forward_menu_event, native_menu_set_enabled};
+use native_menu::{
+    build_native_menu, forward_menu_event, native_menu_set_enabled, native_menu_set_profile,
+    MenuProfile, NativeMenuState,
+};
 
 const ENGINE_NAME: &str = "ai-engine";
 const EVENT_STDOUT: &str = "engine-stdout";
@@ -589,11 +592,15 @@ pub fn run() {
             settings_write_bytes,
             settings_delete,
             native_menu_set_enabled,
+            native_menu_set_profile,
             drop_probe_path
         ])
         .setup(|app| {
-            let (menu, state) = build_native_menu(app.handle())?;
-            app.manage(state);
+            let (menu, items) = build_native_menu(app.handle(), MenuProfile::Text)?;
+            app.manage(NativeMenuState {
+                items: std::sync::Mutex::new(items),
+                profile: std::sync::Mutex::new(MenuProfile::Text),
+            });
             app.set_menu(menu)?;
             Ok(())
         })

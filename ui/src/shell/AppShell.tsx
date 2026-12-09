@@ -128,8 +128,9 @@ export function AppShell() {
     };
   }, []);
 
-  // ---- 原生菜单启用/禁用同步：订阅壳全量状态（when 可读任意状态，不止
-  // windows/activeWindowId），启用集变化才 invoke，避免每次状态抖动都 IPC ----
+  // ---- 原生菜单启用/禁用同步 + 菜单档案切换（BC 的菜单随上下文变化）----
+  // 档案：文件夹比较上下文 → 「folder」（BC 无「文件」菜单）；
+  //       其它上下文 → 「text」（含「文件」菜单：保存文件/另存文件为）。
   useEffect(() => {
     if (!isMacTauriRuntime()) return;
     let last: string | null = null;
@@ -139,11 +140,18 @@ export function AppShell() {
         .list()
         .filter((def) => commandEnabled(def, ctx))
         .map((def) => def.id);
-      const key = enabled.join('\u0000');
+      const profile = ctx.activeTabKind === 'folder' ? 'folder' : 'text';
+      const key = `${profile}\u0000${enabled.join('\u0000')}`;
       if (key === last) return;
       last = key;
       void import('@tauri-apps/api/core')
-        .then(({ invoke }) => invoke('native_menu_set_enabled', { enabled }))
+        .then(({ invoke }) =>
+          invoke('native_menu_set_profile', { profile, enabled }).catch(async (err: unknown) => {
+            // 旧壳（无该命令）不应让整个菜单失效：退回仅同步 enabled
+            console.warn('切换原生菜单档案失败，退回 enabled 同步', err);
+            await invoke('native_menu_set_enabled', { enabled });
+          }),
+        )
         .catch((err) => console.warn('更新原生菜单状态失败', err));
     };
     sync();

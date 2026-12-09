@@ -46,12 +46,14 @@ describe('菜单栏分组（附录 F 命令矩阵）', () => {
       ctx(),
     );
     expect(groups.map((g) => g.id)).toEqual(MENU_IDS);
+    // BC5 菜单栏顺序：会话 | 操作 | 编辑 | 搜索 | 视图 | 工具 | 窗口 | 帮助
+    //（「文件」夹在会话与操作之间，无可用命令时整组隐藏）
     expect(MENU_IDS).toEqual([
       'app',
       'session',
       'file',
-      'edit',
       'action',
+      'edit',
       'search',
       'view',
       'tools',

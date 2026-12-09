@@ -7,14 +7,31 @@ import type { CommandCategory, CommandContext, CommandDef } from './commands';
  */
 
 export type MenuId =
-  'app' | 'session' | 'file' | 'edit' | 'action' | 'search' | 'view' | 'tools' | 'window' | 'help';
+  | 'app'
+  | 'session'
+  | 'file'
+  | 'action'
+  | 'edit'
+  | 'search'
+  | 'view'
+  | 'tools'
+  | 'window'
+  | 'help';
 
+/**
+ * 菜单顺序 = BC5 的菜单栏顺序：
+ * `会话 | 操作 | 编辑 | 搜索 | 视图 | 工具 | 窗口 | 帮助`（文件夹比较上下文无「文件」）。
+ *
+ * 「文件」夹在「会话」与「操作」之间，且**仅在有可用命令时显示**
+ * （保存文件/另存文件为只在文本/编辑标签可用 → 其它上下文本组为空 → 整组隐藏），
+ * 因此文件夹比较上下文下渲染出的顺序与 BC 完全一致。
+ */
 export const MENU_IDS: readonly MenuId[] = [
   'app',
   'session',
   'file',
-  'edit',
   'action',
+  'edit',
   'search',
   'view',
   'tools',

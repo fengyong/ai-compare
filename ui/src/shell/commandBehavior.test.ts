@@ -85,3 +85,46 @@ describe('命令表：原生菜单覆盖', () => {
     expect(missing).toEqual([]);
   });
 });
+
+describe('原生菜单版式（对齐 Beyond Compare 5）', () => {
+  it('菜单顺序 = BC 的会话|操作|编辑|搜索|视图|工具|窗口|帮助', () => {
+    // SubmenuBuilder::new(app, "名称") 的调用顺序即菜单栏顺序
+    const order = [...nativeMenuSrc.matchAll(/SubmenuBuilder::new\(app,\s*"([^"]+)"\)/g)].map(
+      (m) => m[1],
+    );
+    // 「文件」只在 text 档案里构建；文件夹比较档案的顺序必须与 BC 一致
+    // （首项是应用菜单，BC 对应「Beyond Compare」）
+    const bcOrder = [
+      'ai-compare',
+      '会话',
+      '操作',
+      '编辑',
+      '搜索',
+      '视图',
+      '工具',
+      '窗口',
+      '帮助',
+    ];
+    const folderOrder = order.filter((n) => n !== '文件');
+    expect(folderOrder).toEqual(bcOrder);
+  });
+
+  it('文件夹比较档案**不含**「文件」菜单（BC 文件夹比较上下文没有该菜单）', () => {
+    // 文件菜单的构建位于 `if profile == MenuProfile::Text` 分支内
+    const textBranch = nativeMenuSrc.slice(
+      nativeMenuSrc.indexOf('if profile == MenuProfile::Text'),
+    );
+    expect(textBranch).toContain('SubmenuBuilder::new(app, "文件")');
+    // 该分支之前不得出现「文件」菜单
+    const before = nativeMenuSrc.slice(0, nativeMenuSrc.indexOf('if profile == MenuProfile::Text'));
+    expect(before).not.toContain('SubmenuBuilder::new(app, "文件")');
+  });
+
+  it('目录比较的新命令有原生菜单入口（重新比较 / 比较内容…）', () => {
+    const ids = nativeMenuIds();
+    expect(ids).toContain('folder.restartCompare');
+    expect(ids).toContain('folder.compareContent');
+    expect(commandRegistry.get('folder.restartCompare')).toBeDefined();
+    expect(commandRegistry.get('folder.compareContent')).toBeDefined();
+  });
+});
