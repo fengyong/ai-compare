@@ -34,9 +34,7 @@ const LOADERS: Record<LangId, () => Promise<Extension> | Extension> = {
   sql: () => import('@codemirror/lang-sql').then((m) => m.sql()),
   // YAML：Lezer 官方解析器（比 legacy-modes 的流式词法器更准）
   yaml: () =>
-    import('@lezer/yaml').then(
-      (m) => new LanguageSupport(LRLanguage.define({ parser: m.parser })),
-    ),
+    import('@lezer/yaml').then((m) => new LanguageSupport(LRLanguage.define({ parser: m.parser }))),
   toml: () => import('@codemirror/legacy-modes/mode/toml').then((m) => stream(m.toml)),
   shell: () => import('@codemirror/legacy-modes/mode/shell').then((m) => stream(m.shell)),
   c: () => import('@codemirror/legacy-modes/mode/clike').then((m) => stream(m.c)),

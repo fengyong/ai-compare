@@ -369,7 +369,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         model.leftName,
         effectiveFormatsFromSettings(),
         syntaxOnRef.current,
-      );      // 在途重建可能属于已被跳转替换掉的旧会话：提交前核对，否则新文件显示旧文件内容
+      ); // 在途重建可能属于已被跳转替换掉的旧会话：提交前核对，否则新文件显示旧文件内容
       if (!mountedRef.current || liveSessionRef.current !== model.sessionId) return;
       // adopt 等待期间有新输入时，不能把旧派生文档灌回 CM；后续 drain 会重建。
       if (

@@ -1,10 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  LANG_LABELS,
-  detectLangId,
-  detectLangIdByFormat,
-  resolveLangId,
-} from './langDetect';
+import { LANG_LABELS, detectLangId, detectLangIdByFormat, resolveLangId } from './langDetect';
 import { BUILTIN_FORMAT_CATALOG } from '../../shell/settings/formatsModel';
 
 describe('langDetect：语法高亮语言探测（格式注册表优先 + 扩展名兜底）', () => {

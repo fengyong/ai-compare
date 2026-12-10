@@ -94,17 +94,7 @@ describe('原生菜单版式（对齐 Beyond Compare 5）', () => {
     );
     // 「文件」只在 text 档案里构建；文件夹比较档案的顺序必须与 BC 一致
     // （首项是应用菜单，BC 对应「Beyond Compare」）
-    const bcOrder = [
-      'ai-compare',
-      '会话',
-      '操作',
-      '编辑',
-      '搜索',
-      '视图',
-      '工具',
-      '窗口',
-      '帮助',
-    ];
+    const bcOrder = ['ai-compare', '会话', '操作', '编辑', '搜索', '视图', '工具', '窗口', '帮助'];
     const folderOrder = order.filter((n) => n !== '文件');
     expect(folderOrder).toEqual(bcOrder);
   });

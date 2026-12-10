@@ -7,16 +7,7 @@ import type { CommandCategory, CommandContext, CommandDef } from './commands';
  */
 
 export type MenuId =
-  | 'app'
-  | 'session'
-  | 'file'
-  | 'action'
-  | 'edit'
-  | 'search'
-  | 'view'
-  | 'tools'
-  | 'window'
-  | 'help';
+  'app' | 'session' | 'file' | 'action' | 'edit' | 'search' | 'view' | 'tools' | 'window' | 'help';
 
 /**
  * 菜单顺序 = BC5 的菜单栏顺序：

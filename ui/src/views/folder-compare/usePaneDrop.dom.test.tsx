@@ -47,7 +47,10 @@ describe('usePaneDrop DOM 通道', () => {
   it('拖到哪一侧就回调哪一侧（file:// URI 解码成绝对路径）', () => {
     const onDropOnPane = vi.fn();
     const { getByTestId } = render(<Harness onDropOnPane={onDropOnPane} />);
-    fireEvent(getByTestId('right'), dragEvent('drop', getByTestId('right'), 'file:///tmp/right-dir'));
+    fireEvent(
+      getByTestId('right'),
+      dragEvent('drop', getByTestId('right'), 'file:///tmp/right-dir'),
+    );
     expect(onDropOnPane).toHaveBeenCalledWith('right', '/tmp/right-dir');
   });
 

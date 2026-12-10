@@ -875,10 +875,7 @@ export function subscribeDirDelta(sessionId: string, fn: DirDeltaSubscription): 
  * 与 dir/delta 同口径：sessionId 由客户端分配，可在 dir/open 之前订阅。
  * 没有它，UI 侧 scanState 永远停在 'running'（扫描完成/取消都收不到）。
  */
-export function subscribeDirProgress(
-  sessionId: string,
-  fn: DirProgressSubscription,
-): () => void {
+export function subscribeDirProgress(sessionId: string, fn: DirProgressSubscription): () => void {
   let set = progressSubs.get(sessionId);
   if (!set) {
     set = new Set();
