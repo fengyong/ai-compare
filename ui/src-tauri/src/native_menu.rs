@@ -48,9 +48,42 @@ fn item(
     Ok(item)
 }
 
+/// 顶部菜单条的子菜单顺序（BC5）：`应用 → [文件（仅 text 档案）] → 会话 →
+/// 操作 → 编辑 → 搜索 → 视图 → 工具 → 窗口 → 帮助`。
+///
+/// 单一事实源：`build_native_menu` 按这份列表装配顶部菜单条——在这里改顺序，
+/// 真实菜单跟着变；测试盯住这份列表（次序错乱即挂）。
+fn top_menu_order(profile: MenuProfile) -> &'static [&'static str] {
+    match profile {
+        MenuProfile::Text => &[
+            "ai-compare",
+            "文件",
+            "会话",
+            "操作",
+            "编辑",
+            "搜索",
+            "视图",
+            "工具",
+            "窗口",
+            "帮助",
+        ],
+        MenuProfile::Folder => &[
+            "ai-compare",
+            "会话",
+            "操作",
+            "编辑",
+            "搜索",
+            "视图",
+            "工具",
+            "窗口",
+            "帮助",
+        ],
+    }
+}
+
 /// 按档案构建原生菜单（BC 家族：会话/操作/编辑/搜索/视图/工具/窗口/帮助）。
 ///
-/// 顺序与 BC5 一致：**会话 → 操作 → 编辑 → 搜索 → 视图 → 工具 → 窗口 → 帮助**。
+/// 顺序与 BC5 一致，见 `top_menu_order`。
 /// 「文件」菜单只在文本/编辑上下文出现（BC 文件夹比较上下文没有该菜单）。
 pub fn build_native_menu(
     app: &AppHandle,
@@ -394,10 +427,8 @@ pub fn build_native_menu(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let mut builder = MenuBuilder::new(app).item(&app_menu).item(&session_menu);
-
-    if profile == MenuProfile::Text {
-        // 「文件」菜单只在文本/编辑上下文出现（BC 文件夹比较上下文没有）。
+    // 「文件」菜单只在文本/编辑上下文出现（BC 文件夹比较上下文没有）。
+    let file_menu = if profile == MenuProfile::Text {
         let save_file = item(
             app,
             &mut items,
@@ -406,24 +437,40 @@ pub fn build_native_menu(
             Some("CmdOrCtrl+Shift+S"),
         )?;
         let save_file_as = item(app, &mut items, "file.saveAs", "另存文件为…", None)?;
-        let file_menu = SubmenuBuilder::new(app, "文件")
-            .item(&save_file)
-            .item(&save_file_as)
-            .build()
-            .map_err(|e| e.to_string())?;
-        builder = builder.item(&file_menu);
-    }
+        Some(
+            SubmenuBuilder::new(app, "文件")
+                .item(&save_file)
+                .item(&save_file_as)
+                .build()
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
 
-    let menu = builder
-        .item(&action_menu)
-        .item(&edit_menu)
-        .item(&search_menu)
-        .item(&view_menu)
-        .item(&tools_menu)
-        .item(&window_menu)
-        .item(&help_menu)
-        .build()
-        .map_err(|e| e.to_string())?;
+    // 顶部菜单条按 top_menu_order(profile) 装配（顺序的单一事实源）
+    let mut submenus: HashMap<&'static str, &tauri::menu::Submenu<Wry>> = HashMap::new();
+    submenus.insert("ai-compare", &app_menu);
+    if let Some(fm) = &file_menu {
+        submenus.insert("文件", fm);
+    }
+    submenus.insert("会话", &session_menu);
+    submenus.insert("操作", &action_menu);
+    submenus.insert("编辑", &edit_menu);
+    submenus.insert("搜索", &search_menu);
+    submenus.insert("视图", &view_menu);
+    submenus.insert("工具", &tools_menu);
+    submenus.insert("窗口", &window_menu);
+    submenus.insert("帮助", &help_menu);
+
+    let mut builder = MenuBuilder::new(app);
+    for name in top_menu_order(profile) {
+        let submenu = submenus.get(name).ok_or_else(|| {
+            format!("顶部菜单 {name} 未构建（top_menu_order 与 build_native_menu 不同步）")
+        })?;
+        builder = builder.item(*submenu);
+    }
+    let menu = builder.build().map_err(|e| e.to_string())?;
 
     Ok((menu, items))
 }
@@ -493,4 +540,64 @@ pub fn native_menu_set_profile(
 
 pub fn forward_menu_event(app: &AppHandle, id: &str) {
     let _ = app.emit("native-menu-event", id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 顶部菜单条顺序（BC5）。`top_menu_order` 是 build_native_menu 装配的
+    /// 单一事实源：在这里交换任意两项，真实菜单顺序随之改变，本测试必须挂
+    /// （此前顺序只活在 `.item(&…)` 调用链里，测试够不到）。
+    #[test]
+    fn top_menu_order_matches_bc5() {
+        // 文件夹比较上下文（无「文件」菜单）：
+        // 会话 → 操作 → 编辑 → 搜索 → 视图 → 工具 → 窗口 → 帮助
+        assert_eq!(
+            top_menu_order(MenuProfile::Folder),
+            &[
+                "ai-compare",
+                "会话",
+                "操作",
+                "编辑",
+                "搜索",
+                "视图",
+                "工具",
+                "窗口",
+                "帮助"
+            ]
+        );
+        // 文本上下文：「文件」紧跟应用菜单（BC 的 File 菜单位置）
+        assert_eq!(
+            top_menu_order(MenuProfile::Text),
+            &[
+                "ai-compare",
+                "文件",
+                "会话",
+                "操作",
+                "编辑",
+                "搜索",
+                "视图",
+                "工具",
+                "窗口",
+                "帮助"
+            ]
+        );
+    }
+
+    /// 只有 text 档案有「文件」菜单（C1 回归：主页/目录比较等上下文不给）。
+    #[test]
+    fn only_text_profile_has_file_menu() {
+        assert!(top_menu_order(MenuProfile::Text).contains(&"文件"));
+        assert!(!top_menu_order(MenuProfile::Folder).contains(&"文件"));
+    }
+
+    /// 档案解析与默认值（未知字符串保守按 text，行为不变）。
+    #[test]
+    fn profile_parse_and_default() {
+        assert_eq!(MenuProfile::parse("folder"), MenuProfile::Folder);
+        assert_eq!(MenuProfile::parse("text"), MenuProfile::Text);
+        assert_eq!(MenuProfile::parse("nonsense"), MenuProfile::Text);
+        assert_eq!(MenuProfile::default(), MenuProfile::Text);
+    }
 }

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { activeWindowSelector, useShell } from './store';
+import { menuProfileForTabKind } from './menuProfile';
 import { TabBar } from './TabBar';
 import { MenuBar, buildCommandContext } from './MenuBar';
 import { ToolBar } from './ToolBar';
@@ -129,8 +130,9 @@ export function AppShell() {
   }, []);
 
   // ---- 原生菜单启用/禁用同步 + 菜单档案切换（BC 的菜单随上下文变化）----
-  // 档案：文件夹比较上下文 → 「folder」（BC 无「文件」菜单）；
-  //       其它上下文 → 「text」（含「文件」菜单：保存文件/另存文件为）。
+  // 档案：文本比较/文本编辑 → 「text」（含「文件」菜单：保存文件/另存文件为）；
+  //       其它上下文（目录比较、主页等）→ 「folder」（BC 的非文件上下文没有
+  //       「文件」菜单；此前主页落到 text 档案，菜单栏多出一排置灰项）。
   useEffect(() => {
     if (!isMacTauriRuntime()) return;
     let last: string | null = null;
@@ -140,7 +142,7 @@ export function AppShell() {
         .list()
         .filter((def) => commandEnabled(def, ctx))
         .map((def) => def.id);
-      const profile = ctx.activeTabKind === 'folder' ? 'folder' : 'text';
+      const profile = menuProfileForTabKind(ctx.activeTabKind);
       const key = `${profile}\u0000${enabled.join('\u0000')}`;
       if (key === last) return;
       last = key;
