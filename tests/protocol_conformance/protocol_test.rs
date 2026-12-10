@@ -30,10 +30,7 @@ use serde_json::{json, Value};
 const FALLBACK_STALLED_MARKER: &str = "出站背压导致在途请求未及时收尾";
 const FALLBACK_WRITER_MARKER: &str = "兜底退出";
 
-fn run_engine_raw_timed(
-    lines: &[String],
-    wait: Duration,
-) -> (Vec<Value>, bool, Duration, String) {
+fn run_engine_raw_timed(lines: &[String], wait: Duration) -> (Vec<Value>, bool, Duration, String) {
     harness::ensure_engine_fresh();
     let bin = harness::engine_bin();
     assert!(

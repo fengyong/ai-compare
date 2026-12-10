@@ -53,6 +53,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
+      # cargo 1.100 的 `cargo test --workspace` 只编译测试目标，不把 aic/aicc
+      # 的常规 bin 链接到 target/debug/（退出码矩阵等集成测试直接执行该 bin）。
+      # 显式预构建：避免落在测试进程里现场重建（并发测试目标会在 cargo 锁上排队）。
+      - name: Build CLI binaries (aic/aicc)
+        run: cargo build --locked -p aic
       - name: Tests (locked)
         run: cargo test --locked --workspace
       - name: Clippy (warnings denied)
