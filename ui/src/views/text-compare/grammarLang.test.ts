@@ -21,6 +21,16 @@ function nodeNames(doc: string, lang: unknown): string[] {
   return names;
 }
 
+/** 取出语法树里某类节点的区间（验证 token 边界用） */
+function spansOf(doc: string, lang: unknown, name: string): Array<[number, number]> {
+  const state = EditorState.create({ doc, extensions: [lang as never] });
+  const out: Array<[number, number]> = [];
+  syntaxTree(state).iterate({
+    enter: (n) => void (n.name === name && out.push([n.from, n.to])),
+  });
+  return out;
+}
+
 const CUSTOM: FileFormatSpec = {
   id: 'custom-myconf',
   enabled: true,
@@ -34,7 +44,15 @@ const CUSTOM: FileFormatSpec = {
     {
       name: '字符串',
       items: [
-        { kind: 'delimited', tokens: [], start: '"', end: '"', escape: '\\', toEol: false, regex: false },
+        {
+          kind: 'delimited',
+          tokens: [],
+          start: '"',
+          end: '"',
+          escape: '\\',
+          toEol: false,
+          regex: false,
+        },
       ],
     },
   ],
@@ -109,9 +127,7 @@ describe('grammarLang：按格式自带 grammar 高亮', () => {
       enabled: true,
       masks: ['*.col'],
       viewKind: 'text',
-      grammar: [
-        { name: '属性', items: [{ kind: 'column', from: 5, to: 8 }] },
-      ],
+      grammar: [{ name: '属性', items: [{ kind: 'column', from: 5, to: 8 }] }],
     };
     const lang = grammarLanguageOf(fmt);
     // 属性元素映射到 t.propertyName（语法树节点名 = 标签名）
@@ -125,11 +141,87 @@ describe('grammarLang：按格式自带 grammar 高亮', () => {
       masks: ['*.title'],
       viewKind: 'text',
       grammar: [
-        { name: '标题', items: [{ kind: 'rowTitle', pattern: '\\f.*', lines: 1, orFirstLine: true }] },
+        {
+          name: '标题',
+          items: [{ kind: 'rowTitle', pattern: '\\f.*', lines: 1, orFirstLine: true }],
+        },
       ],
     };
     const lang = grammarLanguageOf(fmt);
     // 首行的 \f 标题行被着色
     expect(nodeNames('\fTITLE\nother\n', lang)).toContain('heading');
+  });
+
+  // ---- 口径回归（review 2026-12-10）----
+
+  it('text 正则项必须命中在当前位置（"abc 123" 只有 123 是数字）', () => {
+    const fmt: FileFormatSpec = {
+      id: 'custom-num',
+      enabled: true,
+      masks: ['*.num'],
+      viewKind: 'text',
+      grammar: [{ name: '数字', items: [{ kind: 'text', pattern: '\\d+', regex: true }] }],
+    };
+    const lang = grammarLanguageOf(fmt);
+    // 此前不设锚：前缀普通文本一起吞进数字 token（[0,7]）
+    expect(spansOf('abc 123\n', lang, 'number')).toEqual([[4, 7]]);
+  });
+
+  it('list 关键词带左右词边界（"untrue" 不命中，独立的 true 命中）', () => {
+    const fmt: FileFormatSpec = {
+      id: 'custom-kwb',
+      enabled: true,
+      masks: ['*.kwb'],
+      viewKind: 'text',
+      grammar: [
+        {
+          name: '关键字',
+          items: [{ kind: 'list', tokens: ['true'], regex: false, caseSensitive: true }],
+        },
+      ],
+    };
+    const lang = grammarLanguageOf(fmt);
+    // 此前只查右词边界：untrue 下标 2..6 的 "true" 被当关键字
+    expect(spansOf('untrue\n', lang, 'keyword')).toEqual([]);
+    expect(spansOf('true untrue true\n', lang, 'keyword')).toEqual([
+      [0, 4],
+      [12, 16],
+    ]);
+  });
+
+  it('column 类别按 1 起闭区间（第 1 列参与，to 约束住终点）', () => {
+    const fmt: FileFormatSpec = {
+      id: 'custom-col13',
+      enabled: true,
+      masks: ['*.col13'],
+      viewKind: 'text',
+      grammar: [{ name: '属性', items: [{ kind: 'column', from: 1, to: 3 }] }],
+    };
+    const lang = grammarLanguageOf(fmt);
+    // 此前 from 按 0 起判（丢第 1 列）、to 在循环里判永远不生效（吃到词尾 [1,6]）
+    expect(spansOf('abcdef ghij\n', lang, 'propertyName')).toEqual([[0, 3]]);
+  });
+
+  it('rowTitle 行号计入空行（空行后的第 3 行不再被当成第 2 行染色）', () => {
+    const fmt: FileFormatSpec = {
+      id: 'custom-title2',
+      enabled: true,
+      masks: ['*.title2'],
+      viewKind: 'text',
+      grammar: [
+        {
+          name: '标题',
+          items: [{ kind: 'rowTitle', pattern: '.*', lines: 2, orFirstLine: false }],
+        },
+      ],
+    };
+    const lang = grammarLanguageOf(fmt);
+    // 'a' 是第 1 行（前 2 行规则 → 标题色）；第 2 行是空行；TITLE 是第 3 行 → 不着色
+    expect(spansOf('a\n\nTITLE\n', lang, 'heading')).toEqual([[0, 1]]);
+    // 对照：无空行时前 2 行都着色
+    expect(spansOf('l1\nl2\nl3\n', lang, 'heading')).toEqual([
+      [0, 2],
+      [3, 5],
+    ]);
   });
 });

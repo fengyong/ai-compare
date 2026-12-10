@@ -80,4 +80,54 @@ describe('syntaxExt：语法高亮扩展解析', () => {
     const ext = await loadSyntaxExtension('a.plain', [...BUILTIN_FORMAT_CATALOG, plain], true);
     expect(ext).toBeNull();
   });
+
+  // ---- 自定义格式优先级回归（review 2026-12-10）----
+
+  it('自定义格式带 grammar → 用格式自己的语法，不被扩展名语言包遮蔽', async () => {
+    const custom: FileFormatSpec = {
+      id: 'custom-conf',
+      enabled: true,
+      masks: ['*.conf'],
+      viewKind: 'text',
+      grammar: [
+        {
+          name: '注释',
+          items: [{ kind: 'delimited', tokens: [], start: '#', toEol: true, regex: false }],
+        },
+      ],
+    };
+    // 用户自定义排在最前（首匹配优先）：*.conf 同时在 builtin-ini 的掩码里
+    const formats = [custom, ...BUILTIN_FORMAT_CATALOG];
+    // 语言停在「格式自带」：此前落扩展名兜底被接管成 INI 语言包
+    expect(syntaxLangIdOf('app.conf', formats)).toBeNull();
+    const ext = await loadSyntaxExtension('app.conf', formats, true);
+    expect(ext).toBeTruthy();
+    const names = nodeNames('# 注释\nkey = value\n', ext);
+    expect(names).toContain('comment');
+  });
+
+  it('自定义格式无 grammar → 仍按扩展名兜底语言包（行为不变）', async () => {
+    const plain: FileFormatSpec = {
+      id: 'custom-mycfg',
+      enabled: true,
+      masks: ['*.mycfg'],
+      viewKind: 'text',
+    };
+    const formats = [plain, ...BUILTIN_FORMAT_CATALOG];
+    // .mycfg 不在任何掩码/扩展名表里 → 无语言；换成落在扩展名表里的扩展名验证兜底仍在
+    expect(syntaxLangIdOf('a.cfg2', formats)).toBeNull();
+    expect(
+      syntaxLangIdOf('b.conf', [
+        plain,
+        ...BUILTIN_FORMAT_CATALOG.filter((f) => f.id !== 'builtin-ini'),
+      ]),
+    ).toBe('ini');
+    expect(await loadSyntaxExtension('a.myini', [plain], true)).toBeNull();
+  });
+
+  it('内置 jsts 仍按扩展名分语言（扩展名兜底是它的设计路径，不被 grammar 切断）', async () => {
+    expect(syntaxLangIdOf('a.js', BUILTIN_FORMAT_CATALOG)).toBe('javascript');
+    expect(syntaxLangIdOf('a.ts', BUILTIN_FORMAT_CATALOG)).toBe('typescript');
+    expect(await loadSyntaxExtension('a.js', BUILTIN_FORMAT_CATALOG, true)).toBeTruthy();
+  });
 });

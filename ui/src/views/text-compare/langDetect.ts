@@ -157,14 +157,24 @@ export function detectLangIdByFormat(
 /**
  * 解析语言 id（BC 口径：格式优先，扩展名兜底）。
  *
+ * 命中的**用户自定义格式**自带语法（grammar）且无专属语言包时停在 null——
+ * 语法就是该格式自己的 grammar。不能落扩展名兜底：那会拿别的语言包遮蔽
+ * 自定义格式的语法（`app.conf` 命中用户自定义格式，却被扩展名映射接管成
+ * INI 语言包，自定义的注释/字符串规则从未生效；BC 的语法元素是**格式的一
+ * 部分**）。
+ *
+ * 内置格式不在此列：`builtin-jsts` 这类刻意按扩展名再分语言（FORMAT_LANG
+ * 留空），扩展名兜底是它的设计路径，不能被「格式带 grammar」切断。
+ *
  * @param fileName 文件名（决定格式与语言）
  * @param formats 生效格式列表（内置 + 用户自定义）
  */
-export function resolveLangId(
-  fileName: string,
-  formats: readonly FileFormatSpec[],
-): LangId | null {
-  return detectLangIdByFormat(fileName, formats) ?? detectLangId(fileName);
+export function resolveLangId(fileName: string, formats: readonly FileFormatSpec[]): LangId | null {
+  const byFormat = detectLangIdByFormat(fileName, formats);
+  if (byFormat) return byFormat;
+  const fmt = firstMatchingFormat([...formats], fileName);
+  if (fmt && formatHasGrammar(fmt) && !fmt.id.startsWith('builtin-')) return null;
+  return detectLangId(fileName);
 }
 
 /** 语言显示名（视图工具栏/状态提示） */
