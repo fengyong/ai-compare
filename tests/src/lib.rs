@@ -351,7 +351,15 @@ pub fn normalize(value: &mut serde_json::Value, roots: &[(&str, &str)]) {
     match value {
         serde_json::Value::Object(map) => {
             map.remove("mtimeMs");
-            for (_, v) in map.iter_mut() {
+            // 目录行的 size 平台相关（macOS 目录 96 B、Linux ext4 4096 B）且与
+            // 比较语义无关：快照口径一律剔除，golden 才能跨平台一致。
+            let is_dir = map.get("kind").and_then(serde_json::Value::as_str) == Some("dir");
+            for (k, v) in map.iter_mut() {
+                if is_dir && (k == "left" || k == "right") {
+                    if let serde_json::Value::Object(side) = v {
+                        side.remove("size");
+                    }
+                }
                 normalize(v, roots);
             }
         }

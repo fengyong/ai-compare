@@ -201,14 +201,10 @@
           "hasChildren": true,
           "id": "sub",
           "kind": "dir",
-          "left": {
-            "size": 96
-          },
+          "left": {},
           "leftPath": "sub",
           "name": "sub",
-          "right": {
-            "size": 96
-          },
+          "right": {},
           "rightPath": "sub",
           "status": "dirSame"
         }
