@@ -274,7 +274,6 @@ function scopeRows(rows: readonly DirRow[], selected: ReadonlySet<string>): read
   return rows.filter((r) => selected.has(r.id) || (!dirs.empty && dirs.has(r)));
 }
 
-
 export function buildCompareContentParams(
   sessionId: string,
   ids: readonly string[],

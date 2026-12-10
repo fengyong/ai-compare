@@ -96,10 +96,7 @@ import {
   contentCompareSupported,
   isContentComparable,
 } from './contentCompare';
-import {
-  ContentComparePickDialog,
-  type ContentComparePickState,
-} from './ContentComparePickDialog';
+import { ContentComparePickDialog, type ContentComparePickState } from './ContentComparePickDialog';
 import { PathCombo, SwapSidesButton } from './BasePathBar';
 import { DirCaret, SystemRowIcon } from './rowIcons';
 import { clearSystemIconCache } from './systemIcon';
@@ -202,7 +199,10 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
 
   // BC 式路径栏的「最近使用」下拉：全类型 MRU 合并（目录与文件同列）
   const [pathHistory, setPathHistory] = useState(() => sessionService.getMruPathsAll());
-  useEffect(() => sessionService.subscribe(() => setPathHistory(sessionService.getMruPathsAll())), []);
+  useEffect(
+    () => sessionService.subscribe(() => setPathHistory(sessionService.getMruPathsAll())),
+    [],
+  );
 
   // ---- 拖放：把目录拖到某个窗格 → 替换该侧基文件夹并重开比较 ----
   const { hoverSide } = usePaneDrop({
@@ -222,7 +222,9 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
         // 拖回同一个路径＝无变化：不重开会话（换句柄重扫一遍纯属浪费）
         if (folder[side] === path) return;
         if (!retargetFolderSide(tab.id, side, path)) return;
-        setNotice(S.folder.dropReplacedBase(side === 'left' ? S.folder.leftTag : S.folder.rightTag, path));
+        setNotice(
+          S.folder.dropReplacedBase(side === 'left' ? S.folder.leftTag : S.folder.rightTag, path),
+        );
       })();
     },
   });
@@ -382,9 +384,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     const secs = Math.max(0, (Date.now() - scanStartedRef.current) / 1000);
     // 被「停止」取消的扫描不是成功比较
     pushLog(
-      scanCancelled
-        ? S.folder.logCompareCancelled(total)
-        : S.folder.logCompareDone(total, secs),
+      scanCancelled ? S.folder.logCompareCancelled(total) : S.folder.logCompareDone(total, secs),
     );
   }, [scanState, scanCancelled, ready, cache, version, pushLog]);
 
@@ -784,9 +784,8 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     }
     const { rows, ids } = targetRows();
     const picked = rows.filter((r) => ids.has(r.id));
-    const hasPickable = picked.some(
-      (r) =>
-        (r.kind === 'dir' ? r.left != null && r.right != null : isContentComparable(r)),
+    const hasPickable = picked.some((r) =>
+      r.kind === 'dir' ? r.left != null && r.right != null : isContentComparable(r),
     );
     if (picked.length > 0 && !hasPickable) {
       setNotice(S.folder.contentCompareNoComparable);
@@ -808,9 +807,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
         size: formatSize(summary.right.bytes),
       },
       scopeLabel:
-        ids.size > 0
-          ? S.folder.contentPickScopeSelected(ids.size)
-          : S.folder.contentPickScopeAll,
+        ids.size > 0 ? S.folder.contentPickScopeSelected(ids.size) : S.folder.contentPickScopeAll,
       includeHidden,
       onIncludeHiddenChange: (v) => {
         setIncludeHidden(v);
@@ -1042,7 +1039,8 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     const headRef = side === 'left' ? leftHeadRef : rightHeadRef;
     const sel = paneSel[side];
     return (
-      <div className={`aic-dir-pane${activeSide === side ? ' active' : ''}${hoverSide === side ? ' drop-hover' : ''}`}
+      <div
+        className={`aic-dir-pane${activeSide === side ? ' active' : ''}${hoverSide === side ? ' drop-hover' : ''}`}
         data-side={side}
       >
         {/* BC：每一侧的基路径就在**自己这侧窗格的正上方**（地址栏 ⇄ 目录区一一对应） */}
@@ -1286,7 +1284,11 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
         onStop={() => cancelEngineSession(cache.sessionId)}
         sessionMenu={[
           { key: 'newTab', label: '新建标签页', onClick: () => useShell.getState().addHomeTab() },
-          { key: 'newWindow', label: '新建窗口', onClick: () => useShell.getState().openNewWindow() },
+          {
+            key: 'newWindow',
+            label: '新建窗口',
+            onClick: () => useShell.getState().openNewWindow(),
+          },
           {
             key: 'save',
             label: '保存会话',
@@ -1418,10 +1420,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
       </div>
 
       {/* BC 式底部操作日志 */}
-      <DirLogPanel
-        entries={logEntries}
-        onClear={() => setLogEntries([])}
-      />
+      <DirLogPanel entries={logEntries} onClear={() => setLogEntries([])} />
 
       {ctxMenu && (
         <ContextMenu

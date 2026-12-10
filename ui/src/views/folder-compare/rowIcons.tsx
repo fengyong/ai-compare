@@ -112,11 +112,7 @@ export function PathIcon({ kind }: { kind: PathIconKind }) {
 export function DirCaret({ open }: { open: boolean }) {
   return (
     <svg className="aic-dir-caret-svg" viewBox="0 0 16 16" aria-hidden="true">
-      {open ? (
-        <path d="M3.6 6.2 8 10.4l4.4-4.2" />
-      ) : (
-        <path d="M6.2 3.6 10.4 8l-4.2 4.4" />
-      )}
+      {open ? <path d="M3.6 6.2 8 10.4l4.4-4.2" /> : <path d="M6.2 3.6 10.4 8l-4.2 4.4" />}
     </svg>
   );
 }

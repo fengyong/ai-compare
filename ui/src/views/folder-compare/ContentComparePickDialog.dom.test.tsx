@@ -4,10 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { useState } from 'react';
 import type { ContentCompareMethod } from '../../protocol/types';
 import { S } from '../../strings';
-import {
-  ContentComparePickDialog,
-  type ContentComparePickState,
-} from './ContentComparePickDialog';
+import { ContentComparePickDialog, type ContentComparePickState } from './ContentComparePickDialog';
 
 afterEach(cleanup);
 
@@ -30,12 +27,8 @@ it('BC 版式：标题 + 两侧摘要 + 三个方法单选 + 隐藏项勾选 + �
   // 标题
   expect(screen.getByRole('dialog', { name: S.folder.contentPickTitle })).toBeTruthy();
   // 两侧摘要（BC：169 个文件 / 73 个文件夹 / 3.79 MB）
-  expect(
-    screen.getByText(S.folder.contentPickSummary(169, 73, '3.79 MB')),
-  ).toBeTruthy();
-  expect(
-    screen.getByText(S.folder.contentPickSummary(173, 73, '3.85 MB')),
-  ).toBeTruthy();
+  expect(screen.getByText(S.folder.contentPickSummary(169, 73, '3.79 MB'))).toBeTruthy();
+  expect(screen.getByText(S.folder.contentPickSummary(173, 73, '3.85 MB'))).toBeTruthy();
   // 三个方法单选
   const radios = screen.getAllByRole('radio') as HTMLInputElement[];
   expect(radios).toHaveLength(3);
@@ -92,7 +85,8 @@ function Host({ onStart }: { onStart: ContentComparePickState['onStart'] }) {
 it('勾选后复选框真的变成选中，点「开始」带上对话框**当前**的隐藏项开关', () => {
   const onStart = vi.fn();
   render(<Host onStart={onStart} />);
-  const box = screen.getByText(S.folder.contentPickIncludeHidden)
+  const box = screen
+    .getByText(S.folder.contentPickIncludeHidden)
     .closest('label')!
     .querySelector('input')!;
 

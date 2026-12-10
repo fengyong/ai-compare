@@ -872,7 +872,11 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
             // 并不存在的路径，把孤立项会话搞挂）。
             emptySide: t.text.emptySide === side ? undefined : t.text.emptySide,
           };
-          return { ...t, text: next, title: `${basename(next.left.path)}（${S.tab.textTitleSuffix}）` };
+          return {
+            ...t,
+            text: next,
+            title: `${basename(next.left.path)}（${S.tab.textTitleSuffix}）`,
+          };
         });
         return { ...w, tabs, title: titleOf(w.activeTabId, tabs) };
       }),

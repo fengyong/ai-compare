@@ -1,13 +1,5 @@
 // @vitest-environment jsdom
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as engine from '../../ipc/engineProcess';
 import * as nativeDrop from '../../lib/nativeDrop';
@@ -139,7 +131,8 @@ it('后台扫描完成（dir/progress）→ 底部日志出现 BC 式「成功�
     rowCount: 1,
     scanState: 'running',
   } as never);
-  let onProgress: ((p: { sessionId: string; phase: 'running' | 'completed'; scanned: number }) => void) | null =
+  let onProgress:
+    ((p: { sessionId: string; phase: 'running' | 'completed'; scanned: number }) => void) | null =
     null;
   vi.spyOn(engine, 'subscribeDirProgress').mockImplementation((_sid, fn) => {
     onProgress = fn as never;
@@ -166,7 +159,10 @@ function folderTab(): { left?: string; right?: string } | undefined {
   return t?.folder;
 }
 function folderTabCount(): number {
-  return useShell.getState().windows.flatMap((w) => w.tabs).filter((t) => t.kind === 'folder').length;
+  return useShell
+    .getState()
+    .windows.flatMap((w) => w.tabs)
+    .filter((t) => t.kind === 'folder').length;
 }
 
 it('路径栏输入路径回车 → 就地换该侧基文件夹（不新开标签）', async () => {

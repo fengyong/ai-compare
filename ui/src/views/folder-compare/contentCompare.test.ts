@@ -185,7 +185,12 @@ describe('compareTargetIdsWithOptions（BC「选择内容」前置步骤的数�
   });
 
   it('真实相对路径下嵌套选中同样只出一次；异名手动对齐按右侧路径也认得出后代', () => {
-    const real = (id: string, lp: string | undefined, rp: string | undefined, over: Partial<DirRow> = {}): DirRow => ({
+    const real = (
+      id: string,
+      lp: string | undefined,
+      rp: string | undefined,
+      over: Partial<DirRow> = {},
+    ): DirRow => ({
       ...row(id, over),
       leftPath: lp,
       rightPath: rp,
@@ -225,7 +230,11 @@ describe('compareTargetIdsWithOptions（BC「选择内容」前置步骤的数�
       const prefix = dir.id.endsWith('/') ? dir.id : `${dir.id}/`;
       return cand.id.startsWith(prefix);
     };
-    const refTargets = (rows: DirRow[], selected: ReadonlySet<string>, includeHidden: boolean): string[] => {
+    const refTargets = (
+      rows: DirRow[],
+      selected: ReadonlySet<string>,
+      includeHidden: boolean,
+    ): string[] => {
       const out: string[] = [];
       for (const r of rows) {
         if (!selected.has(r.id)) continue;
@@ -253,7 +262,7 @@ describe('compareTargetIdsWithOptions（BC「选择内容」前置步骤的数�
 
     // 确定性伪随机：三层树，混入隐藏项、单侧行、异名对齐、没有真实路径的行
     let seed = 20261210;
-    const rnd = (): number => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const rnd = (): number => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
     const rows: DirRow[] = [];
     const dirs: string[] = ['', 'd1', 'd2', 'd1/e1', 'd1/e2', 'd2/e1'];
     for (const d of dirs.slice(1)) {
@@ -284,7 +293,9 @@ describe('compareTargetIdsWithOptions（BC「选择内容」前置步骤的数�
       // 每个 id 只出一次
       expect(new Set(actual).size).toBe(actual.length);
       // 与对照实现是同一批目标（顺序按行序，与对照的「按目录分组」不同，只比集合）
-      expect([...actual].sort()).toEqual([...new Set(refTargets(rows, selected, includeHidden))].sort());
+      expect([...actual].sort()).toEqual(
+        [...new Set(refTargets(rows, selected, includeHidden))].sort(),
+      );
       const summary = compareSideSummary(rows, selected);
       const scope = refScope(rows, selected);
       const count = (side: 'left' | 'right'): { files: number; folders: number; bytes: number } => {
@@ -314,7 +325,10 @@ describe('compareTargetIdsWithOptions（BC「选择内容」前置步骤的数�
 describe('compareSideSummary（BC「选择内容」对话框的左右摘要）', () => {
   it('分别统计两侧的文件数/文件夹数/字节数', () => {
     const rows = [
-      row('a.txt', { left: { size: 10, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 }, right: { size: 20, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 } }),
+      row('a.txt', {
+        left: { size: 10, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 },
+        right: { size: 20, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 },
+      }),
       row('sub', { kind: 'dir' }),
       row('only-left.txt', { right: undefined }),
     ];
@@ -330,8 +344,14 @@ describe('compareSideSummary（BC「选择内容」对话框的左右摘要）',
   it('有选中项时只统计选中项及其后代（未选中的不计入）', () => {
     const rows = [
       row('sub', { kind: 'dir' }),
-      row('sub/a.txt', { left: { size: 5, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 }, right: { size: 5, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 } }),
-      row('other.txt', { left: { size: 99, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 }, right: { size: 99, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 } }),
+      row('sub/a.txt', {
+        left: { size: 5, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 },
+        right: { size: 5, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 },
+      }),
+      row('other.txt', {
+        left: { size: 99, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 },
+        right: { size: 99, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 },
+      }),
     ];
     const s = compareSideSummary(rows, new Set(['sub']));
     expect(s.left.files).toBe(1); // 只有 sub/a.txt
