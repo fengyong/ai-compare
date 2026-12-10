@@ -815,46 +815,69 @@ async fn push_delta(
     }
 }
 
-/// 文件比较的空侧语义（BC orphan）：只有调用方显式标记的空侧才跳过读盘。
-/// 普通文件打开保持原行为，NotFound、权限、编码等错误均如实返回。
+/// 「这一侧没有文件」：路径不存在，或路径上是目录而不是文件
+fn side_is_absent(e: &ai_vfs::VfsError) -> bool {
+    matches!(
+        e,
+        ai_vfs::VfsError::NotFound { .. } | ai_vfs::VfsError::NotAFile { .. }
+    )
+}
+
+/// 文件比较的空侧语义（BC orphan）。`empty` = 调用方显式标记的空侧：那一侧
+/// 路径上**没有文件**时按空内容处理，不报 NotFound。
+///
+/// 有文件就照常读：孤立项的另一侧被复制/保存出真实文件之后，调用方即使沿用
+/// 旧的 emptySide 标记重开，也不能把已经存在的文件当成空白。未标记的一侧保持
+/// 原行为：NotFound、权限、编码等错误均如实返回。
+async fn read_bytes_opt(
+    vfs: &Arc<dyn ai_vfs::VfsProvider>,
+    path: &VfsPath,
+    empty: bool,
+) -> Result<Option<Vec<u8>>, RpcErrorObject> {
+    match vfs.read_file_bytes(path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if empty && side_is_absent(&e) => Ok(None),
+        Err(e) => Err(mapping::vfs_error_to_rpc(&e)),
+    }
+}
+
+/// 同 [`read_bytes_opt`]，返回字节流（没有文件 = 空字节）。
+/// 十六进制比较里「没有文件」与「空文件」的比较结果相同，不必区分。
 async fn read_bytes_or_empty(
     vfs: &Arc<dyn ai_vfs::VfsProvider>,
     path: &VfsPath,
     empty: bool,
 ) -> Result<Vec<u8>, RpcErrorObject> {
-    if empty {
-        return Ok(Vec::new());
-    }
-    vfs.read_file_bytes(path)
-        .await
-        .map_err(|e| mapping::vfs_error_to_rpc(&e))
+    Ok(read_bytes_opt(vfs, path, empty).await?.unwrap_or_default())
 }
 
+/// 同 [`read_bytes_opt`]（文本口径）：没有文件 = 空文本
 async fn read_text_or_empty(
     vfs: &Arc<dyn ai_vfs::VfsProvider>,
     path: &VfsPath,
     empty: bool,
 ) -> Result<String, RpcErrorObject> {
-    if empty {
-        return Ok(String::new());
+    match vfs.read_file_text(path).await {
+        Ok(text) => Ok(text),
+        Err(e) if empty && side_is_absent(&e) => Ok(String::new()),
+        Err(e) => Err(mapping::vfs_error_to_rpc(&e)),
     }
-    vfs.read_file_text(path)
-        .await
-        .map_err(|e| mapping::vfs_error_to_rpc(&e))
 }
 
+/// 同 [`read_bytes_opt`]（解码后文本口径）：没有文件 = 空文本
 async fn read_decoded_or_empty(
     vfs: &Arc<dyn ai_vfs::VfsProvider>,
     path: &VfsPath,
     encoding: Option<&str>,
     empty: bool,
 ) -> Result<ai_vfs::DecodedText, RpcErrorObject> {
-    if empty {
-        return ai_vfs::decode_text(&[], encoding).map_err(|e| mapping::vfs_error_to_rpc(&e));
+    match vfs.read_file_decoded(path, encoding).await {
+        Ok(decoded) => Ok(decoded),
+        Err(e) if empty && side_is_absent(&e) => {
+            ai_vfs::decode_text(&[], encoding).map_err(|e| mapping::vfs_error_to_rpc(&e))
+        }
+        Err(e) => Err(mapping::vfs_error_to_rpc(&e)),
     }
-    vfs.read_file_decoded(path, encoding)
-        .await
-        .map_err(|e| mapping::vfs_error_to_rpc(&e))
 }
 
 /// text/open：读两侧文本 -> diff（P3 起走 DiffConfig：重要性 + 手动对齐）
@@ -2365,13 +2388,13 @@ async fn picture_open(
     }
     let left_path = VfsPath::parse(&params.left).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
     let right_path = VfsPath::parse(&params.right).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
-    let left = read_bytes_or_empty(
+    let left = read_bytes_opt(
         &ctx.vfs,
         &left_path,
         params.empty_side == Some(ai_protocol::DiffSide::Left),
     )
     .await?;
-    let right = read_bytes_or_empty(
+    let right = read_bytes_opt(
         &ctx.vfs,
         &right_path,
         params.empty_side == Some(ai_protocol::DiffSide::Right),
@@ -2388,12 +2411,9 @@ async fn picture_open(
         }
     }
 
-    // 只有显式空侧使用 0×0 画布；普通空文件或损坏图片仍走原解码错误。
-    let diff = if params.empty_side.is_some() {
-        picture::diff_bytes_or_empty(&left, &right, &opts)
-    } else {
-        picture::diff_bytes(&left, &right, &opts)
-    };
+    // 空侧 = 路径上确实没有文件 → 那一侧用 0×0 画布；两侧都有文件时与普通比较
+    // 完全一致。存在侧是空文件/损坏图片照常报解码错误，不被伪装成空侧。
+    let diff = picture::diff_bytes_with_empty_side(left.as_deref(), right.as_deref(), &opts);
     let result = diff.map_err(|e| RpcErrorObject {
         code: codes::INVALID_PARAMS,
         message: e,

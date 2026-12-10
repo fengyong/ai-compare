@@ -153,19 +153,18 @@ pub fn diff_bytes(
     Ok(diff_rgba(&l, &r, opts))
 }
 
-/// 孤立文件比较：空字节侧按 0×0 画布参与 diff，存在侧的全部像素均为差异。
-/// 非空但损坏的图片仍返回解码错误，避免把真实文件问题伪装成空侧。
-pub fn diff_bytes_or_empty(
-    left: &[u8],
-    right: &[u8],
+/// 孤立文件比较：`None` = 那一侧没有文件，按 0×0 画布参与 diff，存在侧的全部
+/// 像素均为差异；`Some` = 那一侧有文件，照常解码——**空文件/损坏图片仍返回
+/// 解码错误**，真实文件的问题不能被伪装成空侧（此前只要带空侧标记，存在侧的
+/// 0 字节文件也被当成空白画布，看着像「两张空图相同」）。
+pub fn diff_bytes_with_empty_side(
+    left: Option<&[u8]>,
+    right: Option<&[u8]>,
     opts: &PictureDiffOptions,
 ) -> Result<PictureDiffResult, String> {
-    let decode = |data: &[u8]| {
-        if data.is_empty() {
-            Ok(image::RgbaImage::new(0, 0))
-        } else {
-            decode_rgba(data)
-        }
+    let decode = |data: Option<&[u8]>| match data {
+        None => Ok(image::RgbaImage::new(0, 0)),
+        Some(bytes) => decode_rgba(bytes),
     };
     let l = decode(left)?;
     let r = decode(right)?;
@@ -196,6 +195,41 @@ mod tests {
         assert_eq!(r.diff_pixels, 0);
         assert_eq!(r.similarity_pct, 100.0);
         assert!(r.blocks.is_empty());
+    }
+
+    /// 孤立文件：没有文件的一侧是 0×0 画布，存在侧的全部像素都是差异
+    #[test]
+    fn missing_side_is_an_empty_canvas_and_every_present_pixel_differs() {
+        let opts = PictureDiffOptions::default();
+        let img = solid(3, 2, [10, 20, 30, 255]);
+        let png = png_bytes(&img);
+
+        let r = diff_bytes_with_empty_side(Some(&png), None, &opts).unwrap();
+        assert_eq!((r.left_size.0, r.left_size.1), (3, 2));
+        assert_eq!((r.right_size.0, r.right_size.1), (0, 0));
+        assert_eq!(r.diff_pixels, 6);
+        assert_eq!(r.similarity_pct, 0.0);
+
+        // 左侧缺失同理
+        let l = diff_bytes_with_empty_side(None, Some(&png), &opts).unwrap();
+        assert_eq!((l.left_size.0, l.left_size.1), (0, 0));
+        assert_eq!(l.diff_pixels, 6);
+    }
+
+    /// 两侧都有文件 = 普通比较：空文件/损坏图片是解码错误，不能被当成空白画布
+    #[test]
+    fn present_side_empty_or_corrupt_file_is_a_decode_error() {
+        let opts = PictureDiffOptions::default();
+        let png = png_bytes(&solid(3, 2, [10, 20, 30, 255]));
+
+        // 标记了空侧，但「存在侧」其实是个 0 字节文件
+        assert!(diff_bytes_with_empty_side(Some(&[]), None, &opts).is_err());
+        assert!(diff_bytes_with_empty_side(None, Some(&[]), &opts).is_err());
+        // 存在侧是损坏数据
+        assert!(diff_bytes_with_empty_side(Some(b"not a png"), None, &opts).is_err());
+        // 空侧标记下路径上其实有文件：按真实内容比较
+        let same = diff_bytes_with_empty_side(Some(&png), Some(&png), &opts).unwrap();
+        assert_eq!(same.diff_pixels, 0);
     }
 
     #[test]
