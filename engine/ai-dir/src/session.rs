@@ -1983,8 +1983,11 @@ impl DirModel {
                         EntryKind::Symlink => {}
                     }
                 }
-                // arena 序 = BFS 序（父先于子、同层名字典序）→ 稳定可预期
+                // arena 序 = BFS 序（父先于子、同层名字典序）→ 稳定可预期。
+                // 同时选中目录和它的子目录（或目录与其下的文件）时，同一个文件会从
+                // 多个入口进栈：排序后去重，否则同一文件被比较两遍、结果里出现两条。
                 files.sort_unstable();
+                files.dedup();
                 files
             }
         };
