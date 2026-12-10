@@ -222,7 +222,10 @@ fn platform_icon(_path: &str) -> Option<String> {
     None
 }
 
-/// 标准 base64 编码（避免为一个函数再引依赖）
+/// 标准 base64 编码（避免为一个函数再引依赖）。
+/// 仅 macOS 路径使用（非 macOS 无系统图标可编码）——不设门控会在 Linux
+/// 上成为死代码，被 `-D warnings` 的 clippy 拦下。
+#[cfg(target_os = "macos")]
 fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -247,7 +250,9 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-#[cfg(test)]
+// 本模块的用例全部针对 macOS 的系统图标行为（Linux 上该功能回退 None，
+// 没有可断言的东西；整个模块门控掉，避免测试辅助函数在 Linux 成为死代码）
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
