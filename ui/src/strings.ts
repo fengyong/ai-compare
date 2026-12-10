@@ -413,7 +413,7 @@ export const S = {
     rightTag: '右',
     scanning: '扫描中',
     scanDone: '扫描完成',
-    scanCancelled: '已取消',
+    scanCancelled: '扫描已取消',
     scanError: '扫描出错',
     unknown: '未知',
     openFail: '打开失败',
@@ -428,6 +428,8 @@ export const S = {
     logLoadCompare: (left: string, right: string) => `加载比较: ${left} <-> ${right}`,
     logCompareDone: (count: number, seconds: number) =>
       `成功比较 ${count} 个项目。在 ${seconds.toFixed(2)} 秒内完成。`,
+    /** 被「停止」打断的扫描：不是成功比较，日志不得记成「成功比较」 */
+    logCompareCancelled: (count: number) => `已取消比较（已扫描 ${count} 个项目）。`,
     logClear: '清空',
     logEmpty: '（暂无记录）',
     logSettings: '日志设置',
@@ -478,6 +480,8 @@ export const S = {
     contentPickScopeSelected: (n: number) => `已选择 ${n} 项`,
     contentPickScopeAll: '全部已配对文件',
     contentCompareNoComparable: '所选项没有可比内容（单侧文件/目录不参与内容比较）',
+    /** 扫描没结束就点「比较内容」：行表只有已扫到的部分，直接比较会静默漏项 */
+    contentCompareScanning: '文件夹还在扫描中，请等扫描完成后再比较内容。',
     // ---- BC 式路径栏（可编辑下拉框 + 最近使用历史）----
     pathLeft: '左',
     pathRight: '右',

@@ -1,6 +1,14 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as engine from '../../ipc/engineProcess';
 import * as nativeDrop from '../../lib/nativeDrop';
 import { resetShellForTest, useShell, type Tab } from '../../shell/store';
@@ -8,6 +16,8 @@ import type { DirRow } from '../../protocol/types';
 import { S } from '../../strings';
 import { FolderCompareView } from './FolderCompareView';
 import { getDirCache, releaseDirCache } from './dirRowCache';
+import { activeFolderView } from './folderViewBus';
+import * as systemIcons from './systemIcon';
 
 const SID = 'expand-deep';
 const tab: Tab = {
@@ -213,4 +223,194 @@ it('地址栏各压在自己那侧窗格上方；对比统计移到底部状态�
   // 对比统计不在地址栏行里
   expect(document.querySelector('.aic-dir-pane-path .aic-stats')).toBeNull();
   expect(document.querySelector('.aic-dir-statusbar')).toBeTruthy();
+});
+
+// ---- 「比较内容」前置对话框 / 扫描生命周期 / 图标缓存失效（review 2026-12-10 回归） ----
+
+const sideMeta = { size: 1, mtimeMs: 0, unixMode: 0, uid: 0, gid: 0 };
+/** 两侧都在的行（上面 row() 的夹具没有两侧元数据，行是「缺失」态、点不中） */
+function pair(id: string, kind: 'dir' | 'file', over: Partial<DirRow> = {}): DirRow {
+  return {
+    ...row(id, kind),
+    left: sideMeta,
+    right: sideMeta,
+    status: kind === 'dir' ? 'dirDiff' : 'contentDiff',
+    ...over,
+  };
+}
+const rowEl = (id: string, side: 'left' | 'right' = 'left'): HTMLElement =>
+  document.querySelector(`[data-side="${side}"] [data-row-id="${id}"]`) as HTMLElement;
+
+type ProgressFn = (p: {
+  sessionId: string;
+  phase: 'running' | 'completed' | 'cancelled';
+  scanned: number;
+}) => void;
+
+/** 惰性会话：dir/open 应答 running，完成/取消由 dir/progress 推进 */
+function lazyScan(): { emit: (phase: 'completed' | 'cancelled', scanned?: number) => void } {
+  vi.spyOn(engine, 'openFolder').mockResolvedValue({ rowCount: 1, scanState: 'running' } as never);
+  let onProgress: ProgressFn | null = null;
+  vi.spyOn(engine, 'subscribeDirProgress').mockImplementation((_sid, fn) => {
+    onProgress = fn as never;
+    return () => undefined;
+  });
+  return {
+    emit: (phase, scanned = 1) => {
+      onProgress?.({ sessionId: SID, phase, scanned });
+    },
+  };
+}
+
+function mockContentCompare(): void {
+  vi.spyOn(engine, 'getEngineCapabilities').mockReturnValue({
+    dirCompareContent: true,
+  } as never);
+  vi.spyOn(engine, 'compareDirContent').mockResolvedValue({ results: [] } as never);
+}
+
+/** 渲染 → 等会话就绪 → 选中 root 行 → 经壳级命令总线打开「选择内容」对话框 */
+async function openPickDialog(rows: DirRow[]): Promise<HTMLElement> {
+  upsert(rows);
+  mockContentCompare();
+  render(<FolderCompareView tab={tab} />);
+  await screen.findByText(/加载比较/);
+  fireEvent.click(rowEl('root'));
+  act(() => activeFolderView()!.compareContent());
+  return screen.findByRole('dialog', { name: S.folder.contentPickTitle });
+}
+
+const hiddenBox = (dialog: HTMLElement): HTMLInputElement =>
+  within(dialog)
+    .getByText(S.folder.contentPickIncludeHidden)
+    .closest('label')!
+    .querySelector('input')!;
+
+describe('需要点选行的回归（滚动容器有可视高度）', () => {
+  beforeEach(() => {
+    // jsdom 里滚动容器的 clientHeight 是 0 → 虚拟列表不建可见范围，一行都不渲染。
+    // 给它一个可视高度，行才渲染出来、能点选。
+    const clientSize = (prop: 'clientHeight' | 'clientWidth', px: number): void => {
+      vi.spyOn(Element.prototype, prop, 'get').mockImplementation(function (this: Element) {
+        return this.classList.contains('aic-dir-scroll') ? px : 0;
+      });
+    };
+    clientSize('clientHeight', 600);
+    clientSize('clientWidth', 800);
+  });
+
+  it('「比较内容」默认不含被显示过滤器隐藏的文件', async () => {
+    const dialog = await openPickDialog([
+      pair('root', 'dir'),
+      pair('root/a.txt', 'file'),
+      pair('root/h.txt', 'file', { hidden: true }),
+    ]);
+    fireEvent.click(within(dialog).getByText(S.folder.contentPickStart));
+    await waitFor(() => expect(engine.compareDirContent).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(engine.compareDirContent).mock.calls[0][0].ids).toEqual(['root/a.txt']);
+  });
+
+  it('对话框里勾了「在操作中包含隐藏的项目」→ 复选框勾上，隐藏文件真的参与比较', async () => {
+    const dialog = await openPickDialog([
+      pair('root', 'dir'),
+      pair('root/a.txt', 'file'),
+      pair('root/h.txt', 'file', { hidden: true }),
+    ]);
+    // 此前父视图没把开关写回对话框状态：勾了看起来也没勾，「开始」还按打开对话框
+    // 那一刻的旧值（不包含）去比较。
+    fireEvent.click(hiddenBox(dialog));
+    expect(hiddenBox(dialog).checked).toBe(true);
+    fireEvent.click(within(dialog).getByText(S.folder.contentPickStart));
+    await waitFor(() => expect(engine.compareDirContent).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(engine.compareDirContent).mock.calls[0][0].ids).toEqual([
+      'root/a.txt',
+      'root/h.txt',
+    ]);
+  });
+
+  it('扫描还没结束就点「比较内容」→ 提示等待，不开对话框也不调引擎（行表只有已扫到的部分）', async () => {
+    lazyScan();
+    mockContentCompare();
+    upsert([pair('root', 'dir'), pair('root/a.txt', 'file')]);
+    render(<FolderCompareView tab={tab} />);
+    await screen.findByText(/加载比较/);
+    fireEvent.click(rowEl('root'));
+    act(() => activeFolderView()!.compareContent());
+    await waitFor(() => expect(useShell.getState().notice).toBe(S.folder.contentCompareScanning));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(engine.compareDirContent).not.toHaveBeenCalled();
+  });
+
+  it('所选目录下只有被隐藏过滤掉的文件 → 提示「没有可比内容」，不把空列表发给引擎（空 = 比较全部）', async () => {
+    const dialog = await openPickDialog([
+      pair('root', 'dir'),
+      pair('root/h.txt', 'file', { hidden: true }),
+    ]);
+    fireEvent.click(within(dialog).getByText(S.folder.contentPickStart));
+    await waitFor(() =>
+      expect(useShell.getState().notice).toBe(S.folder.contentCompareNoComparable),
+    );
+    expect(engine.compareDirContent).not.toHaveBeenCalled();
+  });
+
+  it('执行操作成功后让系统图标缓存失效（文件已被复制/移动/删除，缩略图会过时）', async () => {
+    upsert([pair('root', 'dir'), pair('root/a.txt', 'file')]);
+    const invalidate = vi.spyOn(systemIcons, 'clearSystemIconCache');
+    const executed = vi.spyOn(engine, 'executeOperations').mockResolvedValue({
+      sessionId: SID,
+      total: 0,
+      succeeded: [],
+      failed: [],
+      skipped: [],
+      dryRun: false,
+      cancelled: false,
+    } as never);
+    render(<FolderCompareView tab={tab} />);
+    await screen.findByText(/加载比较/);
+    // 挂载时失效过一次（视图不在前台期间文件可能被别处改过）
+    invalidate.mockClear();
+    // gutter 的「复制到右侧」箭头 → 确认框 → 执行
+    const arrow = document.querySelector(
+      `.aic-dir-gutter-scroll button[title="${S.folder.ctxCopyToRight}"]`,
+    )!;
+    expect(arrow).toBeTruthy();
+    fireEvent.click(arrow);
+    fireEvent.click(await screen.findByText(S.folder.confirmExecute));
+    await waitFor(() => expect(executed).toHaveBeenCalledTimes(1));
+    expect(invalidate).toHaveBeenCalled();
+  });
+});
+
+it('扫描被「停止」取消 → 日志记「已取消比较」而不是「成功比较」，状态栏显示「扫描已取消」', async () => {
+  const scan = lazyScan();
+  render(<FolderCompareView tab={tab} />);
+  await screen.findByText(/加载比较/);
+  act(() => scan.emit('cancelled'));
+  await waitFor(() => expect(screen.getByText(S.folder.logCompareCancelled(1))).toBeTruthy());
+  expect(screen.queryByText(/成功比较/)).toBeNull();
+  expect(screen.getByText(S.folder.scanCancelled)).toBeTruthy();
+});
+
+it('切回标签重挂视图（会话已在）→ 不再记一条「成功比较 … 在 0.00 秒内完成」', async () => {
+  upsert([pair('root', 'dir')]);
+  const first = render(<FolderCompareView tab={tab} />);
+  await waitFor(() => expect(screen.getAllByText(/成功比较/)).toHaveLength(1));
+  first.unmount();
+  render(<FolderCompareView tab={tab} />);
+  await screen.findByText(/加载比较/);
+  expect(screen.queryByText(/成功比较/)).toBeNull();
+});
+
+it('「停止」只在扫描进行中可点（BC：没有比较在跑时置灰）', async () => {
+  const scan = lazyScan();
+  const stop = (): HTMLButtonElement =>
+    screen.getByRole('button', { name: S.folder.tb.stop }) as HTMLButtonElement;
+  render(<FolderCompareView tab={tab} />);
+  // 会话还没就绪 → 置灰
+  expect(stop().disabled).toBe(true);
+  // 扫描进行中 → 可点
+  await waitFor(() => expect(stop().disabled).toBe(false));
+  act(() => scan.emit('completed'));
+  // 扫描结束 → 置灰
+  await waitFor(() => expect(stop().disabled).toBe(true));
 });

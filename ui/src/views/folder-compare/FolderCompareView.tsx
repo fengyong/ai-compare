@@ -102,6 +102,7 @@ import {
 } from './ContentComparePickDialog';
 import { PathCombo, SwapSidesButton } from './BasePathBar';
 import { DirCaret, SystemRowIcon } from './rowIcons';
+import { clearSystemIconCache } from './systemIcon';
 import { renamesToOps } from './renameTemplate';
 import { copyText } from './clipboard';
 import { F } from './localStrings';
@@ -312,8 +313,15 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
   ]);
 
   // ---- 会话建立（ensureOpened 幂等：StrictMode 双调用安全；P6 惰性会话） ----
+  // 本次挂载是否真的发起了 dir/open。切回标签时视图重挂但会话还在（false）：
+  // 那次挂载并没有发起比较，不该再记一条「成功比较 … 在 0.00 秒内完成」。
+  const openedHereRef = useRef(false);
   useEffect(() => {
     let disposed = false;
+    // 视图不在前台时，别的标签或外部程序可能已经改过文件（复制/替换/改名）：
+    // 图标缓存整体失效，按当前磁盘状态重取（壳侧缓存带指纹，没变的文件不会重算）。
+    clearSystemIconCache();
+    if (!cache.isOpened()) openedHereRef.current = true;
     // R3-16：判据来自生效设置（含内容比较方法），不再硬编码默认值
     const criteria = effectiveDirCriteria(tab.sessionLink?.sessionId);
     const rules = effectiveDirRules(tab.sessionLink?.sessionId);
@@ -357,8 +365,9 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     };
   }, [cache, folder.left, folder.right, tab.sessionLink?.sessionId, pushLog]);
 
-  // 扫描完成 → 记一条 BC 式汇总（「成功比较 N 个项目。在 X 秒内完成。」）
+  // 扫描结束 → 记一条 BC 式汇总（「成功比较 N 个项目。在 X 秒内完成。」）
   const scanState = ready ? cache.getStats().scanState : 'running';
+  const scanCancelled = ready && cache.getStats().scanCancelled;
   useEffect(() => {
     if (!ready) return;
     if (scanState === 'running') {
@@ -367,10 +376,17 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     }
     if (loggedDoneRef.current) return;
     loggedDoneRef.current = true;
+    // 会话不是本次挂载发起的（切回标签）：这次没有比较发生，不记汇总
+    if (!openedHereRef.current) return;
     const total = cache.getStats().total;
     const secs = Math.max(0, (Date.now() - scanStartedRef.current) / 1000);
-    pushLog(S.folder.logCompareDone(total, secs));
-  }, [scanState, ready, cache, version, pushLog]);
+    // 被「停止」取消的扫描不是成功比较
+    pushLog(
+      scanCancelled
+        ? S.folder.logCompareCancelled(total)
+        : S.folder.logCompareDone(total, secs),
+    );
+  }, [scanState, scanCancelled, ready, cache, version, pushLog]);
 
   // ---- 可见行（树形 DFS 序 / 平铺名称序；表头排序 + 仅显示标记过滤；版本号触发重算） ----
   const allRows = cache.getRows();
@@ -563,6 +579,8 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     setShowDetail(false);
     try {
       const result: DirExecuteResult = await executeOperations({ sessionId: cache.sessionId, ops });
+      // 文件已经被复制/移动/删除：图标与缩略图缓存全部过期
+      clearSystemIconCache();
       setExecReport({
         ok: result.succeeded.length,
         failed: result.failed.length,
@@ -754,10 +772,16 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
   // BC 是**两步**：先弹「选择内容」前置对话框（两侧摘要 + 三选一 + 开始），
   // 点「开始」才真正比较。此处保留该前置步骤，并允许用户在开始前改方法。
   const [pickState, setPickState] = useState<ContentComparePickState | null>(null);
+  // 「在操作中包含隐藏的项目」：记住上次的选法，下次开对话框沿用
   const [includeHidden, setIncludeHidden] = useState(false);
 
   /** 打开前置对话框（不直接比较） */
   const openContentComparePick = (): void => {
+    // 后台扫描没结束时行表只有已扫到的部分：这时比较内容会静默漏掉还没进来的文件。
+    if (cache.getStats().scanState === 'running') {
+      setNotice(S.folder.contentCompareScanning);
+      return;
+    }
     const { rows, ids } = targetRows();
     const picked = rows.filter((r) => ids.has(r.id));
     const hasPickable = picked.some(
@@ -788,21 +812,38 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
           ? S.folder.contentPickScopeSelected(ids.size)
           : S.folder.contentPickScopeAll,
       includeHidden,
-      onIncludeHiddenChange: setIncludeHidden,
-      onStart: (m) => {
-        void runContentCompare(m);
+      onIncludeHiddenChange: (v) => {
+        setIncludeHidden(v);
+        // 对话框的显示值与「开始」时读到的值都来自 pickState：必须同步更新它
+        setPickState((prev) => (prev ? { ...prev, includeHidden: v } : prev));
+      },
+      // 方法与隐藏项开关都由对话框按**它当前的值**传进来。
+      // 不能在这里读闭包里的 includeHidden：那是打开对话框那一刻的旧值，
+      // 用户在对话框里勾选后并不生效。
+      onStart: (m, withHidden) => {
+        void runContentCompare(m, withHidden);
       },
       onCancel: () => setPickState(null),
     });
   };
 
-  const runContentCompare = async (methodOverride?: ContentCompareMethod): Promise<void> => {
+  const runContentCompare = async (
+    methodOverride?: ContentCompareMethod,
+    includeHiddenOverride?: boolean,
+  ): Promise<void> => {
     const { rows, ids } = targetRows();
     // 客户端展开目录 → 才能按「在操作中包含隐藏的项目」过滤隐藏行
     const targets = compareTargetIdsWithOptions(rows, ids, {
       expandDirs: true,
-      includeHidden,
+      includeHidden: includeHiddenOverride ?? includeHidden,
     });
+    // 明确选了东西却没有一个可比目标（如选中目录下的文件全被过滤隐藏）：
+    // 空列表在引擎里是「比较全部已配对文件」，发出去就把范围放大了。
+    if (ids.size > 0 && targets.length === 0) {
+      setPickState(null);
+      setNotice(S.folder.contentCompareNoComparable);
+      return;
+    }
     const method = methodOverride ?? effectiveDirCriteria(tab.sessionLink?.sessionId).contentMethod;
     const scopeLabel =
       targets.length > 0 ? F.contentCompareScopeSelected(targets.length) : F.contentCompareScopeAll;
@@ -1198,6 +1239,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
       {/* BC 式工具栏（图标 + 图下文字，右侧过滤区） */}
       <FolderToolbar
         ready={ready}
+        scanning={scanState === 'running'}
         displayPreset={displayPreset}
         flat={flat}
         suppress={suppress}

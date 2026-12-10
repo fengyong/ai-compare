@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { useState } from 'react';
+import type { ContentCompareMethod } from '../../protocol/types';
 import { S } from '../../strings';
 import {
   ContentComparePickDialog,
@@ -46,7 +48,7 @@ it('BC 版式：标题 + 两侧摘要 + 三个方法单选 + 隐藏项勾选 + �
   expect(screen.getByText(S.folder.contentPickStart)).toBeTruthy();
 });
 
-it('选方法 → 回调 onMethodChange；点开始 → 回调 onStart(当前方法)', () => {
+it('选方法 → 回调 onMethodChange；点开始 → 回调 onStart(当前方法, 隐藏项开关)', () => {
   const state = baseState();
   render(<ContentComparePickDialog state={state} />);
 
@@ -55,7 +57,7 @@ it('选方法 → 回调 onMethodChange；点开始 → 回调 onStart(当前方
   expect(state.onMethodChange).toHaveBeenCalledWith('rulesBased');
 
   fireEvent.click(screen.getByText(S.folder.contentPickStart));
-  expect(state.onStart).toHaveBeenCalledWith('crc');
+  expect(state.onStart).toHaveBeenCalledWith('crc', false);
 });
 
 it('勾选「在操作中包含隐藏的项目」→ onIncludeHiddenChange(true)', () => {
@@ -64,4 +66,41 @@ it('勾选「在操作中包含隐藏的项目」→ onIncludeHiddenChange(true)
   const cb = screen.getByText(S.folder.contentPickIncludeHidden).closest('label')!;
   fireEvent.click(cb.querySelector('input')!);
   expect(state.onIncludeHiddenChange).toHaveBeenCalledWith(true);
+});
+
+/** 受控宿主：像父视图那样把回调写回 state（对话框自己不存开关值） */
+function Host({ onStart }: { onStart: ContentComparePickState['onStart'] }) {
+  const [method, setMethod] = useState<ContentCompareMethod>('crc');
+  const [includeHidden, setIncludeHidden] = useState(false);
+  return (
+    <ContentComparePickDialog
+      state={{
+        method,
+        onMethodChange: setMethod,
+        left: { files: 1, folders: 0, size: '1 B' },
+        right: { files: 1, folders: 0, size: '1 B' },
+        scopeLabel: '已选择 1 项',
+        includeHidden,
+        onIncludeHiddenChange: setIncludeHidden,
+        onStart,
+        onCancel: () => {},
+      }}
+    />
+  );
+}
+
+it('勾选后复选框真的变成选中，点「开始」带上对话框**当前**的隐藏项开关', () => {
+  const onStart = vi.fn();
+  render(<Host onStart={onStart} />);
+  const box = screen.getByText(S.folder.contentPickIncludeHidden)
+    .closest('label')!
+    .querySelector('input')!;
+
+  // 回调写回 state 后复选框跟着勾上（否则勾了看起来也没勾）
+  fireEvent.click(box);
+  expect(box.checked).toBe(true);
+
+  // 开关值由对话框传出去：父级若在自己打开对话框那一刻的闭包里读，拿到的是旧值 false
+  fireEvent.click(screen.getByText(S.folder.contentPickStart));
+  expect(onStart).toHaveBeenCalledWith('crc', true);
 });

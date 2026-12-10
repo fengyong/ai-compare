@@ -25,6 +25,8 @@ import type { PaneSelections, PaneSide } from './dirPanes';
 export interface DirStatsSnapshot {
   stats: DirStats;
   scanState: ScanState;
+  /** 最近一次后台扫描是被「停止」取消的（completed 只是「不再推进」，不等于成功） */
+  scanCancelled: boolean;
   progress: ScanProgress | null;
   total: number;
   /** 扫描失败的路径（R3-09：读不到 ≠ 相同，必须让用户看见） */
@@ -74,6 +76,7 @@ export class DirRowCache {
   private stats: DirStats = zeroStats();
   private readonly scanErrors = new Map<string, string>();
   private scanState: ScanState = 'running';
+  private scanCancelled = false;
   private progress: ScanProgress | null = null;
   private version = 0;
   private readonly listeners = new Set<() => void>();
@@ -104,6 +107,7 @@ export class DirRowCache {
     return {
       stats: this.stats,
       scanState: this.scanState,
+      scanCancelled: this.scanCancelled,
       progress: this.progress,
       total: this.rows.length,
       scanErrors: [...this.scanErrors].map(([path, message]) => ({ path, message })),
@@ -160,6 +164,7 @@ export class DirRowCache {
   /** dir/open 应答到达：行数终值与扫描态（delta 批次推完后 rev 与之对齐） */
   applyOpenResult(rowCount: number, scanState: ScanState): void {
     this.scanState = scanState;
+    this.scanCancelled = false;
     if (rowCount > this.rows.length) this.bump();
   }
 
@@ -175,6 +180,8 @@ export class DirRowCache {
     // （终态：不再有后台推进），否则状态栏会永远停在「扫描中」。
     const next: ScanState = p.phase === 'running' ? 'running' : 'completed';
     this.scanState = next;
+    // 被取消的扫描不是「成功比较」：单独记下，状态栏与操作日志据此区分
+    this.scanCancelled = p.phase === 'cancelled';
     this.progress = { scanned: p.scanned, total: p.totalEstimate };
     this.bump();
   }
@@ -224,6 +231,11 @@ export class DirRowCache {
         throw err;
       });
     return this.openPromise;
+  }
+
+  /** 会话是否已发起过 dir/open（视图重挂时据此区分「新开」与「接回已有会话」） */
+  isOpened(): boolean {
+    return this.openPromise != null;
   }
 
   private reindex(from: number): void {

@@ -70,6 +70,36 @@ describe('DirRowCache', () => {
     expect(c.getStats().scanState).toBe('completed');
   });
 
+  it('applyProgress：cancelled 单独记下（completed 只是「不再推进」，不等于成功比较）', () => {
+    const c = new DirRowCache('s1');
+    c.applyOpenResult(1, 'running');
+    expect(c.getStats().scanCancelled).toBe(false);
+    c.applyProgress(progress('cancelled', 3, 10));
+    expect(c.getStats().scanState).toBe('completed');
+    expect(c.getStats().scanCancelled).toBe(true);
+    // 取消后重新扫描 → 又是进行中，不再是「已取消」；扫完也不是
+    c.applyProgress(progress('running', 1, 10));
+    expect(c.getStats().scanCancelled).toBe(false);
+    c.applyProgress(progress('completed', 10, 10));
+    expect(c.getStats().scanCancelled).toBe(false);
+  });
+
+  it('isOpened：发起过 dir/open 才为 true（视图重挂据此区分「新开」与「接回已有会话」）', async () => {
+    const c = new DirRowCache('s1');
+    expect(c.isOpened()).toBe(false);
+    const open = vi.fn().mockResolvedValue({ rowCount: 0, scanState: 'completed' as const });
+    void c.ensureOpened(open);
+    expect(c.isOpened()).toBe(true);
+    await c.ensureOpened(open);
+    expect(c.isOpened()).toBe(true);
+    // 打开失败后句柄清空（允许重试）→ 不算「已开过」
+    const failing = new DirRowCache('s2');
+    await expect(
+      failing.ensureOpened(vi.fn().mockRejectedValue(new Error('boom'))),
+    ).rejects.toThrow('boom');
+    expect(failing.isOpened()).toBe(false);
+  });
+
   it('按到达顺序追加 delta 行，total 随行数增长', () => {
     const c = new DirRowCache('s1');
     c.applyDelta(delta({ upserts: [row('a'), row('b')] }));

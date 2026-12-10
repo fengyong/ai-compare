@@ -31,6 +31,8 @@ export interface ToolbarMenuItem {
 
 export interface FolderToolbarProps {
   ready: boolean;
+  /** 后台扫描是否还在进行（BC：只有比较进行中「停止」才可点） */
+  scanning: boolean;
   /** 当前显示预设（决定「全部 / 差别 / 相同」三个按钮的选中态） */
   displayPreset: string;
   /** 平铺模式（决定「结构▾」的选中态） */
@@ -262,7 +264,12 @@ export function FolderToolbar(props: FolderToolbarProps) {
         <TbButton icon="file" label={tb.file} hasMenu menu={p.fileMenu} />
         <TbButton icon="refresh" label={tb.refresh} disabled={!p.ready} onClick={p.onRefresh} />
         <TbButton icon="swap" label={tb.swap} disabled={!p.ready} onClick={p.onSwapSides} />
-        <TbButton icon="stop" label={tb.stop} disabled={!p.ready} onClick={p.onStop} />
+        <TbButton
+          icon="stop"
+          label={tb.stop}
+          disabled={!p.ready || !p.scanning}
+          onClick={p.onStop}
+        />
       </div>
 
       <div className="aic-tb-filter">

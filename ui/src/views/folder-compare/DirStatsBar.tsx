@@ -7,7 +7,7 @@ import type { DirStatsSnapshot } from './dirRowCache';
  * 同时充当图例（颜色 = 语义）。计数对齐生成协议 DirStats。
  */
 export function DirStatsBar({ snapshot }: { snapshot: DirStatsSnapshot }) {
-  const { stats, scanState, progress, scanErrors } = snapshot;
+  const { stats, scanState, scanCancelled, progress, scanErrors } = snapshot;
   const percent =
     progress && progress.total
       ? Math.min(100, Math.round((progress.scanned / progress.total) * 100))
@@ -70,7 +70,9 @@ export function DirStatsBar({ snapshot }: { snapshot: DirStatsSnapshot }) {
         </span>
       )}
       {scanState === 'completed' && (
-        <span style={{ color: 'var(--aic-text-dim)' }}>{S.folder.scanDone}</span>
+        <span style={{ color: 'var(--aic-text-dim)' }}>
+          {scanCancelled ? S.folder.scanCancelled : S.folder.scanDone}
+        </span>
       )}
     </>
   );

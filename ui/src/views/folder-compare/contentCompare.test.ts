@@ -159,6 +159,151 @@ describe('compareTargetIdsWithOptions（BC「选择内容」前置步骤的数�
     expect(descendantFileIds(flatRows, 'sub')).toEqual(['x.txt']);
   });
 
+  it('同时选中目录和它的子目录：后代文件只出一次（不重复送引擎）', () => {
+    const rows = [
+      row('a', { kind: 'dir', hasChildren: true }),
+      row('a/x.txt'),
+      row('a/sub', { kind: 'dir', hasChildren: true }),
+      row('a/sub/y.txt'),
+      row('b.txt'),
+    ];
+    expect(
+      compareTargetIdsWithOptions(rows, new Set(['a', 'a/sub']), { expandDirs: true }),
+    ).toEqual(['a/x.txt', 'a/sub/y.txt']);
+    // 选中的文件本身与「作为选中目录的后代」命中两次也只出一次
+    expect(
+      compareTargetIdsWithOptions(rows, new Set(['a', 'a/x.txt']), { expandDirs: true }),
+    ).toEqual(['a/x.txt', 'a/sub/y.txt']);
+  });
+
+  it('被显示过滤器隐藏的选中目录：不勾「包含隐藏的项目」时它（连同后代）都不参与', () => {
+    const rows = [row('h', { kind: 'dir', hidden: true }), row('h/x.txt')];
+    expect(compareTargetIdsWithOptions(rows, new Set(['h']), { expandDirs: true })).toEqual([]);
+    expect(
+      compareTargetIdsWithOptions(rows, new Set(['h']), { expandDirs: true, includeHidden: true }),
+    ).toEqual(['h/x.txt']);
+  });
+
+  it('真实相对路径下嵌套选中同样只出一次；异名手动对齐按右侧路径也认得出后代', () => {
+    const real = (id: string, lp: string | undefined, rp: string | undefined, over: Partial<DirRow> = {}): DirRow => ({
+      ...row(id, over),
+      leftPath: lp,
+      rightPath: rp,
+    });
+    const rows = [
+      real('sub', 'src/sub', 'dst/renamed-sub', { kind: 'dir' }),
+      real('sub-inner', 'src/sub/inner', 'dst/renamed-sub/inner', { kind: 'dir' }),
+      real('f1', 'src/sub/f1.txt', 'dst/renamed-sub/f1.txt'),
+      // 左侧路径在别处、只有右侧在选中目录之下（手动对齐）→ 也是后代
+      real('f2', 'other/f2.txt', 'dst/renamed-sub/f2.txt'),
+      real('f3', 'src/sub/inner/f3.txt', 'dst/renamed-sub/inner/f3.txt'),
+      real('g', 'src/other/g.txt', 'dst/other/g.txt'),
+    ];
+    expect(
+      compareTargetIdsWithOptions(rows, new Set(['sub', 'sub-inner']), { expandDirs: true }),
+    ).toEqual(['f1', 'f2', 'f3']);
+  });
+
+  it('目录路径带尾斜杠时也认得出后代（与 startsWith(dir + "/") 同口径）', () => {
+    const rows = [
+      row('d', { kind: 'dir', leftPath: 'a/', rightPath: 'b/' }),
+      row('x', { leftPath: 'a/x.txt', rightPath: 'b/x.txt' }),
+    ];
+    expect(compareTargetIdsWithOptions(rows, new Set(['d']), { expandDirs: true })).toEqual(['x']);
+  });
+
+  it('后代判定与「逐个目录扫全表」的口径一致（含没有真实路径的行 / 随机选择集）', () => {
+    // 对照实现：重构前的做法 —— 每个选中的目录各自到全表里找后代
+    const refIsDescendant = (dir: DirRow, cand: DirRow): boolean => {
+      const dirPath = dir.leftPath ?? dir.rightPath;
+      const candPath = cand.leftPath ?? cand.rightPath;
+      if (dirPath && candPath && dirPath !== candPath) {
+        const under = (d: string | undefined, c: string | undefined): boolean =>
+          !!d && !!c && c.startsWith(d.endsWith('/') ? d : `${d}/`);
+        return under(dir.leftPath, cand.leftPath) || under(dir.rightPath, cand.rightPath);
+      }
+      const prefix = dir.id.endsWith('/') ? dir.id : `${dir.id}/`;
+      return cand.id.startsWith(prefix);
+    };
+    const refTargets = (rows: DirRow[], selected: ReadonlySet<string>, includeHidden: boolean): string[] => {
+      const out: string[] = [];
+      for (const r of rows) {
+        if (!selected.has(r.id)) continue;
+        if (!includeHidden && r.hidden) continue;
+        if (r.kind === 'dir') {
+          if (r.left == null || r.right == null) continue;
+          for (const c of rows) {
+            if (c.kind !== 'file' || !isContentComparable(c)) continue;
+            if (c.id === r.id || !refIsDescendant(r, c)) continue;
+            if (!includeHidden && c.hidden) continue;
+            out.push(c.id);
+          }
+          continue;
+        }
+        if (isContentComparable(r)) out.push(r.id);
+      }
+      return out;
+    };
+    const refScope = (rows: DirRow[], selected: ReadonlySet<string>): DirRow[] =>
+      rows.filter(
+        (c) =>
+          selected.has(c.id) ||
+          rows.some((d) => d.kind === 'dir' && selected.has(d.id) && refIsDescendant(d, c)),
+      );
+
+    // 确定性伪随机：三层树，混入隐藏项、单侧行、异名对齐、没有真实路径的行
+    let seed = 20261210;
+    const rnd = (): number => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const rows: DirRow[] = [];
+    const dirs: string[] = ['', 'd1', 'd2', 'd1/e1', 'd1/e2', 'd2/e1'];
+    for (const d of dirs.slice(1)) {
+      rows.push(row(d, { kind: 'dir', hidden: rnd() < 0.2 }));
+    }
+    for (let i = 0; i < 70; i++) {
+      const parent = dirs[Math.floor(rnd() * dirs.length)];
+      const rel = parent ? `${parent}/f${i}.txt` : `f${i}.txt`;
+      const over: Partial<DirRow> = {
+        hidden: rnd() < 0.25,
+        leftPath: rel,
+        rightPath: rnd() < 0.3 ? rel.replace('d1', 'r1') : rel,
+      };
+      if (rnd() < 0.1) over.right = undefined; // 单侧文件
+      if (rnd() < 0.15) {
+        over.leftPath = undefined; // 老数据/夹具：没有真实路径
+        over.rightPath = undefined;
+      }
+      rows.push(row(rel, over));
+    }
+    for (let round = 0; round < 300; round++) {
+      const selected = new Set(rows.filter(() => rnd() < 0.35).map((r) => r.id));
+      const includeHidden = rnd() < 0.5;
+      const actual = compareTargetIdsWithOptions(rows, selected, {
+        expandDirs: true,
+        includeHidden,
+      });
+      // 每个 id 只出一次
+      expect(new Set(actual).size).toBe(actual.length);
+      // 与对照实现是同一批目标（顺序按行序，与对照的「按目录分组」不同，只比集合）
+      expect([...actual].sort()).toEqual([...new Set(refTargets(rows, selected, includeHidden))].sort());
+      const summary = compareSideSummary(rows, selected);
+      const scope = refScope(rows, selected);
+      const count = (side: 'left' | 'right'): { files: number; folders: number; bytes: number } => {
+        const acc = { files: 0, folders: 0, bytes: 0 };
+        for (const r of scope) {
+          if (r[side] == null) continue;
+          if (r.kind === 'dir') acc.folders += 1;
+          else {
+            acc.files += 1;
+            acc.bytes += r[side]!.size ?? 0;
+          }
+        }
+        return acc;
+      };
+      expect(summary.left).toEqual(count('left'));
+      expect(summary.right).toEqual(count('right'));
+    }
+  });
+
   it('平铺模式下没有目录行 → 目录展开分支不触发（不会误比较）', () => {
     const flatRows = [row('a.txt', { id: 'a.txt' }), row('b.txt', { id: 'b.txt#1' })];
     expect(descendantFileIds(flatRows, 'a.txt')).toEqual([]);

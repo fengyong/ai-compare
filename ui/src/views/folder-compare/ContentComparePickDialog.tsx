@@ -37,7 +37,11 @@ export interface ContentComparePickState {
   /** 「在操作中包含隐藏的项目」 */
   includeHidden: boolean;
   onIncludeHiddenChange(v: boolean): void;
-  onStart(method: ContentCompareMethod): void;
+  /**
+   * 「开始」。隐藏项开关由对话框按**它当前的值**传出来——调用方若在自己
+   * 的闭包里读，拿到的是打开对话框那一刻的旧值，用户刚勾的并不生效。
+   */
+  onStart(method: ContentCompareMethod, includeHidden: boolean): void;
   onCancel(): void;
 }
 
@@ -116,7 +120,10 @@ export function ContentComparePickDialog({ state }: { state: ContentComparePickS
         </label>
         <div className="aic-dialog-actions">
           <button onClick={state.onCancel}>{S.folder.contentPickCancel}</button>
-          <button className="primary" onClick={() => state.onStart(state.method)}>
+          <button
+            className="primary"
+            onClick={() => state.onStart(state.method, state.includeHidden)}
+          >
             {S.folder.contentPickStart}
           </button>
         </div>
