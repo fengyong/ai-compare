@@ -642,14 +642,8 @@ fn golden_crosscheck_report() {
                 "gitMerge": git_merge_v,
             }));
     }
-    let pretty = serde_json::to_string_pretty(&snapshot).unwrap();
-    let path = harness::test_data_dir()
-        .join("merge3_matrix")
-        .join("crosscheck_report.golden.json");
-    harness::assert_matches_snapshot("crosscheck_report", &path, &pretty)
-        .expect("对拍报告快照一致");
-
-    // 行为断言：报告内不得存在未归类的 diff（歧义/EOF 语料已单独归类）
+    // 行为断言：报告内不得存在未归类的 diff（歧义/EOF 语料已单独归类）。
+    // 先于快照比对执行：下方会把平台相关的工具结论归一化掉。
     for row in snapshot["rows"].as_array().unwrap() {
         for key in ["gnuDiff3", "gitDiff3", "gitMerge"] {
             assert_ne!(
@@ -659,6 +653,27 @@ fn golden_crosscheck_report() {
             );
         }
     }
+
+    // 工具对拍结论依赖系统上的 diff3/git（macOS 的 BSD diff3 与 Linux 的
+    // GNU diff3 -m 结论不同），不是可跨平台固化的内容：快照里归一化成
+    // 占位符，保证 mac 固化的 golden 在 Linux 上也可比；真实结论已由上方
+    // 行为断言约束（不得存在未归类差异）。
+    for row in snapshot["rows"].as_array_mut().unwrap() {
+        for key in ["gnuDiff3", "gitDiff3", "gitMerge"] {
+            row[key] = serde_json::json!("tool-dependent");
+        }
+    }
+    snapshot["tools"] = serde_json::json!({
+        "gnuDiff3": "tool-dependent",
+        "gitMergeFile": "tool-dependent",
+    });
+
+    let pretty = serde_json::to_string_pretty(&snapshot).unwrap();
+    let path = harness::test_data_dir()
+        .join("merge3_matrix")
+        .join("crosscheck_report.golden.json");
+    harness::assert_matches_snapshot("crosscheck_report", &path, &pretty)
+        .expect("对拍报告快照一致");
 }
 
 fn which_diff3() -> &'static str {
