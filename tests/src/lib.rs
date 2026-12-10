@@ -38,47 +38,55 @@ pub fn engine_bin() -> PathBuf {
 /// （p9_e2e / protocol_conformance）实际执行的是**上一次的旧二进制** ——
 /// 回归测试因此形同虚设（本次深度 review 的变异验证即踩中此坑：禁用修复后
 /// 用例仍全绿）。这里按 mtime 比对，必要时现场重建一次。
+///
+/// bin **缺失**同样现场重建（cargo 1.100 实测：`cargo test --workspace` 只
+/// 编译测试目标，不把非测试直接依赖的 bin 链接到 target/<profile>/ ——干净
+/// 环境上此前会直接 panic「二进制不存在」，CI 首跑即红）。
 static ENGINE_FRESH: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 pub fn ensure_engine_fresh() {
     ENGINE_FRESH.get_or_init(|| {
         let bin = engine_bin();
-        let Ok(bin_meta) = bin.metadata() else { return };
-        let Ok(bin_time) = bin_meta.modified() else {
-            return;
-        };
-        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let root = manifest.parent().expect("workspace root");
-        let mut newest = bin_time;
-        for crate_dir in ["ai-engine", "ai-protocol", "ai-core", "ai-vfs", "ai-dir"] {
-            let src = root.join("engine").join(crate_dir).join("src");
-            collect_newest(&src, &mut newest);
-        }
-        for f in ["Cargo.toml", "Cargo.lock"] {
-            if let Ok(md) = root.join(f).metadata() {
-                if let Ok(t) = md.modified() {
-                    if t > newest {
-                        newest = t;
+        let bin_time = bin.metadata().ok().and_then(|md| md.modified().ok());
+        if let Some(bin_time) = bin_time {
+            let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let root = manifest.parent().expect("workspace root");
+            let mut newest = bin_time;
+            for crate_dir in ["ai-engine", "ai-protocol", "ai-core", "ai-vfs", "ai-dir"] {
+                let src = root.join("engine").join(crate_dir).join("src");
+                collect_newest(&src, &mut newest);
+            }
+            for f in ["Cargo.toml", "Cargo.lock"] {
+                if let Ok(md) = root.join(f).metadata() {
+                    if let Ok(t) = md.modified() {
+                        if t > newest {
+                            newest = t;
+                        }
                     }
                 }
             }
-        }
-        if newest > bin_time {
+            if newest <= bin_time {
+                return; // 二进制在且不早于源码：无需重建
+            }
             eprintln!(
                 "[harness] 引擎二进制早于源码（{} < {:?}），现场重建…",
                 bin.display(),
                 newest
             );
-            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-            let status = Command::new(&cargo)
-                .args(["build", "-p", "ai-engine", "--bin", "ai-engine", "--quiet"])
-                .current_dir(root)
-                .status();
-            match status {
-                Ok(s) if s.success() => {}
-                Ok(s) => panic!("重建 ai-engine 失败（exit {s}）"),
-                Err(e) => panic!("重建 ai-engine 失败: {e}"),
-            }
+        } else {
+            eprintln!("[harness] 引擎二进制不存在（{}），现场重建…", bin.display());
+        }
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest.parent().expect("workspace root");
+        let status = Command::new(&cargo)
+            .args(["build", "-p", "ai-engine", "--bin", "ai-engine", "--quiet"])
+            .current_dir(root)
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => panic!("重建 ai-engine 失败（exit {s}）"),
+            Err(e) => panic!("重建 ai-engine 失败: {e}"),
         }
     });
 }
@@ -105,6 +113,11 @@ fn collect_newest(dir: &Path, newest: &mut std::time::SystemTime) {
 ///
 /// 为什么需要：`cargo test -p ai-compare-tests --test cli_matrix` 不会重建
 /// `aic`/`aicc` 的 bin，单跑该目标时退出码用例执行的是旧二进制 → 假绿。
+///
+/// bin **缺失**同样现场重建：cargo 1.100 的 `cargo test --workspace` 只编译
+/// 各包的测试目标，不把 aic/aicc 的常规 bin 链接到 target/<profile>/
+/// （此前注释假设「--workspace 会构建全部 bin」是错的——干净 CI 上 17 个
+/// 退出码用例集体 panic「二进制不存在」正是这个原因）。
 static CLI_FRESH: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 pub fn ensure_cli_fresh() {
@@ -113,18 +126,21 @@ pub fn ensure_cli_fresh() {
         let root = manifest.parent().expect("workspace root");
         let mut newest = std::time::SystemTime::UNIX_EPOCH;
         let mut bin_time = None;
+        let mut missing = false;
         for name in ["aic", "aicc"] {
             let bin = cli_bin_unchecked(name);
-            if let Ok(md) = bin.metadata() {
-                if let Ok(t) = md.modified() {
-                    bin_time = Some(match bin_time {
-                        Some(prev) if prev < t => prev,
-                        _ => t,
-                    });
+            match bin.metadata() {
+                Ok(md) => {
+                    if let Ok(t) = md.modified() {
+                        bin_time = Some(match bin_time {
+                            Some(prev) if prev < t => prev,
+                            _ => t,
+                        });
+                    }
                 }
+                Err(_) => missing = true,
             }
         }
-        let Some(bin_time) = bin_time else { return };
         collect_newest(&root.join("cli").join("aic").join("src"), &mut newest);
         for crate_dir in ["ai-protocol", "ai-core", "ai-vfs", "ai-dir"] {
             collect_newest(
@@ -141,26 +157,32 @@ pub fn ensure_cli_fresh() {
                 }
             }
         }
-        if newest > bin_time {
+        let stale = bin_time.is_none_or(|t| newest > t);
+        if !missing && !stale {
+            return;
+        }
+        if missing {
+            eprintln!("[harness] CLI 二进制不存在，现场重建 aic/aicc…");
+        } else {
             eprintln!("[harness] CLI 二进制早于源码，现场重建 aic/aicc…");
-            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-            let status = Command::new(&cargo)
-                .args(["build", "-p", "aic", "--quiet"])
-                .current_dir(root)
-                .status();
-            match status {
-                Ok(s) if s.success() => {}
-                Ok(s) => panic!("重建 aic 失败（exit {s}）"),
-                Err(e) => panic!("重建 aic 失败: {e}"),
-            }
+        }
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let status = Command::new(&cargo)
+            .args(["build", "-p", "aic", "--quiet"])
+            .current_dir(root)
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => panic!("重建 aic 失败（exit {s}）"),
+            Err(e) => panic!("重建 aic 失败: {e}"),
         }
     });
 }
 
 /// CLI 二进制路径（aic / aicc；workspace 内同 profile 目录）
 ///
-/// 注意：`cargo test --workspace` 会先构建全部 workspace 目标（含 aic/aicc bin）
-/// 再运行测试，因此断言仅在漏构建时触发并给出指引。
+/// 存在性由 [`ensure_cli_fresh` 保证]：缺失/过时都会现场重建，正常情况下
+/// 此断言仅在重建失败时触发并给出指引。
 pub fn cli_bin(name: &str) -> PathBuf {
     ensure_cli_fresh();
     let p = cli_bin_unchecked(name);
