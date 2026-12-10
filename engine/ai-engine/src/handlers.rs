@@ -4100,6 +4100,58 @@ mod p2_tests {
     // R3-16：dir/compareContent（FR-DIR-012 三方式 + 五态结果）
     // ------------------------------------------------------------------
 
+    /// 把 dir/open 的应答/首批通知送进通道并启动惰性后台泵。与 server.rs 的
+    /// 处理一致：首批 delta 入队后再启动后台 pump——不启动 pump → 后台扫描
+    /// 不跑 → 后代永远不进 arena（惰性会话的「全递归」也就无从验证）。
+    async fn send_dir_open_and_start_pump(
+        handled: Handled,
+        tx: &crate::outbound::OutboundTx,
+        id: &str,
+    ) {
+        match handled {
+            Handled::WithDeferredPump { handled, pump } => {
+                if let Handled::WithNotifications {
+                    response,
+                    notifications,
+                } = *handled
+                {
+                    let _ = tx
+                        .send(Outbound::Response(ai_protocol::RpcResponse::success(
+                            ai_protocol::RequestId::String(id.to_string()),
+                            response,
+                        )))
+                        .await;
+                    for n in notifications {
+                        let _ = tx.send(Outbound::Notification(n)).await;
+                    }
+                }
+                pump.start();
+            }
+            Handled::WithNotifications {
+                response,
+                notifications,
+            } => {
+                let _ = tx
+                    .send(Outbound::Response(ai_protocol::RpcResponse::success(
+                        ai_protocol::RequestId::String(id.to_string()),
+                        response,
+                    )))
+                    .await;
+                for n in notifications {
+                    let _ = tx.send(Outbound::Notification(n)).await;
+                }
+            }
+            Handled::Value(v) => {
+                let _ = tx
+                    .send(Outbound::Response(ai_protocol::RpcResponse::success(
+                        ai_protocol::RequestId::String(id.to_string()),
+                        v,
+                    )))
+                    .await;
+            }
+        }
+    }
+
     async fn open_cc(
         c: &HandlerCtx,
         tx: &crate::outbound::OutboundTx,
@@ -4125,48 +4177,34 @@ mod p2_tests {
         )
         .await
         .unwrap();
-        // 与 server.rs 的处理一致：首批 delta 入队后再启动后台 pump。
-        // 不启动 pump → 后台扫描不跑 → 后代永远不进 arena（惰性会话的
-        // 「全递归」也就无从验证）。
-        match handled {
-            Handled::WithDeferredPump { handled, pump } => {
-                if let Handled::WithNotifications {
-                    response,
-                    notifications,
-                } = *handled
-                {
-                    let _ = tx
-                        .send(Outbound::Response(
-                            ai_protocol::RpcResponse::success(ai_protocol::RequestId::String(id.to_string()), response),
-                        ))
-                        .await;
-                    for n in notifications {
-                        let _ = tx.send(Outbound::Notification(n)).await;
-                    }
-                }
-                pump.start();
-            }
-            Handled::WithNotifications {
-                response,
-                notifications,
-            } => {
-                let _ = tx
-                    .send(Outbound::Response(
-                        ai_protocol::RpcResponse::success(ai_protocol::RequestId::String(id.to_string()), response),
-                    ))
-                    .await;
-                for n in notifications {
-                    let _ = tx.send(Outbound::Notification(n)).await;
-                }
-            }
-            Handled::Value(v) => {
-                let _ = tx
-                    .send(Outbound::Response(
-                        ai_protocol::RpcResponse::success(ai_protocol::RequestId::String(id.to_string()), v),
-                    ))
-                    .await;
-            }
-        }
+        send_dir_open_and_start_pump(handled, tx, id).await;
+    }
+
+    /// 同 `open_cc`，但请求里**完全没有 depth 键**。`dir_open` 判断「未显式给
+    /// depth = 全递归」看的是原始 JSON 有没有 `"depth"` 键——显式 `null` 与
+    /// 键缺失走的是两条不同分支，BC 语义的回归必须打在键缺失这条上。
+    async fn open_cc_depth_absent(
+        c: &HandlerCtx,
+        tx: &crate::outbound::OutboundTx,
+        id: &str,
+        l: &std::path::Path,
+        r: &std::path::Path,
+    ) {
+        let params = json!({
+            "sessionId": id, "left": l.to_string_lossy(), "right": r.to_string_lossy(),
+            "lazyScan": true,
+            "criteria": {"mtimeToleranceSec": 0, "contentCompare": "always"},
+        });
+        let handled = dispatch(
+            "dir/open",
+            Some(params),
+            c,
+            &ai_dir::CancelFlag::new(),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        send_dir_open_and_start_pump(handled, tx, id).await;
     }
 
     /// 等后台扫描完成（dir/progress phase=completed）。
@@ -4190,6 +4228,26 @@ mod p2_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("等待 dir/progress completed 超时");
+    }
+
+    /// 轮询通道直到某条 dir 通知的载荷包含 `needle`（惰性会话的后代经
+    /// dir/delta 补推，用于断言「全递归扫到了深层文件」）。
+    async fn wait_delta_contains(rx: &mut tokio::sync::mpsc::Receiver<Outbound>, needle: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            while let Ok(msg) = rx.try_recv() {
+                if let Outbound::Notification(n) = msg {
+                    if n.method.contains("dir") {
+                        let text = serde_json::to_string(&n.params).unwrap_or_default();
+                        if text.contains(needle) {
+                            return;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("等待含 {needle} 的 dir 通知超时");
     }
 
     async fn compare_cc(
@@ -4457,27 +4515,65 @@ mod p2_tests {
             json!({"depth": null, "lazyScan": true}),
         )
         .await;
-        // 收齐 delta：应能看到 sub/deep/a.txt（不需手动 expand）
-        let mut seen = false;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::time::Instant::now() < deadline && !seen {
-            while let Ok(msg) = rx.try_recv() {
-                if let crate::server::Outbound::Notification(n) = msg {
-                    if n.method.contains("dir") {
-                        let text = serde_json::to_string(&n.params).unwrap_or_default();
-                        if text.contains("sub/deep/a.txt") {
-                            seen = true;
-                        }
-                    }
-                }
-            }
-            if !seen {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-        assert!(
-            seen,
-            "未显式给 depth 时应全递归扫描（delta 含 sub/deep/a.txt）"
+        wait_delta_contains(&mut rx, "sub/deep/a.txt").await;
+    }
+
+    /// depth **键缺失**（不是显式 null）同样全递归：`dir_open` 的判据是原始
+    /// JSON 里有没有 `"depth"` 键——显式 `null` 走的是另一条分支，两个分支
+    /// 都必须打住（此前只有显式 null 的用例，把「键缺失 → 全递归」的逻辑
+    /// 改坏它照样绿）。
+    #[tokio::test]
+    async fn dir_open_depth_key_absent_scans_recursively() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = dir.path().join("L");
+        let r = dir.path().join("R");
+        std::fs::create_dir_all(l.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(r.join("sub/deep")).unwrap();
+        std::fs::write(l.join("sub/deep/a.txt"), b"x").unwrap();
+        std::fs::write(r.join("sub/deep/a.txt"), b"yy").unwrap();
+        let c = ctx();
+        let (tx, mut rx) = chan();
+        open_cc_depth_absent(&c, &tx, "rec-absent", &l, &r).await;
+        wait_delta_contains(&mut rx, "sub/deep/a.txt").await;
+    }
+
+    /// 同时选中目录与其子目录（父目录的后代包含子目录的后代）→ 同一文件只
+    /// 比较一次、结果不重复（此前同一文件从多个入口进栈，结果出现两条）。
+    #[tokio::test]
+    async fn compare_content_dedupes_dir_and_descendant_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = dir.path().join("L");
+        let r = dir.path().join("R");
+        std::fs::create_dir_all(l.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(r.join("sub/deep")).unwrap();
+        std::fs::write(l.join("sub/deep/a.txt"), b"x").unwrap();
+        std::fs::write(r.join("sub/deep/a.txt"), b"x").unwrap();
+        std::fs::write(l.join("sub/deep/b.txt"), b"x").unwrap();
+        std::fs::write(r.join("sub/deep/b.txt"), b"yy").unwrap();
+        let c = ctx();
+        let (tx, mut rx) = chan();
+        open_cc(
+            &c,
+            &tx,
+            "cc-dup",
+            &l,
+            &r,
+            json!({"depth": null, "lazyScan": true}),
+        )
+        .await;
+        // 惰性会话：等后代进 arena，再选目录比较
+        wait_scan_completed(&mut rx).await;
+        let v = compare_cc(&c, &tx, "cc-dup", json!({"ids": ["sub", "sub/deep"]})).await;
+        let got: Vec<&str> = v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            vec!["sub/deep/a.txt", "sub/deep/b.txt"],
+            "同一文件只出一次: {v}"
         );
     }
 
@@ -6611,6 +6707,39 @@ mod p10_tests {
         assert_eq!(picture["rightWidth"], 2);
         assert_eq!(picture["rightHeight"], 1);
         assert_eq!(picture["diffPixels"], 2);
+    }
+
+    /// 空侧标记的语义是「那一侧**现在**没有文件」：路径上已有真实文件时按
+    /// 真实内容比较，不得读成空白。孤立项另一侧后来被复制/保存出真实文件
+    /// 之后，调用方沿用旧 emptySide 重开是常见路径（此前只要带标记就读成空）。
+    #[tokio::test]
+    async fn empty_side_with_existing_file_compares_real_content() {
+        let c = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("l.txt");
+        let right = dir.path().join("r.txt");
+        std::fs::write(&left, b"one\ntwo\n").unwrap();
+        std::fs::write(&right, b"x\ny\nz\n").unwrap();
+        let opened = value_of(
+            text_open(
+                Some(json!({
+                    "sessionId": "orphan-adopted",
+                    "left": left.to_string_lossy(),
+                    "right": right.to_string_lossy(),
+                    "emptySide": "right"
+                })),
+                &c,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(opened["leftLineCount"], 2);
+        assert_eq!(
+            opened["rightLineCount"], 3,
+            "右侧文件存在：按真实内容打开，不当空侧: {opened}"
+        );
+        assert_eq!(opened["summary"]["insertedLines"], 3);
+        assert_eq!(opened["summary"]["deletedLines"], 2);
     }
 
     // ---- D2：单文件编辑会话（text/open 省略 right）----
