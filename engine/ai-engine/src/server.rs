@@ -441,7 +441,16 @@ pub async fn run_stdio(opts: ServerOptions) -> std::io::Result<()> {
     // 正常路径：pump 在下一次轮询（≤150ms）内感知取消 → 退出 → 出站通道关闭 →
     // writer 自然结束。这里只作"pump 异常卡死"的有界保险（5s），
     // 不可把它当作正常退出路径（否则"pump 永不退出"的回归会被超时掩盖）。
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), writer).await;
+    //
+    // 兜底一旦触发必须留下日志证据：协议一致性测试据此判定「靠兜底才退出」
+    // 是回归。用日志而不是墙钟阈值来判定，是因为墙钟会被测试机负载干扰
+    // （观察线程被调度延迟就会误判成引擎没及时退出）。
+    if tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+        .await
+        .is_err()
+    {
+        log::warn("出站 writer 未在 5s 内结束，兜底退出（pump 可能未取消）");
+    }
     log::info("stdio 服务端退出");
     Ok(())
 }

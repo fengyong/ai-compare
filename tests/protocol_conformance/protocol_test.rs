@@ -23,7 +23,17 @@ use serde_json::{json, Value};
 /// 时多个测试目标同时 spawn 引擎，正常退出也可能被误判为「2s 内未退出」。
 /// 现在用 `recv_timeout(wait)` 让预算真正生效，并把实测耗时交回调用方，
 /// 由调用方区分「硬上限」与「正常退出行为阈值」。
-fn run_engine_raw_timed(lines: &[String], wait: Duration) -> (Vec<Value>, bool, Duration) {
+/// 引擎「靠兜底才退出」的日志标记（兜底一旦触发，这条 warn 必须出现）。
+///
+/// 退出路径有两处有界保险：出站背压时的 2s 收尾等待、writer 的 5s 兜底。
+/// 两者都意味着「引擎没能自己走完正常退出路径」，属于回归。
+const FALLBACK_STALLED_MARKER: &str = "出站背压导致在途请求未及时收尾";
+const FALLBACK_WRITER_MARKER: &str = "兜底退出";
+
+fn run_engine_raw_timed(
+    lines: &[String],
+    wait: Duration,
+) -> (Vec<Value>, bool, Duration, String) {
     harness::ensure_engine_fresh();
     let bin = harness::engine_bin();
     assert!(
@@ -34,8 +44,8 @@ fn run_engine_raw_timed(lines: &[String], wait: Duration) -> (Vec<Value>, bool, 
     let mut cmd = Command::new(&bin);
     cmd.arg("--stdio")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    cmd.stderr(Stdio::null());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("启动 ai-engine");
 
     let stdin = child.stdin.take().expect("stdin");
@@ -57,6 +67,8 @@ fn run_engine_raw_timed(lines: &[String], wait: Duration) -> (Vec<Value>, bool, 
         let _ = r.read_to_string(&mut data);
         let _ = tx.send(data);
     });
+    // stderr 也要看：退出路径是否「靠兜底」只能由引擎自己的日志给出证据
+    let (logs, log_reader) = capture_stderr(child.stderr.take().expect("stderr"));
 
     // 计时起点 = 写出输入的时刻（stdin 随即关闭 → 引擎收到 EOF）。
     let start = Instant::now();
@@ -86,19 +98,39 @@ fn run_engine_raw_timed(lines: &[String], wait: Duration) -> (Vec<Value>, bool, 
     // 无论哪条路径都回收子进程（避免僵尸进程）
     let _ = child.wait();
     let _ = reader.join();
+    // 等 stderr 读完（否则可能丢最后几行 → 兜底证据缺失 → 误判为通过）
+    let _ = log_reader.join();
+    let logs = logs.lock().expect("stderr 日志锁").clone();
 
     let values = out
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("引擎输出必须是合法 NDJSON"))
         .collect();
-    (values, exited, elapsed)
+    (values, exited, elapsed, logs)
 }
 
 /// 兼容原有调用点：只关心「是否在限时内退出」。
 fn run_engine_raw(lines: &[String], wait: Duration) -> (Vec<Value>, bool) {
-    let (values, exited, _) = run_engine_raw_timed(lines, wait);
+    let (values, exited, _, _) = run_engine_raw_timed(lines, wait);
     (values, exited)
+}
+
+/// 断言引擎**没有**靠兜底路径退出（兜底一旦触发，引擎自己会打这条 warn）。
+///
+/// 为什么用日志而不是墙钟阈值：兜底路径的耗时（2s 收尾等待 + 5s writer 兜底）
+/// 与「引擎正常退出但观察线程被调度延迟」在墙钟上无法区分——后者会让
+/// 「5s 内退出」这条阈值随机误判成回归。引擎自己知道有没有走兜底，日志是
+/// 唯一可判定的证据。
+fn assert_no_fallback_exit(logs: &str) {
+    assert!(
+        !logs.contains(FALLBACK_STALLED_MARKER),
+        "出站收尾走了兜底等待（引擎未能自行退出）: {logs}"
+    );
+    assert!(
+        !logs.contains(FALLBACK_WRITER_MARKER),
+        "出站 writer 走了 5s 兜底（pump 可能未取消）: {logs}"
+    );
 }
 
 /// 按 id 找应答（id 为 JSON number）
@@ -152,17 +184,17 @@ fn engine_exits_after_stdin_eof_with_open_dir_session() {
         ))
         .unwrap(),
     ];
-    // 10s 是进程硬上限（并行跑全量时多个测试目标同时 spawn 引擎）；
-    // 5s 才是行为阈值 —— 超时兜底是 5s，"靠兜底才退出"仍必须被判为回归。
-    let (outputs, exited, elapsed) = run_engine_raw_timed(&lines, Duration::from_secs(10));
+    // 10s 是进程硬上限（并行跑全量时多个测试目标同时 spawn 引擎）。
+    // 「有没有靠兜底才退出」由引擎日志判定，不用墙钟阈值：兜底路径的耗时
+    // （2s + 5s）与「引擎已正常退出但观察线程被调度延迟」在墙钟上分不开，
+    // 用阈值会把后者随机误判成回归。
+    let (outputs, exited, elapsed, logs) = run_engine_raw_timed(&lines, Duration::from_secs(10));
     assert!(
         exited,
         "客户端 EOF 后引擎进程未在 10s 内退出（挂死）：pump 持有出站发送端导致 writer 永不结束"
     );
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "退出耗时 {elapsed:?}：不应靠 5s 超时兜底才退出（pump 可能未取消）"
-    );
+    assert_no_fallback_exit(&logs);
+    eprintln!("退出耗时 {elapsed:?}（仅供排查，不作判据）");
     // 应答本身仍要正确（退出不能吞掉应答）
     assert!(resp_by_id(&outputs, 1).get("result").is_some());
     assert!(resp_by_id(&outputs, 2).get("result").is_some());
@@ -172,13 +204,11 @@ fn engine_exits_after_stdin_eof_with_open_dir_session() {
 #[test]
 fn engine_exits_after_stdin_eof_without_session() {
     let lines = vec![serde_json::to_string(&init_req(1)).unwrap()];
-    // 与「有会话」用例同一口径：10s 硬上限 + 5s 正常退出阈值
-    let (outputs, exited, elapsed) = run_engine_raw_timed(&lines, Duration::from_secs(10));
+    // 与「有会话」用例同一口径：10s 硬上限 + 兜底由日志判定
+    let (outputs, exited, elapsed, logs) = run_engine_raw_timed(&lines, Duration::from_secs(10));
     assert!(exited, "客户端 EOF 后引擎进程未在 10s 内退出");
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "无会话时退出耗时 {elapsed:?}，不应触发 5s 兜底"
-    );
+    assert_no_fallback_exit(&logs);
+    eprintln!("退出耗时 {elapsed:?}（仅供排查，不作判据）");
     assert!(resp_by_id(&outputs, 1).get("result").is_some());
 }
 
@@ -869,10 +899,18 @@ fn session_cancel_after_response_close_and_reopen_are_clean() {
 // ---------------------------------------------------------------------------
 
 /// 把 stderr 收进共享字符串（避免 stderr 管道写满反过来阻塞引擎）。
-fn capture_stderr(stderr: std::process::ChildStderr) -> std::sync::Arc<std::sync::Mutex<String>> {
+///
+/// 第二个返回值是收集线程的句柄：调用方在子进程退出后 join 它，
+/// 才能保证「最后几行日志」已经落到共享字符串里（否则会误判成「没有兜底」）。
+fn capture_stderr(
+    stderr: std::process::ChildStderr,
+) -> (
+    std::sync::Arc<std::sync::Mutex<String>>,
+    std::thread::JoinHandle<()>,
+) {
     let logs = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let sink = std::sync::Arc::clone(&logs);
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         for line in std::io::BufReader::new(stderr).lines() {
             match line {
                 Ok(l) => {
@@ -884,7 +922,7 @@ fn capture_stderr(stderr: std::process::ChildStderr) -> std::sync::Arc<std::sync
             }
         }
     });
-    logs
+    (logs, handle)
 }
 
 /// 启动 stdio 引擎，stdout/stderr 均接管（不读 stdout 即可模拟慢读者）。
@@ -903,7 +941,7 @@ fn spawn_with_pipes() -> (
     let mut child = cmd.spawn().expect("启动 ai-engine");
     let stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
-    let logs = capture_stderr(child.stderr.take().expect("stderr"));
+    let (logs, _log_reader) = capture_stderr(child.stderr.take().expect("stderr"));
     (child, stdin, stdout, logs)
 }
 

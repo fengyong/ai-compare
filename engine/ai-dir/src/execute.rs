@@ -1970,6 +1970,18 @@ mod tests {
         let vfs = LocalFs::new();
         let roots = (l.clone(), r.clone());
         // 左 diff.txt mtime < 右 diff.txt mtime（先读，再对时）
+        //
+        // 必须显式把左侧 mtime 拨到 60 秒前：两次写入可能落在**同一毫秒**内，
+        // 而 stat 只给到毫秒精度 —— 此时「touch 后的 mtime == touch 前的 mtime」，
+        // 「touch 应改写时间戳」这条断言会随机失败（与被测逻辑无关）。
+        let times = std::fs::FileTimes::new()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60));
+        std::fs::File::options()
+            .write(true)
+            .open(l.join("diff.txt").as_str())
+            .expect("打开左侧文件")
+            .set_times(times)
+            .expect("设置左侧 mtime");
         let before = vfs.stat(&l.join("diff.txt")).await.unwrap();
         std::fs::write(r.as_str().to_string() + "/diff.txt", b"RIGHT2").unwrap();
         let op = FileOp::Touch {
