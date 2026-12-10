@@ -15,9 +15,14 @@
  * 时回退到下面的自绘图标。系统图标不带状态色（像 Finder），状态仍由行名颜色表达。
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { EntryKind } from '../../protocol/types';
-import { systemIconUrl } from './systemIcon';
+import {
+  peekSystemIconUrl,
+  subscribeSystemIcons,
+  systemIconGeneration,
+  systemIconUrl,
+} from './systemIcon';
 
 /** 文件：文档 + 右上折角 */
 const FILE_PATH = 'M3.6 1.8h5.1l3.5 3.5v8.9H3.6zM8.7 1.8v3.5h3.5';
@@ -39,7 +44,8 @@ const LINK_PATHS = [
 ];
 
 /** 目录树行的类型图标 */
-export function RowIcon({ kind, open }: { kind: EntryKind; open?: boolean }) {  if (kind === 'dir') {
+export function RowIcon({ kind, open }: { kind: EntryKind; open?: boolean }) {
+  if (kind === 'dir') {
     return (
       <svg className="aic-row-icon" viewBox="0 0 16 16" aria-hidden="true">
         {open ? (
@@ -116,10 +122,10 @@ export function DirCaret({ open }: { open: boolean }) {
 }
 
 /**
- * 目录树行的图标：**系统图标优先**（macOS Finder 同款：按文件类型给图标），
- * 取不到时回退自绘的文件夹/文档图标。
+ * 目录树行的图标：**系统图标优先**（macOS Finder 同款：按文件类型给图标，
+ * 图片显示缩略图），取不到时回退自绘的文件夹/文档图标。
  *
- * @param path 该行在**这一侧**的绝对路径（null = 该侧没有此行 → 不画图标）
+ * @param path 该行在**这一侧**的绝对路径（null = 该侧没有此行 → 回退自绘图标）
  */
 export function SystemRowIcon({
   path,
@@ -130,22 +136,33 @@ export function SystemRowIcon({
   kind: EntryKind;
   open?: boolean;
 }) {
-  const [url, setUrl] = useState<string | null>(null);
+  // 缓存失效（文件被复制/替换）时跟着重新取图标
+  const generation = useSyncExternalStore(
+    subscribeSystemIcons,
+    systemIconGeneration,
+    systemIconGeneration,
+  );
+  // 图标与「取它时的路径」绑在一起：路径变了就不能再沿用上一个路径的图标
+  const [state, setState] = useState<{ path: string | null; url: string | null }>(() => ({
+    path,
+    url: path ? peekSystemIconUrl(path) : null,
+  }));
 
   useEffect(() => {
     if (!path) {
-      setUrl(null);
+      setState({ path, url: null });
       return;
     }
     let alive = true;
     void systemIconUrl(path).then((u) => {
-      if (alive) setUrl(u);
+      if (alive) setState({ path, url: u });
     });
     return () => {
       alive = false;
     };
-  }, [path]);
+  }, [path, generation]);
 
+  const url = state.path === path ? state.url : null;
   if (url) {
     return <img className="aic-row-icon-img" src={url} alt="" draggable={false} />;
   }

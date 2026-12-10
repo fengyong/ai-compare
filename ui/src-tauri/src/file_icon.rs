@@ -19,17 +19,19 @@
 //! - 自动应用 EXIF 方向（`kCGImageSourceCreateThumbnailWithTransform`），
 //!   竖拍照片的朝向和 Finder 一致。
 //!
-//! 性能：图标编码（TIFF→PNG）不便宜，故
+//! 性能：取图标要问 Launch Services、缩略图要解码图片，故
+//! - 命令走异步 + blocking 线程池（不占主线程，见 [`file_icons`]）；
 //! - 进程内缓存：路径 → (mtime|size 指纹, data URL)；文件变了指纹变，缓存失效；
-//! - 目录图标天然同形（同一份 PNG），缓存命中率极高；
-//! - UI 侧还有一层「按路径取图标」的请求合批（见 ui/src/views/folder-compare/systemIcon.ts）。
+//!   取不到的结果也缓存（None），避免反复重试；
+//! - UI 侧还有一层「按路径取图标」的请求合批与缓存
+//!   （见 ui/src/views/folder-compare/systemIcon.ts）。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 #[cfg(target_os = "macos")]
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFNumber, CFString, CFType, CFURL, CFMutableData,
+    CFBoolean, CFDictionary, CFMutableData, CFNumber, CFString, CFType, CFURL,
 };
 #[cfg(target_os = "macos")]
 use objc2_image_io::{
@@ -37,9 +39,12 @@ use objc2_image_io::{
     kCGImageSourceThumbnailMaxPixelSize, CGImageDestination, CGImageSource,
 };
 
+/// 进程内缓存的一项：路径 → (指纹, data URL)
+type IconCache = HashMap<String, (String, Option<String>)>;
+
 /// 进程内缓存：路径 → (指纹, data URL)
 /// 失败结果也缓存（None）—— 否则取不到图标的路径会被反复重试。
-static ICON_CACHE: Mutex<Option<HashMap<String, (String, Option<String>)>>> = Mutex::new(None);
+static ICON_CACHE: Mutex<Option<IconCache>> = Mutex::new(None);
 
 /// 文件指纹（mtime + 长度）：内容变了就重新取图标（图标一般只跟类型有关，
 /// 但可执行文件/包的内容会影响图标）
@@ -108,7 +113,7 @@ pub async fn file_icons(paths: Vec<String>) -> HashMap<String, String> {
 fn platform_icon(path: &str) -> Option<String> {
     use objc2::AnyThread;
     use objc2_app_kit::{
-        NSDeviceRGBColorSpace, NSBitmapImageFileType, NSBitmapImageRep, NSGraphicsContext, NSImage,
+        NSBitmapImageFileType, NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext, NSImage,
         NSWorkspace,
     };
     use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
@@ -151,10 +156,8 @@ fn platform_icon(path: &str) -> Option<String> {
             NSSize::new(SIZE as f64, SIZE as f64),
         ));
         NSGraphicsContext::restoreGraphicsState_class();
-        let png = rep.representationUsingType_properties(
-            NSBitmapImageFileType::PNG,
-            &NSDictionary::new(),
-        )?;
+        let png = rep
+            .representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())?;
         let bytes = png.to_vec();
         if bytes.is_empty() {
             return None;
@@ -186,13 +189,15 @@ fn image_thumbnail(path: &str) -> Option<String> {
     let always = CFBoolean::new(true);
     let max_pixel = CFNumber::new_isize(SIDE);
     let options = unsafe {
+        let yes = std::ops::Deref::deref(&always);
+        let side = std::ops::Deref::deref(&max_pixel);
         CFDictionary::<CFString, CFType>::from_slices(
             &[
                 kCGImageSourceCreateThumbnailFromImageAlways,
                 kCGImageSourceThumbnailMaxPixelSize,
                 kCGImageSourceCreateThumbnailWithTransform,
             ],
-            &[&*always, &*max_pixel, &*always],
+            &[yes, side, yes],
         )
     };
     let thumbnail = unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) }?;
@@ -219,9 +224,8 @@ fn platform_icon(_path: &str) -> Option<String> {
 
 /// 标准 base64 编码（避免为一个函数再引依赖）
 fn base64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -246,6 +250,47 @@ fn base64_encode(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// data URL 里的 PNG 尺寸（IHDR 宽高）
+    fn png_size_of_data_url(url: &str) -> Option<(u32, u32)> {
+        let b64 = url.strip_prefix("data:image/png;base64,")?;
+        let bytes = base64_decode(b64)?;
+        if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+            return None;
+        }
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        Some((w, h))
+    }
+
+    /// 标准 base64 解码（测试侧用：验证 PNG 头）
+    fn base64_decode(s: &str) -> Option<Vec<u8>> {
+        fn val(c: u8) -> Option<u32> {
+            Some(match c {
+                b'A'..=b'Z' => (c - b'A') as u32,
+                b'a'..=b'z' => (c - b'a') as u32 + 26,
+                b'0'..=b'9' => (c - b'0') as u32 + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            })
+        }
+        let mut out = Vec::with_capacity(s.len() / 4 * 3);
+        let mut buf: u32 = 0;
+        let mut bits = 0;
+        for c in s.bytes() {
+            if c == b'=' {
+                break;
+            }
+            buf = (buf << 6) | val(c)?;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+            }
+        }
+        Some(out)
+    }
 
     #[test]
     fn base64_与标准实现一致() {
@@ -299,7 +344,11 @@ mod tests {
 
         let icon = icon_for_path(png_path.to_str().unwrap()).expect("应取到缩略图");
         let (w, h) = png_size_of_data_url(&icon).expect("应是 PNG");
-        assert_eq!((w, h), (4, 4), "缩略图应是图片本身（4×4），不是 32px 的类型图标");
+        assert_eq!(
+            (w, h),
+            (4, 4),
+            "缩略图应是图片本身（4×4），不是 32px 的类型图标"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -325,6 +374,38 @@ mod tests {
         let icon = icon_for_path(bmp_path.to_str().unwrap()).expect("应取到缩略图");
         let (w, h) = png_size_of_data_url(&icon).expect("应是 PNG");
         assert_eq!((w, h), (8, 8), "BMP 也应给出缩略图本身（8×8）");
+    }
+
+    /// 样本 JPEG：存储像素 64×32（横），EXIF Orientation = 6（顺时针转 90° 显示）
+    #[cfg(target_os = "macos")]
+    const JPEG_EXIF_6_B64: &str = concat!(
+        "/9j/4QAiRXhpZgAASUkqAAgAAAABABIBAwABAAAABgAAAAAAAAD/4AAQSkZJRgABAgAAAQABAAD/wAARCAAgAEADAREAAhEBAxEB",
+        "/9sAQwAIBgYHBgUIBwcHCQkICgwUDQwLCwwZEhMPFB0aHx4dGhwcICQuJyAiLCMcHCg3KSwwMTQ0NB8nOT04MjwuMzQy/9sAQwEJ",
+        "CQkMCwwYDQ0YMiEcITIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy/8QAHwAAAQUBAQEB",
+        "AQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAk",
+        "M2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKj",
+        "pKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAA",
+        "AAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl",
+        "8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmq",
+        "srO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDlq8M/VAoAKACgDnK/cD8e",
+        "CgAoAKAOjr8PP2EKACgAoA5yv3A/HgoAKACgDo6/Dz9hCgAoAKAOcr9wPx4KACgAoA6Ovw8/YQoAKACgDnK/cD8eCgAoAKAP/9k=",
+    );
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn 竖拍照片的缩略图按_exif_方向转正_finder同款() {
+        // 存储像素 64×32（横），EXIF Orientation=6（顺时针转 90° 显示）。
+        // 最长边限制为 32px：转正后应是竖图 16×32；不应用 EXIF 则是横图 32×16。
+        let dir = tempfile::tempdir().expect("临时目录");
+        let jpg = dir.path().join("portrait.jpg");
+        std::fs::write(&jpg, base64_decode(JPEG_EXIF_6_B64).expect("样本可解码")).expect("写 jpg");
+        let icon = icon_for_path(jpg.to_str().unwrap()).expect("应取到缩略图");
+        let (w, h) = png_size_of_data_url(&icon).expect("应是 PNG");
+        assert!(
+            h > w,
+            "EXIF 方向=6 的照片缩略图应是竖图（16×32），实际 {w}×{h}"
+        );
+        assert_eq!((w, h), (16, 32));
     }
 
     #[cfg(target_os = "macos")]
@@ -353,47 +434,4 @@ mod tests {
         let b = icon_for_path("/tmp");
         assert_eq!(a, b);
     }
-}
-
-/// data URL 里的 PNG 尺寸（IHDR 宽高）
-#[cfg(test)]
-fn png_size_of_data_url(url: &str) -> Option<(u32, u32)> {
-    let b64 = url.strip_prefix("data:image/png;base64,")?;
-    let bytes = base64_decode(b64)?;
-    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
-        return None;
-    }
-    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    Some((w, h))
-}
-
-/// 标准 base64 解码（测试侧用：验证 PNG 头）
-#[cfg(test)]
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u32> {
-        Some(match c {
-            b'A'..=b'Z' => (c - b'A') as u32,
-            b'a'..=b'z' => (c - b'a') as u32 + 26,
-            b'0'..=b'9' => (c - b'0') as u32 + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        })
-    }
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
-    let mut buf: u32 = 0;
-    let mut bits = 0;
-    for c in s.bytes() {
-        if c == b'=' {
-            break;
-        }
-        buf = (buf << 6) | val(c)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    Some(out)
 }
