@@ -5,28 +5,26 @@ use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, State, Wry};
 
 /// 原生菜单项 id → 菜单项（用于按命令可用性灰显）
+type MenuItems = HashMap<String, MenuItem<Wry>>;
+
+/// 原生菜单状态：菜单项表 + 当前档案
 pub struct NativeMenuState {
-    pub items: Mutex<HashMap<String, MenuItem<Wry>>>,
+    pub items: Mutex<MenuItems>,
     /// 当前生效的菜单档案（BC 的菜单是**上下文相关**的）
     pub profile: Mutex<MenuProfile>,
 }
 
 /// 菜单档案：BC5 的菜单栏随上下文变化。
 ///
-/// - `folder`：文件夹比较上下文 —— `会话|操作|编辑|搜索|视图|工具|窗口|帮助`
-///   （**无「文件」菜单**，与 BC 一致）；
-/// - `text`：文本比较 / 文本编辑 / 主页等上下文 —— 额外有「文件」菜单
+/// - `folder`：**无「文件」菜单**的上下文 —— 文件夹比较，以及主页等非比较
+///   上下文：`会话|操作|编辑|搜索|视图|工具|窗口|帮助`（与 BC 一致）；
+/// - `text`：文本比较 / 文本编辑等带「保存文件」的上下文 —— 额外有「文件」菜单
 ///   （保存文件 / 另存文件为）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum MenuProfile {
     Folder,
+    #[default]
     Text,
-}
-
-impl Default for MenuProfile {
-    fn default() -> Self {
-        MenuProfile::Text
-    }
 }
 
 impl MenuProfile {
@@ -40,7 +38,7 @@ impl MenuProfile {
 
 fn item(
     app: &AppHandle,
-    items: &mut HashMap<String, MenuItem<Wry>>,
+    items: &mut MenuItems,
     id: &str,
     text: &str,
     accelerator: Option<&str>,
@@ -57,8 +55,8 @@ fn item(
 pub fn build_native_menu(
     app: &AppHandle,
     profile: MenuProfile,
-) -> Result<(tauri::menu::Menu<Wry>, HashMap<String, MenuItem<Wry>>), String> {
-    let mut items: HashMap<String, MenuItem<Wry>> = HashMap::new();
+) -> Result<(tauri::menu::Menu<Wry>, MenuItems), String> {
+    let mut items: MenuItems = HashMap::new();
 
     let about = item(app, &mut items, "app.about", "关于 ai-compare", None)?;
     let settings = item(
@@ -431,10 +429,7 @@ pub fn build_native_menu(
 }
 
 /// 按命令可用性灰显/启用菜单项
-fn apply_enabled(
-    items: &HashMap<String, MenuItem<Wry>>,
-    enabled: &[String],
-) -> Result<(), String> {
+fn apply_enabled(items: &MenuItems, enabled: &[String]) -> Result<(), String> {
     for (id, item) in items.iter() {
         item.set_enabled(enabled.iter().any(|x| x == id))
             .map_err(|e| e.to_string())?;
