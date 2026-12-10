@@ -601,9 +601,10 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
     const text = found?.tab.text;
     if (!found || found.tab.closing || !text || !text.parentTabId || !text.parentFolderSessionId)
       return;
-    const parentSessionId = text.parentFolderSessionId;
     const parent = st.findTab(text.parentTabId)?.tab.folder;
     if (!parent) return;
+    // 以父标签**当前**的句柄为准：父视图刷新 / 换基文件夹都会换句柄
+    const parentSessionId = parent.sessionId || text.parentFolderSessionId;
     // 跳转等于丢弃当前会话：未落盘编辑必须先经守卫（与关闭标签同一口径，R3-05）
     if (closeGuardKind(found.tab)) {
       st.setNotice(S.text.navDirty);
@@ -777,16 +778,18 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
     set((st) => ({
       windows: st.windows.map((w) => {
         const tabs = w.tabs.map((t) => {
-          if (t.id !== tabId || !t.folder) return t;
+          // 从这个目录视图打开的文本子会话：父链接跟着改指新句柄
+          const rebound = rebindTabSession(t, oldSessionId, newSessionId);
+          if (rebound.id !== tabId || !rebound.folder) return rebound;
           const next = {
-            ...t.folder,
+            ...rebound.folder,
             [side]: path,
             // 换根路径 = 换会话句柄：引擎 dir/open 按参数指纹幂等，
             // 同句柄换路径会命中旧缓存返回旧树。
             sessionId: newSessionId,
           };
           const title = `${basename(next.left)} ⇄ ${basename(next.right)}`;
-          return { ...t, folder: next, title };
+          return { ...rebound, folder: next, title };
         });
         return { ...w, tabs, title: titleOf(w.activeTabId, tabs) };
       }),
@@ -822,11 +825,13 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
     }
     set((st) => ({
       windows: st.windows.map((w) => {
+        // 视图自身的句柄 + 文本子会话的父链接一起换（rebindTabSession）
         const tabs = w.tabs.map((t) => {
-          if (t.id !== tabId || !t.folder) return t;
-          const next = { ...t.folder, left, right, sessionId: newSessionId };
+          const rebound = rebindTabSession(t, oldSessionId, newSessionId);
+          if (rebound.id !== tabId || !rebound.folder) return rebound;
+          const next = { ...rebound.folder, left, right, sessionId: newSessionId };
           const title = `${basename(left)} ⇄ ${basename(right)}`;
-          return { ...t, folder: next, title };
+          return { ...rebound, folder: next, title };
         });
         return { ...w, tabs, title: titleOf(w.activeTabId, tabs) };
       }),
@@ -894,9 +899,12 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
     }
     set((st) => ({
       windows: st.windows.map((w) => {
-        const tabs = w.tabs.map((t) =>
-          t.id === tabId && t.folder ? { ...t, folder: { ...t.folder, sessionId: newSessionId } } : t,
-        );
+        // 视图自身的句柄 + 文本子会话的父链接一起换（rebindTabSession）
+        const tabs = w.tabs.map((t) => {
+          const rebound = rebindTabSession(t, oldSessionId, newSessionId);
+          if (rebound.id !== tabId || !rebound.folder) return rebound;
+          return { ...rebound, folder: { ...rebound.folder, sessionId: newSessionId } };
+        });
         return { ...w, tabs, title: titleOf(w.activeTabId, tabs) };
       }),
     }));
@@ -1044,8 +1052,14 @@ export function tabSessionId(tab: Tab): string | undefined {
   return undefined;
 }
 
-/** 引擎重连后重绑标签的会话句柄（覆盖全部视图种类） */
+/**
+ * 会话句柄重绑（覆盖全部视图种类，以及文本子会话的父链接）。
+ *
+ * 引擎重连（rebindSession）、目录视图重新比较 / 换基文件夹（换句柄）都走这里。
+ */
 function rebindTabSession(tab: Tab, oldSessionId: string, newSessionId: string): Tab {
+  // 空句柄不重绑：否则会把所有「还没有句柄」的标签一起改掉
+  if (!oldSessionId) return tab;
   let changed = false;
   const next: Tab = { ...tab };
   const mutable = next as unknown as Record<string, unknown>;
@@ -1055,6 +1069,13 @@ function rebindTabSession(tab: Tab, oldSessionId: string, newSessionId: string):
       mutable[kind] = { ...holder, sessionId: newSessionId };
       changed = true;
     }
+  }
+  // 文本子会话靠 parentFolderSessionId 找父目录会话的行缓存（「下一个差异文件」）。
+  // 父会话换句柄时旧缓存已释放：父链接不改指，子会话就会到一个空缓存里找
+  // 差异文件——表现为刷新父视图后「下一个差异文件」报「父文件夹会话中没有差异文件」。
+  if (next.text?.parentFolderSessionId === oldSessionId) {
+    next.text = { ...next.text, parentFolderSessionId: newSessionId };
+    changed = true;
   }
   return changed ? next : tab;
 }

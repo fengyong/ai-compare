@@ -45,11 +45,11 @@ const row = (id: string, over: Partial<DirRow> = {}): DirRow => ({
   ...over,
 });
 
-function seedRows(rows: DirRow[]): void {
+function seedRows(rows: DirRow[], sid = PARENT_SID): void {
   // upsert 只增改不删：每次播种都从空缓存开始，否则上一用例的行会参与遍历
-  releaseDirCache(PARENT_SID);
+  releaseDirCache(sid);
   const delta: DirDelta = {
-    sessionId: PARENT_SID,
+    sessionId: sid,
     rev: 1,
     upserts: rows,
     removals: [],
@@ -68,7 +68,7 @@ function seedRows(rows: DirRow[]): void {
     batch: { index: 0, hasMore: false },
     scanErrors: [],
   };
-  getDirCache(PARENT_SID).applyDelta(delta);
+  getDirCache(sid).applyDelta(delta);
 }
 
 function seedTabs(current = 'a.txt'): void {
@@ -200,6 +200,45 @@ describe('navigateDiffFile（FR-DIR-071）', () => {
     expect(opened).toHaveLength(1);
     expect(opened[0].left).toBe('/L/b.txt');
     expect(opened[0].sessionId).toBe(text.sessionId);
+  });
+
+  it('父视图「重新比较」换了句柄 → 子会话跟着改指，「下一个差异文件」仍然可用', async () => {
+    useShell.getState().restartFolderCompare('p1');
+    const newSid = useShell.getState().findTab('p1')!.tab.folder!.sessionId;
+    expect(newSid).not.toBe(PARENT_SID);
+    expect(childText().parentFolderSessionId).toBe(newSid);
+    // 新会话的行由视图重挂后重新推送：这里模拟扫描完成后的行表
+    seedRows([row('a.txt'), row('b.txt'), row('c.txt')], newSid);
+    try {
+      await useShell.getState().navigateDiffFile('c1', 'next');
+      expect(childText().left.path).toBe('/L/b.txt');
+    } finally {
+      releaseDirCache(newSid);
+    }
+  });
+
+  it('父链接万一还是旧句柄（没跟上改指）→ 遍历以父标签**当前**句柄为准，不去空缓存里找', async () => {
+    useShell.getState().restartFolderCompare('p1');
+    const newSid = useShell.getState().findTab('p1')!.tab.folder!.sessionId;
+    seedRows([row('a.txt'), row('b.txt')], newSid);
+    // 模拟没被改指的陈旧状态
+    useShell.setState((st) => ({
+      windows: st.windows.map((w) => ({
+        ...w,
+        tabs: w.tabs.map((t) =>
+          t.id === 'c1' && t.text
+            ? { ...t, text: { ...t.text, parentFolderSessionId: PARENT_SID } }
+            : t,
+        ),
+      })),
+    }));
+    try {
+      await useShell.getState().navigateDiffFile('c1', 'next');
+      expect(childText().left.path).toBe('/L/b.txt');
+      expect(useShell.getState().notice).not.toBe(S.text.noDiffFiles);
+    } finally {
+      releaseDirCache(newSid);
+    }
   });
 
   it('prev：首个差异对回绕到最后一个', async () => {

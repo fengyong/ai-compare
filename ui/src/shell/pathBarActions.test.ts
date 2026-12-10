@@ -10,7 +10,9 @@ import type { Tab } from './shellState';
  * - 改某一侧基路径 = **就地**换该侧 + 换会话句柄（引擎 dir/open 按参数指纹幂等，
  *   同句柄换路径会命中旧缓存返回旧树）；
  * - 交换左右 = 两侧一起换，只换一次句柄、只关一次旧会话；
- * - 打开/换路径都要登记 MRU（BC 路径下拉「最近使用」的数据源）。
+ * - 打开/换路径都要登记 MRU（BC 路径下拉「最近使用」的数据源）；
+ * - 换句柄时，从这个目录视图打开的文本子会话要跟着改指新句柄（子会话靠
+ *   parentFolderSessionId 找父会话的行缓存；旧缓存已随旧句柄释放）。
  */
 
 const DIR_SID = 'dir-pathbar';
@@ -30,6 +32,29 @@ function seedFolderTab(): void {
     })),
   }));
 }
+
+function seedChildTab(id = 'c1', parentSid = DIR_SID): void {
+  const child: Tab = {
+    id,
+    kind: 'text',
+    title: 'a.txt（文本比较）',
+    text: {
+      sessionId: `txt-${id}`,
+      left: { path: '/L/a.txt', name: 'a.txt' },
+      right: { path: '/R/a.txt', name: 'a.txt' },
+      parentTabId: 'f1',
+      parentFolderSessionId: parentSid,
+    },
+  };
+  useShell.setState((st) => ({
+    windows: st.windows.map((w) => ({
+      ...w,
+      tabs: [...w.tabs.filter((t) => t.id !== id), child],
+    })),
+  }));
+}
+const childParentSid = (id = 'c1'): string | undefined =>
+  useShell.getState().findTab(id)?.tab.text?.parentFolderSessionId;
 
 describe('BC 式路径栏动作', () => {
   beforeEach(() => {
@@ -83,6 +108,31 @@ describe('BC 式路径栏动作', () => {
       left: '/R',
       right: '/L',
     });
+  });
+
+  it('两侧一起换 → 从这个目录视图打开的文本子会话跟着改指新句柄', () => {
+    seedChildTab();
+    useShell.getState().retargetFolderSides('f1', '/R', '/L');
+    const sid = useShell.getState().findTab('f1')!.tab.folder!.sessionId;
+    expect(sid).not.toBe(DIR_SID);
+    expect(childParentSid()).toBe(sid);
+  });
+
+  it('换某一侧 → 子会话同样改指；别的目录视图的子会话不受影响', () => {
+    seedChildTab();
+    seedChildTab('c-other', 'dir-somewhere-else');
+    useShell.getState().retargetFolderSide('f1', 'left', '/New');
+    const sid = useShell.getState().findTab('f1')!.tab.folder!.sessionId;
+    expect(childParentSid()).toBe(sid);
+    expect(childParentSid('c-other')).toBe('dir-somewhere-else');
+  });
+
+  it('「重新比较」换句柄 → 子会话跟着改指（否则「下一个差异文件」会去空缓存里找）', () => {
+    seedChildTab();
+    expect(useShell.getState().restartFolderCompare('f1')).toBe(true);
+    const sid = useShell.getState().findTab('f1')!.tab.folder!.sessionId;
+    expect(sid).not.toBe(DIR_SID);
+    expect(childParentSid()).toBe(sid);
   });
 
   it('打开文件夹比较标签 → 登记 MRU', () => {

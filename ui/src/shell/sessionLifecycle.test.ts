@@ -197,6 +197,87 @@ describe('shell/store 引擎会话生命周期回归', () => {
     expect(byId('m1').merge3?.sessionId).toBe('new-m3');
   });
 
+  it('rebindSession：文本子会话的父链接（parentFolderSessionId）也要跟着重绑', () => {
+    resetShellForTest();
+    const tabs = [
+      {
+        id: 'dir',
+        kind: 'folder' as const,
+        title: 'L ⇄ R',
+        folder: { left: '/L', right: '/R', sessionId: 'old-dir' },
+      },
+      {
+        id: 'child',
+        kind: 'text' as const,
+        title: 'a.txt',
+        text: {
+          sessionId: 'txt-child',
+          left: { path: '/L/a.txt', name: 'a.txt' },
+          right: { path: '/R/a.txt', name: 'a.txt' },
+          parentTabId: 'dir',
+          parentFolderSessionId: 'old-dir',
+        },
+      },
+      {
+        id: 'stray',
+        kind: 'text' as const,
+        title: 'b.txt',
+        text: {
+          sessionId: 'txt-stray',
+          left: { path: '/L/b.txt', name: 'b.txt' },
+          right: { path: '/R/b.txt', name: 'b.txt' },
+          parentFolderSessionId: 'dir-other',
+        },
+      },
+    ];
+    useShell.setState((st) => ({
+      windows: st.windows.map((w) => ({ ...w, tabs: [...w.tabs, ...(tabs as never[])] })),
+    }));
+
+    useShell.getState().rebindSession('old-dir', 'new-dir');
+
+    const all = useShell.getState().windows.flatMap((w) => w.tabs);
+    const byId = (id: string) => all.find((t) => t.id === id)!;
+    expect(byId('dir').folder?.sessionId).toBe('new-dir');
+    expect(byId('child').text?.parentFolderSessionId).toBe('new-dir');
+    // 别的父会话的子链接不动
+    expect(byId('stray').text?.parentFolderSessionId).toBe('dir-other');
+  });
+
+  it('rebindSession：空旧句柄不重绑（否则会把所有「还没有句柄」的标签一起改掉）', () => {
+    resetShellForTest();
+    const tabs = [
+      {
+        id: 'p0',
+        kind: 'picture' as const,
+        title: 'x',
+        picture: { left: 'l', right: 'r', sessionId: '' },
+      },
+      {
+        id: 'c0',
+        kind: 'text' as const,
+        title: 'x',
+        text: {
+          sessionId: '',
+          left: { path: '/L/a.txt', name: 'a.txt' },
+          right: { path: '/R/a.txt', name: 'a.txt' },
+          parentFolderSessionId: '',
+        },
+      },
+    ];
+    useShell.setState((st) => ({
+      windows: st.windows.map((w) => ({ ...w, tabs: [...w.tabs, ...(tabs as never[])] })),
+    }));
+
+    useShell.getState().rebindSession('', 'new');
+
+    const all = useShell.getState().windows.flatMap((w) => w.tabs);
+    const byId = (id: string) => all.find((t) => t.id === id)!;
+    expect(byId('p0').picture?.sessionId).toBe('');
+    expect(byId('c0').text?.sessionId).toBe('');
+    expect(byId('c0').text?.parentFolderSessionId).toBe('');
+  });
+
   it('closeWindow：脏的命名会话必须先走关闭确认，不得静默丢弃', async () => {
     resetShellForTest();
     const dirty = {
