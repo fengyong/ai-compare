@@ -40,11 +40,6 @@
     "react-dom": "^18.3.1",
     "zustand": "^5.0.0"
   },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild"
-    ]
-  },
   "devDependencies": {
     "@eslint/js": "^9.10.0",
     "@tauri-apps/cli": "^2.0.0",

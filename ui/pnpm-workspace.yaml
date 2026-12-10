@@ -1,5 +1,8 @@
-onlyBuiltDependencies:
-  - esbuild
+# pnpm 11 起 onlyBuiltDependencies 已移除，改为 allowBuilds 显式批准
+# （strictDepBuilds 默认开启：未批准的构建脚本在 CI 下直接报错
+# ERR_PNPM_IGNORED_BUILDS）。
+allowBuilds:
+  esbuild: true
 
 overrides:
   minimatch: '>=11.0.1'

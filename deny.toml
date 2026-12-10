@@ -32,6 +32,16 @@ multiple-versions = "warn"
 wildcards = "deny"
 highlight = "all"
 
+[advisories]
+version = 2
+ignore = [
+    # chrono 0.4 上游进入维护模式（RUSTSEC-2026-0543，unmaintained）。
+    # 引擎的目录比较 mtime 容差与格式化建立在 chrono 之上，迁移到 jiff/time
+    # 是独立重构（后续专项），先显式豁免并记录，避免 CI 长红。
+    # Revisit: 2027-Q1。
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained：迁移 jiff/time 属独立重构，另行排期" },
+]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
