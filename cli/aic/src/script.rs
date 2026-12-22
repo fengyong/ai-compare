@@ -2189,15 +2189,25 @@ fn exec_criteria(state: &mut ScriptState, tokens: &[String]) -> Result<(), Scrip
     Ok(())
 }
 
+fn compare_word_for_method(m: ai_protocol::ContentCompareMethod) -> CompareWord {
+    match m {
+        ai_protocol::ContentCompareMethod::Crc => CompareWord::Crc,
+        ai_protocol::ContentCompareMethod::Binary => CompareWord::Binary,
+        ai_protocol::ContentCompareMethod::RulesBased => CompareWord::RulesBased,
+    }
+}
+
 async fn exec_compare(
     state: &mut ScriptState,
     mode: Option<CompareWord>,
     _outcome: &mut ScriptOutcome,
 ) -> Result<(), ScriptError> {
+    // SRS 980：COMPARE 不带方法参数时“默认用最近比较类型”（取最近 CRITERIA 设置的 content_method）
+    let default_word = compare_word_for_method(state.criteria.content_method);
     let Some(LoadedSession::Dir { arena, .. }) = &mut state.session else {
         return Err(ScriptError::Runtime("COMPARE 需要先 LOAD 文件夹对".into()));
     };
-    let method = match mode.unwrap_or(CompareWord::Crc) {
+    let method = match mode.unwrap_or(default_word) {
         CompareWord::Crc => ContentCompareMethod::Crc,
         CompareWord::Binary => ContentCompareMethod::Binary,
         CompareWord::RulesBased => ContentCompareMethod::RulesBased,
@@ -5436,6 +5446,30 @@ mod tests {
         assert!(
             txt.contains("same=1"),
             "自定义扩展名快照应与活目录正常比较: {txt}"
+        );
+    }
+
+    #[test]
+    fn compare_default_method_uses_recent_criteria_method() {
+        assert!(matches!(
+            compare_word_for_method(ai_protocol::ContentCompareMethod::Binary),
+            CompareWord::Binary
+        ));
+        assert!(matches!(
+            compare_word_for_method(ai_protocol::ContentCompareMethod::RulesBased),
+            CompareWord::RulesBased
+        ));
+        assert!(matches!(
+            compare_word_for_method(ai_protocol::ContentCompareMethod::Crc),
+            CompareWord::Crc
+        ));
+        // exec_criteria 确实同步写入 content_method（最近比较类型来源）
+        let mut st = ScriptState::new();
+        exec_criteria(&mut st, &["rules-based".into()])
+            .unwrap_or_else(|_| panic!("criteria rules-based"));
+        assert_eq!(
+            st.criteria.content_method,
+            ai_protocol::ContentCompareMethod::RulesBased
         );
     }
 }

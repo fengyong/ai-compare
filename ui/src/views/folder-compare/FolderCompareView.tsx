@@ -536,7 +536,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     }
     if (alignBusyRef.current) return;
     alignBusyRef.current = true;
-    alignSuppressOpenUntilRef.current = Date.now() + 500;
+    alignSuppressOpenUntilRef.current = Number.POSITIVE_INFINITY;
     setAlignBusy(true);
     try {
       const res = await alignDir({
@@ -555,6 +555,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     } catch (err: unknown) {
       setNotice(`手动对齐失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      alignSuppressOpenUntilRef.current = Date.now() + 350;
       alignBusyRef.current = false;
       setAlignBusy(false);
     }
@@ -594,7 +595,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
       if (side === alignPick.side) {
         setAlignPick({ side, key: rowKeyForSide(row, side), label: row.name });
       } else {
-        alignSuppressOpenUntilRef.current = Date.now() + 500;
+        alignSuppressOpenUntilRef.current = Number.POSITIVE_INFINITY;
         void runManualAlign(alignPick, side, row);
       }
       return;

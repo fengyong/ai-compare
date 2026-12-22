@@ -104,3 +104,54 @@ describe('剪贴板选区与置左/置右比较（FR-CLIP-004）', () => {
     expect(tab.text?.left.path).toBe('/tmp/pane.txt');
   });
 });
+
+describe('剪贴板置左/右比较使用活动侧路径回落', () => {
+  it('无选区且活动侧为右窗格时，剪贴板置左比较的另一侧用右文件而非固定左文件', async () => {
+    const { registerTextView, resetTextViewBusForTest } =
+      await import('../views/text-compare/textViewBus');
+    const { commandRegistry } = await import('./commands');
+    const { resetShellForTest: resetStore, bootstrapShell: boot } = await import('./store');
+    resetStore();
+    boot();
+    // 打开文本比较标签（openTextTab 在测试环境用真实路径文本对）
+    const dir1 = 'clipboard-left.txt';
+    const dir2 = 'clipboard-active-right.txt';
+    await useShell.getState().openTextTab(dir1, dir2);
+    const off = registerTextView({
+      toggleWrap: () => {},
+      toggleBookmark: () => {},
+      gotoBookmark: () => {},
+      clearBookmarks: () => {},
+      setBookmarkAtCursor: () => {},
+      saveFile: () => {},
+      saveFileAs: () => {},
+      prevDiff: () => {},
+      nextDiff: () => {},
+      toggleDetails: () => {},
+      copyToLeft: () => {},
+      copyToRight: () => {},
+      selectionOrSectionText: () => null, // 无选区 → 走活动侧路径回落
+      activePanePath: () => dir2, // 活动侧是右窗格
+    });
+    try {
+      const def = commandRegistry.get('text.clipboardToLeft')!;
+      const ctx = {
+        activeTabKind: 'text',
+        activeTabId: useShell.getState().windows[0].activeTabId,
+        sessions: {},
+        clipboard: gateway('剪贴板文字ABC'),
+        notice,
+      } as never;
+      await def.run(ctx);
+      const tab = activeWindowSelector(useShell.getState())!.tabs.at(-1)!;
+      // clipboardToLeft：左侧是剪贴板，右侧是活动侧回落路径（dir2）
+      expect(tab.text!.left.path).toMatch(/^clipboard:\/\//);
+      const lId = Number(tab.text!.left.path.replace('clipboard://', ''));
+      expect(clipboardStore.getText(lId)).toBe('剪贴板文字ABC');
+      expect(tab.text!.right.path).toBe(dir2);
+    } finally {
+      off();
+      resetTextViewBusForTest();
+    }
+  });
+});

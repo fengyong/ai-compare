@@ -195,3 +195,19 @@ describe('addManualAnchor 单调不重叠保证（恒通过引擎 validate）', 
     }
   });
 });
+
+describe('selectedRealText 越界/空集防御', () => {
+  it('空行表或越界起止索引安全返回空串不抛错', () => {
+    expect(selectedRealText([], ['a'], 'left', 0, 5)).toBe('');
+    expect(selectedRealText([], [], 'right', -5, -2)).toBe('');
+    expect(
+      selectedRealText(
+        [{ leftLine: 0, rightLine: 0, status: 'equal', sectionId: 1 } as never],
+        ['a'],
+        'left',
+        10,
+        20,
+      ),
+    ).toBe('');
+  });
+});

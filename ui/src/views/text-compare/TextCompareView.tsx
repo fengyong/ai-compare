@@ -1384,6 +1384,11 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       copyToRight: () => copyCurrentSection('right'),
       setDisplayFilter: changeDisplayFilter,
       applyTransform: applyTextTransform,
+      activePanePath: () => {
+        const m = modelRef.current;
+        if (!m) return undefined;
+        return activeSideRef.current === 'right' ? m.rightPath : m.leftPath;
+      },
       selectionOrSectionText: () => {
         const m = modelRef.current;
         if (!m) return null;

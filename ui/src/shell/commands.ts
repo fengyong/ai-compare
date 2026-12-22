@@ -680,7 +680,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
       const st = useShell.getState();
       const win = st.windows.find((w) => w.id === st.activeWindowId);
       const tab = win?.tabs.find((t) => t.id === win.activeTabId);
-      const left = tab?.text?.left.path;
+      const left = activeTextView()?.activePanePath?.() ?? tab?.text?.left.path;
       const selText = activeTextView()?.selectionOrSectionText?.() ?? null;
       if (!left && selText === null) {
         ctx.notice(S.clip.noLeftFile);
@@ -701,7 +701,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
       await compareClipboardOnSide(
         'left',
         activeTextView()?.selectionOrSectionText?.() ?? null,
-        tab?.text?.left.path,
+        activeTextView()?.activePanePath?.() ?? tab?.text?.left.path,
         ctx.clipboard,
         ctx.notice,
       );
@@ -719,7 +719,7 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
       await compareClipboardOnSide(
         'right',
         activeTextView()?.selectionOrSectionText?.() ?? null,
-        tab?.text?.left.path,
+        activeTextView()?.activePanePath?.() ?? tab?.text?.left.path,
         ctx.clipboard,
         ctx.notice,
       );

@@ -32,6 +32,8 @@ export interface TextViewActions {
   applyTransform?(kind: TextLineTransformKind): void;
   /** 当前选区文本；无选区时取活动侧当前差异块文本（用于与剪贴板比较） */
   selectionOrSectionText?(): string | null;
+  /** 当前活动窗格的文件路径（剪贴板置左/右比较无选区回落时用活动侧路径） */
+  activePanePath?(): string | undefined;
 }
 
 interface Registration {
