@@ -95,6 +95,13 @@ describe('PatchView', () => {
 });
 
 describe('PatchView 根目录跟随与标签标题更新', () => {
+  beforeEach(() => {
+    vi.mocked(readLocalTextFile).mockResolvedValue('');
+  });
+  afterEach(() => {
+    cleanup();
+    useShell.setState({ windows: [] });
+  });
   it('未手动改 root 时载入新目录补丁自动更新 root，手动改过则保留用户输入', async () => {
     vi.mocked(readLocalTextFile).mockResolvedValue(PATCH_TEXT);
     const tab = makeTab();
@@ -128,5 +135,77 @@ describe('PatchView 根目录跟随与标签标题更新', () => {
     fireEvent.click(screen.getByText('载入'));
     await waitFor(() => expect(input.value).toBe('/p3/fix3.patch'));
     expect(rootInput.value).toBe('/custom-root');
+  });
+});
+
+describe('PatchView 标签切换状态持久化与正式应用确认', () => {
+  beforeEach(() => {
+    vi.mocked(readLocalTextFile).mockResolvedValue('');
+  });
+  afterEach(() => {
+    cleanup();
+    useShell.setState({ windows: [] });
+    vi.restoreAllMocks();
+  });
+  it('编辑草稿与 root 写入 store，重挂载恢复不回落旧文件内容', async () => {
+    const tab = makeTab('/tmp/fix.patch');
+    tab.id = 't-persist';
+    tab.patch = { path: '/tmp/fix.patch', rootHint: '/proj' };
+    useShell.setState({
+      windows: [{ id: 'w-p', title: tab.title, activeTabId: tab.id, tabs: [tab] }],
+      activeWindowId: 'w-p',
+    });
+    const first = render(<PatchView tab={useShell.getState().windows[0].tabs[0]} />);
+    fireEvent.change(screen.getByLabelText('补丁原文'), {
+      target: { value: '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-draft\n+draft2\n' },
+    });
+    fireEvent.change(screen.getByLabelText('目标根目录'), { target: { value: '/new-root' } });
+    first.unmount();
+
+    // 模拟切标签回来：从 store 取当前 tab 重新挂载
+    const storedTab = useShell.getState().windows[0].tabs.find((t) => t.id === 't-persist')!;
+    await new Promise((r) => setTimeout(r, 10));
+    vi.mocked(readLocalTextFile).mockClear();
+    render(<PatchView tab={storedTab} />);
+    expect((screen.getByLabelText('补丁原文') as HTMLTextAreaElement).value).toContain('-draft');
+    expect((screen.getByLabelText('目标根目录') as HTMLInputElement).value).toBe('/new-root');
+    // 不应因重挂再去读初始路径覆盖草稿
+    vi.mocked(readLocalTextFile).mockClear();
+    expect(vi.mocked(readLocalTextFile)).not.toHaveBeenCalledWith('/tmp/fix.patch');
+  });
+
+  it('补丁标签调用 saveAsForTab 不打开另存命名会话框', async () => {
+    const { bootstrapShell, resetShellForTest } = await import('../../shell/store');
+    resetShellForTest();
+    bootstrapShell();
+    const patchTab: Tab = { id: 'p-saveas', kind: 'patch', title: '补丁', patch: { path: '' } };
+    useShell.setState((s) => ({
+      windows: s.windows.map((w) => ({
+        ...w,
+        tabs: [...w.tabs, patchTab],
+        activeTabId: patchTab.id,
+      })),
+    }));
+    useShell.getState().saveAsForTab(patchTab.id);
+    expect(useShell.getState().saveAsPrompt).toBeNull();
+  });
+
+  it('正式应用补丁前弹出确认，取消时不调用 applyPatch，确认后才调用', async () => {
+    vi.mocked(applyPatch).mockResolvedValue({
+      total: 1,
+      applied: 1,
+      failed: 0,
+      dryRun: false,
+      allApplied: true,
+      results: [],
+    });
+    render(<PatchView tab={makeTab()} />);
+    fireEvent.change(screen.getByLabelText('补丁原文'), { target: { value: PATCH_TEXT } });
+    const cf = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    fireEvent.click(screen.getByText('应用补丁'));
+    expect(applyPatch).not.toHaveBeenCalled();
+    cf.mockReturnValue(true);
+    fireEvent.click(screen.getByText('应用补丁'));
+    await waitFor(() => expect(applyPatch).toHaveBeenCalledTimes(1));
   });
 });

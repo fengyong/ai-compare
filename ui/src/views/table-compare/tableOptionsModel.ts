@@ -28,13 +28,14 @@ export const DEFAULT_TABLE_OPTION_FORM: TableOptionForm = {
  * 解析分隔符输入：`\t` / `tab`（不区分大小写）视为制表符；多字符取首字符；空串视为默认逗号。
  */
 export function normalizeDelimiter(raw: string): string {
+  // 显式单空格就是空格分隔符；多字符空白输入先 trim 再取首字符（修复 trim 后取 raw[0] 拿成空格）
+  if (raw === ' ') return ' ';
   const t = raw.trim();
   if (!t) return ',';
   if (t === '\\t' || t.toLowerCase() === 'tab') return '\t';
-  return raw[0] === '\\' && raw[1] === 't' ? '\t' : raw[0];
+  return t[0];
 }
 
-/** 解析 0 起键列下标（逗号/空格分隔），非法或负值忽略并去重排序 */
 export function parseKeyColumns(raw: string): number[] {
   const set = new Set<number>();
   for (const tok of raw.split(/[,，\s]+/)) {
@@ -76,4 +77,21 @@ export function filterTableRows<T extends { kind: string; important: boolean }>(
     default:
       return [...rows];
   }
+}
+
+/** 由协议选项反推表单状态（切标签重挂时选项面板与真实生效参数一致） */
+export function optionFormFromSpec(spec?: TableOptionsSpec | null): TableOptionForm {
+  if (!spec) return DEFAULT_TABLE_OPTION_FORM;
+  return {
+    delimiter:
+      spec.delimiter === '\t' ? '\\t' : (spec.delimiter ?? DEFAULT_TABLE_OPTION_FORM.delimiter),
+    hasHeader: spec.hasHeader ?? true,
+    columnAlign: spec.columnAlign ?? 'none',
+    rowAlign: spec.rowAlign ?? 'unaligned',
+    keyColumnsText: (spec.keyColumns ?? []).join(','),
+    skewTolerance: spec.skewTolerance ?? 5,
+    caseUnimportant: spec.caseUnimportant ?? false,
+    whitespace: spec.whitespace ?? 'significant',
+    numericTolerance: spec.numericTolerance ?? 0,
+  };
 }

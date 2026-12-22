@@ -289,13 +289,22 @@ async fn run_report(
     flags: &ReportFlags,
 ) -> Result<(), String> {
     let vfs = RouteFs::new();
-    let left_path = VfsPath::parse(left_s).map_err(|e| e.to_string())?;
-    let right_path = VfsPath::parse(right_s).map_err(|e| e.to_string())?;
-    let ls = vfs.stat(&left_path).await.map_err(|e| e.to_string())?;
-    let rs = vfs.stat(&right_path).await.map_err(|e| e.to_string())?;
-
     // --kind 缺省 = auto（目录对 -> 文件夹报告，否则文本报告）
     let kind = flags.kind.as_deref().unwrap_or("auto");
+    // 目录/auto 报告：裸 zip 归档文件根规范化为显式容器 URI（与 dir/open 一致），
+    // 普通本地 zip 文件作为显式 table/hex 子命令参数时不改写。
+    let raw_l = VfsPath::parse(left_s).map_err(|e| e.to_string())?;
+    let raw_r = VfsPath::parse(right_s).map_err(|e| e.to_string())?;
+    let (left_path, right_path) = if kind == "auto" || kind == "dir" {
+        (
+            ai_vfs::canonical_dir_session_root(&raw_l),
+            ai_vfs::canonical_dir_session_root(&raw_r),
+        )
+    } else {
+        (raw_l, raw_r)
+    };
+    let ls = vfs.stat(&left_path).await.map_err(|e| e.to_string())?;
+    let rs = vfs.stat(&right_path).await.map_err(|e| e.to_string())?;
     let kind_is = |k: &str| kind == k;
     let snap = if kind_is("table") {
         build_table_snapshot(&vfs, &left_path, &right_path, left_s, right_s, flags).await?
@@ -458,12 +467,41 @@ async fn build_dir_snapshot(
     )
     .await
     .map_err(|e| e.to_string())?;
-    let rows = result
+    let mut nodes: Vec<ai_dir::DirNode> = result
         .arena
         .iter()
         .skip(1)
-        .map(dir_node_to_report_row)
+        .filter(|n| n.absorbed_by.is_none())
+        .cloned()
         .collect();
+    if flags.columns.attributes || flags.columns.owner || flags.columns.group {
+        for n in nodes.iter_mut() {
+            let rel = n.rel_path.clone();
+            if !rel.is_empty() {
+                let lvp = left.join(&rel);
+                ai_dir::enrich_side_info(
+                    vfs,
+                    &mut n.left,
+                    &lvp,
+                    flags.columns.attributes,
+                    flags.columns.owner,
+                    flags.columns.group,
+                )
+                .await;
+                let rvp = right.join(&rel);
+                ai_dir::enrich_side_info(
+                    vfs,
+                    &mut n.right,
+                    &rvp,
+                    flags.columns.attributes,
+                    flags.columns.owner,
+                    flags.columns.group,
+                )
+                .await;
+            }
+        }
+    }
+    let rows = nodes.iter().map(dir_node_to_report_row).collect();
     let stats = ai_core::DirReportStats {
         total: result.stats.total,
         same: result.stats.same,
@@ -570,4 +608,92 @@ async fn build_hex_snapshot(
         status_left: sl,
         status_right: sr,
     }))
+}
+
+#[cfg(test)]
+mod review_cli_report_tests {
+    use super::*;
+
+    #[test]
+    fn cli_report_bare_zip_archive_and_columns_metadata_both_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let lzip = dir.path().join("L.zip");
+        let rzip = dir.path().join("R.zip");
+        std::fs::write(
+            &lzip,
+            ai_vfs::zip::build_test_zip(&[("inside.txt", b"abc")]),
+        )
+        .unwrap();
+        std::fs::write(
+            &rzip,
+            ai_vfs::zip::build_test_zip(&[("inside.txt", b"abd")]),
+        )
+        .unwrap();
+        let out_list = dir.path().join("z.csv");
+        let code: std::process::ExitCode = cmd_report(&[
+            lzip.display().to_string(),
+            rzip.display().to_string(),
+            "--layout".into(),
+            "csv".into(),
+            "-o".into(),
+            out_list.display().to_string(),
+        ]);
+        assert_eq!(
+            code,
+            std::process::ExitCode::SUCCESS,
+            "裸 zip CLI 报告应正常完成"
+        );
+        let text = std::fs::read_to_string(&out_list).unwrap();
+        assert!(
+            text.contains("inside.txt"),
+            "裸 zip 应按归档目录出报告而不是读原始字节报非 UTF-8: {text}"
+        );
+
+        // 本地目录 owner/group/attributes 报告列补齐（L-2）
+        let l = dir.path().join("FL");
+        let r = dir.path().join("FR");
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(l.join("a.txt"), b"same").unwrap();
+        std::fs::write(r.join("a.txt"), b"same").unwrap();
+        let out_csv = dir.path().join("cols.csv");
+        let code2: std::process::ExitCode = cmd_report(&[
+            l.display().to_string(),
+            r.display().to_string(),
+            "--layout".into(),
+            "csv".into(),
+            "--columns".into(),
+            "owner,group,attributes".into(),
+            "-o".into(),
+            out_csv.display().to_string(),
+        ]);
+        assert_eq!(code2, std::process::ExitCode::SUCCESS);
+        let ctext = std::fs::read_to_string(&out_csv).unwrap();
+        let mut lines = ctext.lines();
+        let first = lines.next().unwrap_or("");
+        let sep = if first.contains(" | ") { " | " } else { "," };
+        let header: Vec<&str> = first.split(sep).map(|h| h.trim_matches('"')).collect();
+        let row_line = lines
+            .find(|l| l.contains("a.txt"))
+            .expect("含 a.txt 数据行");
+        let cells: Vec<&str> = row_line.split(sep).map(|c| c.trim_matches('"')).collect();
+        let owner_idx = header.iter().position(|h| *h == "leftUid").unwrap();
+        let group_idx = header.iter().position(|h| *h == "leftGid").unwrap();
+        let owner_cell = cells.get(owner_idx).copied().unwrap_or("");
+        let group_cell = cells.get(group_idx).copied().unwrap_or("");
+        assert!(
+            !owner_cell.is_empty()
+                && owner_cell != "-"
+                && !group_cell.is_empty()
+                && group_cell != "-",
+            "CLI 报告 owner/group 列不得为空或 -: {row_line}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(l.join("a.txt")).unwrap();
+            assert_eq!(owner_cell, m.uid().to_string());
+            assert_eq!(group_cell, m.gid().to_string());
+        }
+    }
 }

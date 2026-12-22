@@ -27,7 +27,8 @@ export function PatchView({ tab }: Props) {
   const setNotice = useShell((st) => st.setNotice);
   const [patchPath, setPatchPath] = useState(tab.patch?.path ?? '');
   const [rootDir, setRootDir] = useState(tab.patch?.rootHint ?? '');
-  const [text, setText] = useState('');
+  const rootDirRef = useRef(tab.patch?.rootHint ?? '');
+  const [text, setText] = useState(tab.patch?.draftText ?? '');
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [fileIdx, setFileIdx] = useState(0);
@@ -75,6 +76,20 @@ export function PatchView({ tab }: Props) {
     [rows],
   );
 
+  const persistPatchFields = useCallback(
+    (fields: { path?: string; rootHint?: string; draftText?: string }) => {
+      useShell.setState((st) => ({
+        windows: st.windows.map((w) => ({
+          ...w,
+          tabs: w.tabs.map((t) =>
+            t.id === tab.id && t.patch ? { ...t, patch: { ...t.patch, ...fields } } : t,
+          ),
+        })),
+      }));
+    },
+    [tab.id],
+  );
+
   const loadFromPath = useCallback(
     async (p: string, autoRoot = true) => {
       const clean = p.trim();
@@ -85,12 +100,15 @@ export function PatchView({ tab }: Props) {
         const content = await readLocalTextFile(clean);
         setText(content);
         setPatchPath(clean);
-        setRootDir((prev) => {
-          if (!autoRoot || (prev.trim() && rootTouchedRef.current)) return prev;
-          return dirnameOf(clean);
-        });
+        const nextRoot =
+          autoRoot && (!rootDirRef.current.trim() || !rootTouchedRef.current)
+            ? dirnameOf(clean)
+            : rootDirRef.current;
+        rootDirRef.current = nextRoot;
+        setRootDir(nextRoot);
         setFileIdx(0);
         setApplyResult(null);
+        persistPatchFields({ path: clean, rootHint: nextRoot, draftText: content });
         const baseName = clean.split(/[\\/]/).pop() || clean;
         useShell.setState((st) => ({
           windows: st.windows.map((w) => ({
@@ -108,14 +126,15 @@ export function PatchView({ tab }: Props) {
         setLoading(false);
       }
     },
-    [tab.id],
+    [persistPatchFields, tab.id],
   );
 
   useEffect(() => {
     if (loadedInitialRef.current) return;
     loadedInitialRef.current = true;
-    if (tab.patch?.path) void loadFromPath(tab.patch.path, !tab.patch?.rootHint);
-  }, [tab.patch?.path, tab.patch?.rootHint, loadFromPath]);
+    if (tab.patch?.path && !tab.patch?.draftText)
+      void loadFromPath(tab.patch.path, !tab.patch?.rootHint);
+  }, [tab.patch?.path, tab.patch?.rootHint, tab.patch?.draftText, loadFromPath]);
 
   const jumpDiff = (delta: number) => {
     if (diffRowIndices.length === 0) return;
@@ -140,6 +159,12 @@ export function PatchView({ tab }: Props) {
     }
     if (!text.trim()) {
       setApplyError('补丁内容为空');
+      return;
+    }
+    if (
+      !dryRun &&
+      !window.confirm('确认将补丁写入目标根目录中的文件？（可先点「试运行补丁」预检）')
+    ) {
       return;
     }
     setApplying(true);
@@ -188,6 +213,7 @@ export function PatchView({ tab }: Props) {
               if (!f) return;
               void f.text().then((content) => {
                 setText(content);
+                persistPatchFields({ draftText: content });
                 setPatchPath(f.name);
                 setFileIdx(0);
                 setApplyResult(null);
@@ -207,6 +233,7 @@ export function PatchView({ tab }: Props) {
           value={text}
           onChange={(e) => {
             setText(e.target.value);
+            persistPatchFields({ draftText: e.target.value });
             setFileIdx(0);
             setApplyResult(null);
           }}
@@ -235,7 +262,9 @@ export function PatchView({ tab }: Props) {
           style={{ width: 260 }}
           onChange={(e) => {
             rootTouchedRef.current = true;
+            rootDirRef.current = e.target.value;
             setRootDir(e.target.value);
+            persistPatchFields({ rootHint: e.target.value });
           }}
         />
         <span className="meta">fuzz</span>

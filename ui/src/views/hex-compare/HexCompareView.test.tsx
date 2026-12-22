@@ -192,3 +192,59 @@ describe('Hex 代际守卫（UI-04）', () => {
     for (let i = 1; i < a.length; i++) expect(a[i]).toBe(a[i - 1] + 16);
   });
 });
+
+describe('Hex 差异跳转不因分页追加重复触发', () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+  it('点击下一处差异只跳一次，后续追加页落地不再触发跳转，再点按钮仍可正常跳', async () => {
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+    const container = await renderReady();
+    const diffLine: HexLine = {
+      addr: 0,
+      hex: '00 '.repeat(16).trim(),
+      ascii: '.'.repeat(16),
+      status: '===x============',
+    };
+    take('left', 0).resolve({ lines: [diffLine, ...lines(16, 15)], done: false });
+    take('right', 0).resolve({ lines: [diffLine, ...lines(16, 15)], done: false });
+    await waitFor(() => expect(addrs(container, 'left')).toHaveLength(16));
+
+    const nextBtn = [...container.querySelectorAll('button')].find(
+      (b) => b.textContent === '下一处差异',
+    )!;
+    fireEvent.click(nextBtn);
+    const centerCalls1 = scrollSpy.mock.calls.filter(
+      (c) => (c[0] as ScrollIntoViewOptions)?.block === 'center',
+    ).length;
+    expect(centerCalls1).toBe(2); // 左右 pane 各滚一次
+
+    // 滚动追加下一页并落地：同一次 navRequest 不得重复触发居中滚动
+    const nextLeftOffset = 16 * 16; // 首页返回了 16 行 → offsetRef = 256
+    const nextRightOffset = 16 * 16;
+    // 通过显式触发两窗格 scroll 各拉下一页（jsdom scrollHeight/clientHeight=0 满足触底条件）
+    fireEvent.scroll(container.querySelector('[data-side="left"]')!);
+    fireEvent.scroll(container.querySelector('[data-side="right"]')!);
+    await waitFor(() => {
+      expect(pending.some((p) => p.side === 'left' && p.offset === nextLeftOffset)).toBe(true);
+      expect(pending.some((p) => p.side === 'right' && p.offset === nextRightOffset)).toBe(true);
+    });
+    take('left', nextLeftOffset).resolve({ lines: lines(4096, 4), done: true });
+    take('right', nextRightOffset).resolve({ lines: lines(4096, 4), done: true });
+    await waitFor(() => expect(addrs(container, 'left').length).toBe(20));
+    await new Promise((r) => setTimeout(r, 30));
+    const centerCalls2 = scrollSpy.mock.calls.filter(
+      (c) => (c[0] as ScrollIntoViewOptions)?.block === 'center',
+    ).length;
+    expect(centerCalls2).toBe(centerCalls1);
+
+    // 再次显式点击（新 seq）仍能触发跳转
+    fireEvent.click(nextBtn);
+    const centerCalls3 = scrollSpy.mock.calls.filter(
+      (c) => (c[0] as ScrollIntoViewOptions)?.block === 'center',
+    ).length;
+    expect(centerCalls3).toBeGreaterThan(centerCalls2);
+  });
+});

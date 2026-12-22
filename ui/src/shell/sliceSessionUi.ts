@@ -122,6 +122,11 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
   },
 
   saveAsForTab(tabId) {
+    const found = get().findTab(tabId);
+    if (found?.tab.kind === 'patch') {
+      get().setNotice('补丁预览标签不支持另存为命名会话');
+      return;
+    }
     set({ saveAsPrompt: { tabId } });
   },
 

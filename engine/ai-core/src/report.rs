@@ -439,6 +439,18 @@ pub enum DisplayFilter {
     Matches,
 }
 
+/// 表格报告行显示过滤（All/Mismatches/Matches 统一口径；Context 对表格按 All 处理）
+pub(crate) fn table_row_display_keeps(
+    display: DisplayFilter,
+    kind: crate::table::TableRowKind,
+) -> bool {
+    match display {
+        DisplayFilter::Matches => kind == crate::table::TableRowKind::Same,
+        DisplayFilter::Mismatches => kind != crate::table::TableRowKind::Same,
+        DisplayFilter::All | DisplayFilter::Context => true,
+    }
+}
+
 /// 文件夹显示过滤（FR-RPT-002 文件夹 display 标志集）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DirDisplayFilter {
@@ -832,9 +844,9 @@ impl ReportRenderer for SummaryRenderer {
                     s.summary.removed_rows,
                     s.summary.unimportant_rows
                 ));
-                if opts.display != DisplayFilter::Matches {
+                {
                     for row in &s.rows {
-                        if row.kind == crate::table::TableRowKind::Same {
+                        if !table_row_display_keeps(opts.display, row.kind) {
                             continue;
                         }
                         out.push_str(&format!(
@@ -1744,6 +1756,9 @@ fn html_table(out: &mut String, s: &TableSnapshot, opts: &ReportOptions) {
     }
     out.push_str("</tr>\n");
     for row in &s.rows {
+        if !table_row_display_keeps(opts.display, row.kind) {
+            continue;
+        }
         let class = match row.kind {
             crate::table::TableRowKind::Same => "same",
             crate::table::TableRowKind::Changed => {
@@ -2082,6 +2097,9 @@ impl ReportRenderer for XmlRenderer {
                 }
                 out.push_str("</columns>\n<rows>\n");
                 for row in &s.rows {
+                    if !table_row_display_keeps(opts.display, row.kind) {
+                        continue;
+                    }
                     out.push_str(&format!("  <row kind=\"{}\"", row.kind.as_str()));
                     if let Some(l) = row.left {
                         out.push_str(&format!(" leftRow=\"{l}\""));
@@ -2378,6 +2396,9 @@ impl ReportRenderer for CsvRenderer {
                 }
                 out.push_str(&csv_row(&header, d));
                 for row in &s.rows {
+                    if !table_row_display_keeps(opts.display, row.kind) {
+                        continue;
+                    }
                     let mut cells = vec![
                         row.kind.as_str().to_string(),
                         row.left.map(|v| v.to_string()).unwrap_or_default(),
@@ -2608,7 +2629,7 @@ impl ReportRenderer for ListRenderer {
             ReportSnapshot::Table(s) => {
                 out.push_str(&format!("{}\n", effective_title(snap, opts)));
                 for row in &s.rows {
-                    if row.kind == crate::table::TableRowKind::Same {
+                    if !table_row_display_keeps(opts.display, row.kind) {
                         continue;
                     }
                     out.push_str(&format!(
@@ -3038,9 +3059,7 @@ impl ReportRenderer for SideBySideRenderer {
                     out.push_str(&format!("{}\n", header.join(" | ")));
                 }
                 for row in &s.rows {
-                    if row.kind == crate::table::TableRowKind::Same
-                        && opts.display != DisplayFilter::All
-                    {
+                    if !table_row_display_keeps(opts.display, row.kind) {
                         continue;
                     }
                     if opts.ignore_unimportant
@@ -4270,5 +4289,73 @@ mod tests {
         let dout = render_report(&d, &cols).unwrap();
         assert!(dout.contains("leftAttr"), "{dout}");
         assert!(dout.contains("leftUid"), "{dout}");
+    }
+
+    #[test]
+    fn table_report_display_matches_mismatches_all_consistent_across_layouts() {
+        let model = diff_tables(
+            "id,v\n1,same1\n2,old2\n",
+            "id,v\n1,same1\n2,new2\n",
+            &TableDiffOptions::default(),
+        )
+        .unwrap();
+        let snap = ReportSnapshot::Table(TableSnapshot {
+            left_label: "l.csv".into(),
+            right_label: "r.csv".into(),
+            columns: model.columns.clone(),
+            rows: model.rows.clone(),
+            summary: model.summary,
+            has_header: true,
+        });
+        for layout in [
+            ReportLayout::Summary,
+            ReportLayout::Csv,
+            ReportLayout::Html,
+            ReportLayout::Xml,
+            ReportLayout::List,
+        ] {
+            let only_same = render_report(
+                &snap,
+                &ReportOptions {
+                    layout,
+                    display: DisplayFilter::Matches,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let (same_tok, diff_tok) = if layout == ReportLayout::Summary {
+                ("[same]", "[changed]")
+            } else if layout == ReportLayout::List {
+                ("same\t", "changed\t")
+            } else {
+                ("same1", "new2")
+            };
+            assert!(
+                only_same.contains(same_tok),
+                "{layout:?} Matches 必须含相同行: {only_same}"
+            );
+            assert!(
+                !only_same.contains(diff_tok),
+                "{layout:?} Matches 不得含差异行: {only_same}"
+            );
+
+            let only_diff = render_report(
+                &snap,
+                &ReportOptions {
+                    layout,
+                    display: DisplayFilter::Mismatches,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                only_diff.contains(diff_tok),
+                "{layout:?} Mismatches 必须含差异行: {only_diff}"
+            );
+            assert!(
+                !only_diff.contains(same_tok),
+                "{layout:?} Mismatches 不得含相同行: {only_diff}"
+            );
+        }
     }
 }

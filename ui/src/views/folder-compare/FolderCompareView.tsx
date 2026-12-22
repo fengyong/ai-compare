@@ -1066,7 +1066,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     }
     items.push({
       label: '解除手动对齐',
-      disabled: alignBusy || (!row?.left && !row?.right),
+      disabled: alignBusy || !row?.left || !row?.right,
       onSelect: () => {
         if (row) void runManualUnalign(row);
       },

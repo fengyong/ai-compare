@@ -115,11 +115,13 @@ function HexPane({
   // 代际不符的应答（含错误）一律丢弃；重置方接管 inFlight 所有权。
   const reqGenRef = useRef(0);
   const navCursorRef = useRef(-1);
+  const lastHandledNavSeqRef = useRef(0);
 
   const visibleLines = useMemo(() => filterHexLines(lines, filterMode), [lines, filterMode]);
 
   useEffect(() => {
-    if (!navRequest) return;
+    if (!navRequest || navRequest.seq === lastHandledNavSeqRef.current) return;
+    lastHandledNavSeqRef.current = navRequest.seq;
     const diffPos = visibleLines
       .map((l, i) => (hexLineHasDiff(l.status) ? i : -1))
       .filter((i) => i >= 0);

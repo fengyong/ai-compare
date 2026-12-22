@@ -3267,60 +3267,6 @@ async fn rules_effective_response(
 
 /// report/generate：dir/text/merge/table/hex 会话均可出报告。
 /// 应答 content 为本块内容（offset/limit 分块流；缺省全量）。
-/// 目录报告扩展列元数据补全（attributes/owner/group）：
-/// 会话比较判据未开 compareAttributes/unixMeta 时 DirRow 的扩展字段为 None，
-/// 报告显式勾选这些列时按真实 VFS stat 补齐，避免“勾选了却输出空单元格”。
-/// owner/group 显示数值 UID/GID（报告头与 UI 标签已注明）。
-#[allow(clippy::too_many_arguments)]
-async fn enrich_dir_rows_meta(
-    vfs: &dyn ai_vfs::VfsProvider,
-    rows: &mut [ai_protocol::DirRow],
-    left_root: Option<&ai_vfs::VfsPath>,
-    right_root: Option<&ai_vfs::VfsPath>,
-    need_attr: bool,
-    need_owner: bool,
-    need_group: bool,
-) {
-    for row in rows.iter_mut() {
-        for side_left in [true, false] {
-            let root = if side_left { left_root } else { right_root };
-            let Some(root) = root else { continue };
-            let side_info = if side_left {
-                row.left.as_mut()
-            } else {
-                row.right.as_mut()
-            };
-            let Some(si) = side_info else { continue };
-            let want_attr = need_attr && si.attribute.is_none();
-            let want_uid = need_owner && si.uid.is_none();
-            let want_gid = need_group && si.gid.is_none();
-            if !want_attr && !want_uid && !want_gid {
-                continue;
-            }
-            let rel = if side_left {
-                row.left_path.clone().unwrap_or_else(|| row.id.clone())
-            } else {
-                row.right_path.clone().unwrap_or_else(|| row.id.clone())
-            };
-            if rel.is_empty() {
-                continue;
-            }
-            let vp = root.join(&rel);
-            if let Ok(st) = vfs.stat(&vp).await {
-                if want_attr {
-                    si.attribute = Some(ai_vfs::dos_attr::to_letters(st.dos_attrs));
-                }
-                if want_uid {
-                    si.uid = st.uid;
-                }
-                if want_gid {
-                    si.gid = st.gid;
-                }
-            }
-        }
-    }
-}
-
 async fn report_generate(
     params: Option<serde_json::Value>,
     ctx: &HandlerCtx,
@@ -3374,7 +3320,7 @@ async fn report_generate(
                     (Vec::new(), ai_core::DirReportStats::default())
                 };
                 if need_extra {
-                    enrich_dir_rows_meta(
+                    ai_dir::enrich_dir_rows_meta(
                         ctx.vfs.as_ref(),
                         &mut raw_rows,
                         left_vp.as_ref(),
@@ -6773,10 +6719,9 @@ mod p9_tests {
             std::fs::create_dir_all(&r).unwrap();
             std::fs::write(l.join("a.txt"), b"same").unwrap();
             std::fs::write(r.join("a.txt"), b"same").unwrap();
-            let exp_uid = std::fs::metadata(l.join("a.txt"))
-                .unwrap()
-                .uid()
-                .to_string();
+            let meta = std::fs::metadata(l.join("a.txt")).unwrap();
+            let exp_uid = meta.uid().to_string();
+            let exp_gid = meta.gid().to_string();
             let _ = dir_open(
                 Some(json!({
                     "sessionId": "dcol", "left": l.to_string_lossy(), "right": r.to_string_lossy(),
@@ -6801,11 +6746,94 @@ mod p9_tests {
                 }
                 _ => String::new(),
             };
-            assert!(
-                content.contains(&exp_uid),
-                "未开 unixMeta 判据时报告 owner 列仍应补出真实 UID {exp_uid}: {content}"
-            );
+            let mut lines = content.lines();
+            let first = lines.next().unwrap_or("");
+            let sep = if first.contains(" | ") { " | " } else { "," };
+            let header: Vec<&str> = first.split(sep).map(|h| h.trim_matches('"')).collect();
+            let row_line = lines.find(|l| l.contains("a.txt")).expect("含 a.txt 行");
+            let cells: Vec<&str> = row_line.split(sep).map(|c| c.trim_matches('"')).collect();
+            let col = |name: &str| {
+                let idx = header.iter().position(|h| *h == name).expect("表头列存在");
+                cells.get(idx).copied().unwrap_or("")
+            };
+            assert_eq!(col("leftUid"), exp_uid, "左 UID 列精确值: {row_line}");
+            assert_eq!(col("rightUid"), exp_uid, "右 UID 列精确值: {row_line}");
+            assert_eq!(col("leftGid"), exp_gid, "左 GID 列精确值: {row_line}");
+            assert_eq!(col("rightGid"), exp_gid, "右 GID 列精确值: {row_line}");
         }
+    }
+
+    #[tokio::test]
+    async fn unalign_on_normal_paired_diff_row_is_noop_and_never_marks_same() {
+        let c = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let l = dir.path().join("L");
+        let r = dir.path().join("R");
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(l.join("a.txt"), b"AAA").unwrap();
+        std::fs::write(r.join("a.txt"), b"BBB").unwrap();
+        let _ = dispatch(
+            "dir/open",
+            Some(json!({
+                "sessionId": "unorm", "left": l.to_string_lossy(), "right": r.to_string_lossy(),
+                "depth": 1, "lazyScan": true,
+                "criteria": {"contentCompare": "always", "contentMethod": "binary"}
+            })),
+            &c,
+            &ai_dir::CancelFlag::new(),
+            chan().0,
+        )
+        .await;
+
+        let read_status = async || -> String {
+            let rep = report_generate(
+                Some(json!({"sessionId": "unorm", "layout": "csv", "columns": {"size": false, "timestamp": false}})),
+                &c,
+            ).await.expect("report ok");
+            let content = match rep {
+                Handled::Value(v) => v["content"].as_str().unwrap_or("").to_string(),
+                Handled::WithNotifications { response, .. } => {
+                    response["content"].as_str().unwrap_or("").to_string()
+                }
+                _ => String::new(),
+            };
+            let row_line = content
+                .lines()
+                .find(|l| l.contains("a.txt"))
+                .expect("报告含 a.txt 行")
+                .to_string();
+            let sep = if row_line.contains(" | ") { " | " } else { "," };
+            let cells: Vec<&str> = row_line.split(sep).map(|c| c.trim_matches('"')).collect();
+            cells.get(1).copied().unwrap_or("").to_string()
+        };
+
+        let before = read_status().await;
+        assert_ne!(
+            before, "same",
+            "前置：a.txt 应为差异状态而非 same: {before}"
+        );
+        let u = dispatch(
+            "dir/align",
+            Some(json!({"sessionId": "unorm", "unalign": "a.txt"})),
+            &c,
+            &ai_dir::CancelFlag::new(),
+            chan().0,
+        )
+        .await
+        .expect("dir/align ok");
+        let updated = match &u {
+            Handled::Value(v) => v["updatedRows"].as_u64(),
+            Handled::WithNotifications { response, .. } => response["updatedRows"].as_u64(),
+            _ => None,
+        };
+        assert_eq!(updated, Some(0), "普通配对行 unalign 更新行数应为 0: {u:?}");
+        let after = read_status().await;
+        assert_eq!(
+            before, after,
+            "普通配对行 unalign 不得改动状态（绝不误标 Same）"
+        );
+        assert_ne!(after, "same", "unalign 后差异行不得变成 same");
     }
 }
 

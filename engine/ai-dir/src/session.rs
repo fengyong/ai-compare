@@ -1896,11 +1896,10 @@ impl DirModel {
             pair_roles(&st, id)
         };
         let Some((survivor, absorbed)) = roles else {
-            // 未参与配对：按孤立项重判（保持旧语义）
-            let changed = self.rejudge_solo(id).await as u32;
-            let _ = self.rev.fetch_add(1, Ordering::SeqCst);
-            self.notify.notify_waiters();
-            return Ok(changed);
+            // 非手动对齐配对（普通同名配对或孤立行）：不拆分、不调用 rejudge_solo
+            // （rejudge_solo 对双侧存在硬编码判 Same，会把未比较的差异行误标为相同！）。
+            // “解除手动对齐”只对 merge_pair 产生的手动配对生效。
+            return Ok(0);
         };
         {
             let mut st = self.state.lock().expect("模型锁");

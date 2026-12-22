@@ -148,8 +148,10 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
       const st = useShell.getState();
       const win = st.windows.find((w) => w.id === st.activeWindowId);
       const tab = win?.tabs.find((t) => t.id === win.activeTabId);
-      if (!tab || tab.kind === 'home') {
-        ctx.notice('当前标签不是会话，无法另存');
+      if (!tab || tab.kind === 'home' || tab.kind === 'patch') {
+        ctx.notice(
+          tab?.kind === 'patch' ? '补丁预览标签不支持另存为命名会话' : '当前标签不是会话，无法另存',
+        );
         return;
       }
       st.saveAsForTab(tab.id);

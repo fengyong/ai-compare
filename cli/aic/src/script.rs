@@ -717,23 +717,27 @@ fn parse_command_tokens(no: usize, tokens: &[String]) -> Result<Cmd, String> {
                 // 未识别参数一律报错拒绝（绝不静默忽略后按默认执行删除）。
                 let tb = tok.as_bytes();
                 if tb.len() >= 11 && tb[..11].eq_ignore_ascii_case(b"recyclebin=") {
+                    if recyclebin.is_some() {
+                        return Err(parse_err(
+                            no,
+                            "DELETE 不允许重复指定 recyclebin 参数（为避免 yes/no 覆盖歧义，已拒绝删除）",
+                        ));
+                    }
                     recyclebin = Some(tok[11..].to_string());
                     continue;
                 }
-                match split_kv(tok) {
-                    Some((k, val)) if k == "recyclebin" => recyclebin = Some(val),
-                    _ => match parse_side_sel(tok) {
-                        Some(s) if side.is_none() => side = Some(s),
-                        _ => {
-                            return Err(parse_err(
-                                no,
-                                format!(
-                                    "DELETE 无法识别的参数 `{tok}`（仅支持 recyclebin=(yes|no) 与 left|right|all），已拒绝删除"
-                                ),
-                            ))
-                        }
-                    },
+                if side.is_none() {
+                    if let Some(s) = parse_side_sel(tok) {
+                        side = Some(s);
+                        continue;
+                    }
                 }
+                return Err(parse_err(
+                    no,
+                    format!(
+                        "DELETE 无法识别的参数 `{tok}`（仅支持文档记载的 recyclebin=(yes|no) 与 left|right|all，不支持 `:` 形式），已拒绝删除"
+                    ),
+                ));
             }
             need(side.is_some(), "delete 需要 (left|right|all)")?;
             Ok(Cmd::Delete {
@@ -1391,6 +1395,9 @@ enum ScriptError {
     Syntax(String),
     LoadFail(String),
     Runtime(String),
+    /// 安全策略拒绝（如未显式 recyclebin=no 的永久删除）：立即中止脚本并返回非零退出码，
+    /// 不遵守 option stop-on-error=false 的继续语义（防止自动化把拒绝当成功继续跑后续命令）。
+    SafetyRefusal(String),
 }
 
 /// 执行脚本文本（变量注入由 opts.vars 提供；返回退出码与日志）
@@ -1412,27 +1419,33 @@ pub async fn run_script_async(src: &str, args: &[String], opts: &ScriptOptions) 
     let mut state = ScriptState::new();
     let total = lines.len();
 
-    for (idx, line) in lines.iter().enumerate() {
+    // 安全预检：在任何命令（尤其 DELETE/COPY 等破坏性命令）执行前，先对所有顶层逻辑行
+    // 做纯函数语法解析。parse_command 纯函数、变量表 extra 在执行循环中不变，结果确定。
+    // 边界：IfExists 的内嵌子命令在运行时才拼入解析、LOAD 文件不存在属运行期 LoadFail，
+    // 二者仍按原语义在执行到该行时终止（此处保证“语法错误不在删除一部分后才报”）。
+    let mut pre_parsed: Vec<(String, Cmd)> = Vec::with_capacity(total);
+    for line in &lines {
         let substituted = substitute_vars(&line.text, args, &extra);
-        let tokens = tokenize(&substituted);
-        let cmdline = tokens.join(" ");
-        let status_line = format!("[{}/{}] {}", idx + 1, total, cmdline);
-        outcome.status.push(status_line.clone());
-        if !opts.silent {
-            eprintln!("{status_line}");
-        }
-
-        let cmd = match parse_command(&LogicalLine {
+        let cmdline = tokenize(&substituted).join(" ");
+        match parse_command(&LogicalLine {
             no: line.no,
-            text: substituted.clone(),
+            text: substituted,
         }) {
-            Ok(c) => c,
+            Ok(c) => pre_parsed.push((cmdline, c)),
             Err(e) => {
                 outcome.errors.push(format!("语法错误 {e}"));
                 outcome.exit_code = EXIT_SCRIPT_SYNTAX;
                 return outcome;
             }
-        };
+        }
+    }
+
+    for (idx, (cmdline, cmd)) in pre_parsed.into_iter().enumerate() {
+        let status_line = format!("[{}/{}] {}", idx + 1, total, cmdline);
+        outcome.status.push(status_line.clone());
+        if !opts.silent {
+            eprintln!("{status_line}");
+        }
 
         match exec_cmd(&mut state, cmd, opts, &mut outcome).await {
             Ok(()) => {}
@@ -1454,6 +1467,11 @@ pub async fn run_script_async(src: &str, args: &[String], opts: &ScriptOptions) 
                     outcome.exit_code = EXIT_ERROR;
                     return outcome;
                 }
+            }
+            Err(ScriptError::SafetyRefusal(m)) => {
+                outcome.errors.push(m);
+                outcome.exit_code = EXIT_ERROR;
+                return outcome;
             }
         }
     }
@@ -1576,12 +1594,12 @@ async fn exec_cmd(
             match recyclebin.as_deref() {
                 Some(rb) if rb.eq_ignore_ascii_case("no") => {}
                 Some(rb) => {
-                    return Err(ScriptError::Runtime(format!(
+                    return Err(ScriptError::SafetyRefusal(format!(
                         "DELETE recyclebin={rb} 需要系统回收站支持（当前未接入，已拒绝删除以保护文件）；如确认永久删除请显式传 recyclebin=no"
                     )))
                 }
                 None => {
-                    return Err(ScriptError::Runtime(
+                    return Err(ScriptError::SafetyRefusal(
                         "DELETE 未显式传 recyclebin=no：为防止意外永久删除已拒绝执行（如确认永久删除请显式传 recyclebin=no）".into(),
                     ))
                 }
@@ -1719,10 +1737,17 @@ async fn exec_load(
                 read_snapshot_header(Path::new(left))
                     .ok()
                     .map(|h| h.base)
-                    .filter(|b| !b.is_empty() && Path::new(b).is_dir())
+                    .filter(|b| !b.is_empty())
             } else {
                 None
             };
+            if let Some(b) = &snap_base {
+                if !Path::new(b).is_dir() {
+                    return Err(ScriptError::LoadFail(format!(
+                        "快照记录的源基文件夹不可用（拒绝静默配对到无关目录）: {b}；请显式 load <快照> <目标文件夹>"
+                    )));
+                }
+            }
             match snap_base {
                 Some(b) => b,
                 None => match &state.session {
@@ -1752,8 +1777,21 @@ async fn exec_load(
     let rp_raw = VfsPath::parse(right_s)
         .map_err(|e| ScriptError::LoadFail(format!("路径不合法 {right_s}: {e}")))?;
     // 目录会话根：裸归档文件根转显式容器 URI（zip://...! / aicss://...!），子路径全带 scheme
-    let lp = ai_vfs::canonical_dir_session_root(&lp_raw);
-    let rp = ai_vfs::canonical_dir_session_root(&rp_raw);
+    let right_is_snap_file_early = !right_s.contains("://") && is_snapshot_file(Path::new(right_s));
+    // 快照文件以显式 aicss:// 容器 URI 挂载（凭内容 magic 而非扩展名，自定义后缀 .snap 亦可挂载）；
+    // 非快照目录/裸归档走 canonical_dir_session_root。
+    let lp = if left_is_snap_file {
+        VfsPath::parse(&format!("aicss://{}!", snapshot_abs_base_string(left)))
+            .map_err(|e| ScriptError::LoadFail(format!("快照挂载 URI 不合法 {left}: {e}")))?
+    } else {
+        ai_vfs::canonical_dir_session_root(&lp_raw)
+    };
+    let rp = if right_is_snap_file_early {
+        VfsPath::parse(&format!("aicss://{}!", snapshot_abs_base_string(right_s)))
+            .map_err(|e| ScriptError::LoadFail(format!("快照挂载 URI 不合法 {right_s}: {e}")))?
+    } else {
+        ai_vfs::canonical_dir_session_root(&rp_raw)
+    };
     let ls = state
         .vfs
         .stat(&lp)
@@ -3117,6 +3155,16 @@ struct SnapshotJob<'a> {
     output: Option<&'a str>,
 }
 
+fn snapshot_abs_base_string(raw: &str) -> String {
+    if raw.contains("://") {
+        return raw.to_string();
+    }
+    std::fs::canonicalize(raw)
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|_| std::path::absolute(raw).map(|p| p.to_string_lossy().into_owned()))
+        .unwrap_or_else(|_| raw.to_string())
+}
+
 async fn exec_snapshot(
     state: &mut ScriptState,
     job: SnapshotJob<'_>,
@@ -3141,7 +3189,7 @@ async fn exec_snapshot(
     let mut items: Vec<SnapshotItem> = Vec::new();
     let snap_base: String;
     if let Some(single) = path {
-        snap_base = single.clone();
+        snap_base = snapshot_abs_base_string(&single);
         let root = VfsPath::parse(&single)
             .map_err(|e| ScriptError::LoadFail(format!("快照 path 不合法 {single}: {e}")))?;
         let st = state
@@ -3194,12 +3242,11 @@ async fn exec_snapshot(
             .dir_parts()
             .map(|(_, r, ..)| r)
             .unwrap_or_else(|| VfsPath::parse("/").unwrap());
-        snap_base = if matches!(side, SideSel::Right) {
+        snap_base = snapshot_abs_base_string(if matches!(side, SideSel::Right) {
             right_root.as_str()
         } else {
             left_root.as_str()
-        }
-        .to_string();
+        });
         for i in selected_indices(state, arena) {
             let row = &arena[i];
             if row.rel_path.is_empty() {
@@ -3416,7 +3463,7 @@ fn resolve_snapshot_target(output: &str) -> Result<String, ScriptError> {
             target.trim_end_matches('/')
         );
     } else if target.to_ascii_lowercase().ends_with(".bcss") {
-        return Err(ScriptError::Runtime(
+        return Err(ScriptError::SafetyRefusal(
             "SNAPSHOT 的 output 扩展名 .bcss 属于 BC 专有二进制格式；自有开放快照请使用 .aicss（或省略扩展名自动加 .aicss）".into(),
         ));
     }
@@ -4072,7 +4119,7 @@ mod tests {
         assert!(matches!(parse_one("COPY left->right"), Cmd::Copy { .. }));
         assert!(matches!(parse_one("moveto right out/"), Cmd::MoveTo { .. }));
         assert!(matches!(
-            parse_one("delete recyclebin:no all"),
+            parse_one("delete recyclebin=no all"),
             Cmd::Delete { .. }
         ));
         assert!(matches!(
@@ -5212,5 +5259,151 @@ mod tests {
             ".bcss 输出扩展名必须拒绝: {out4:?}"
         );
         assert!(!bad_out.exists());
+    }
+
+    #[test]
+    fn delete_safety_refusal_exit_code_nonzero_and_stops_script_and_syntax_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = dir.path().join("L");
+        let r = dir.path().join("R");
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(l.join("a.txt"), b"x").unwrap();
+        let ls = l.display().to_string();
+        let rs = r.display().to_string();
+
+        // 拒绝的删除：非零退出码、文件保留、后续命令不再执行
+        let out = run(
+            &format!("load {ls} {rs}\nselect all\ndelete left\nmkdir left afterreject\n"),
+            &[],
+        );
+        assert_eq!(
+            out.exit_code,
+            crate::EXIT_ERROR,
+            "安全拒绝必须非零退出码: {out:?}"
+        );
+        assert!(l.join("a.txt").exists(), "被拒删除不得删文件");
+        assert!(
+            !l.join("afterreject").exists(),
+            "被拒删除后不得继续执行后续 mkdir"
+        );
+
+        // 重复键（yes+no 或 no+yes）语法错误拒绝（106）且不删文件
+        for dup in [
+            "recyclebin=yes recyclebin=no",
+            "recyclebin=no recyclebin=yes",
+        ] {
+            let out_d = run(
+                &format!("load {ls} {rs}\nselect all\ndelete {dup} left\n"),
+                &[],
+            );
+            assert_eq!(
+                out_d.exit_code, EXIT_SCRIPT_SYNTAX,
+                "重复 recyclebin 必须 106: {out_d:?}"
+            );
+            assert!(l.join("a.txt").exists(), "重复参数不得永久删除");
+        }
+
+        // 冒号形式 recyclebin:no / Recyclebin:no 不支持（文档只写 =）：106 拒绝且不删文件
+        for colon in ["recyclebin:no", "Recyclebin:no"] {
+            let out_c = run(
+                &format!("load {ls} {rs}\nselect all\ndelete {colon} left\n"),
+                &[],
+            );
+            assert_eq!(
+                out_c.exit_code, EXIT_SCRIPT_SYNTAX,
+                "冒号形式必须 106 拒绝: {out_c:?}"
+            );
+            assert!(l.join("a.txt").exists(), "冒号形式不得永久删除");
+        }
+    }
+
+    #[test]
+    fn syntax_precheck_prevents_partial_deletion_before_late_syntax_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = dir.path().join("L");
+        let r = dir.path().join("R");
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(l.join("a.txt"), b"keep me").unwrap();
+        let ls = l.display().to_string();
+        let rs = r.display().to_string();
+        // 第 3 行显式 recyclebin=no 本可删文件，第 4 行才是语法错误 → 预检应先拦下整份脚本 0 执行
+        let out = run(
+            &format!(
+                "load {ls} {rs}\nselect all\ndelete recyclebin=no left\ndelete left bogus-token\n"
+            ),
+            &[],
+        );
+        assert_eq!(out.exit_code, EXIT_SCRIPT_SYNTAX);
+        assert!(
+            l.join("a.txt").exists(),
+            "语法预检失败不得有任何前序破坏性命令先执行"
+        );
+    }
+
+    #[test]
+    fn snapshot_relative_path_base_stored_absolute_and_deleted_base_refuses_fallback() {
+        let rel_parent = Path::new("target").join(format!(
+            "snap_rel_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&rel_parent).unwrap();
+        assert!(!rel_parent.is_absolute());
+        let l_dir = rel_parent.join("L");
+        std::fs::create_dir_all(&l_dir).unwrap();
+        std::fs::write(l_dir.join("f.txt"), b"original").unwrap();
+        let canonical_l = std::fs::canonicalize(&l_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let snap_holder = tempfile::tempdir().unwrap();
+        let snap_file = snap_holder.path().join("s.aicss");
+        let rel_str = l_dir.to_string_lossy().into_owned();
+        let snap_s = snap_file.to_string_lossy().into_owned();
+
+        let out = run(
+            &format!("snapshot save-crc path:{rel_str} output:{snap_s}\n"),
+            &[],
+        );
+        assert_eq!(
+            out.exit_code, EXIT_SAME,
+            "相对 path 快照应写出成功: {out:?}"
+        );
+        let h = read_snapshot_header(&snap_file).unwrap();
+        assert_eq!(
+            h.base, canonical_l,
+            "头部 base 必须存绝对路径而非相对字符串"
+        );
+        let _ = std::fs::remove_dir_all(&rel_parent);
+
+        // 新脚本进程先 load 一个无关目录会话（残留 right_s），再单路径 load 快照：
+        // 源基目录已被删 → 必须报错拒绝自动配对，绝不回退配对到无关残留目录
+        let root = tempfile::Builder::new()
+            .prefix("aic_unrel_")
+            .tempdir()
+            .unwrap()
+            .keep();
+        let u1 = root.join("U1");
+        let u2 = root.join("U2");
+        std::fs::create_dir_all(&u1).unwrap();
+        std::fs::create_dir_all(&u2).unwrap();
+        std::fs::write(u1.join("decoy.txt"), b"decoy").unwrap();
+        let un_s2 = u2.display().to_string();
+        let script_out = run(
+            &format!("load {un_s2} {un_s2}\nload {snap_s}\nfolder-report layout:stats\n"),
+            &[],
+        );
+        assert!(
+            script_out
+                .errors
+                .iter()
+                .any(|e| e.contains("源基文件夹不可用")),
+            "源基已删的快照必须显式报错不静默配错: {script_out:?}"
+        );
     }
 }

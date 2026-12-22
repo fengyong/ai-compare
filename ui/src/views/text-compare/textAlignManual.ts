@@ -36,10 +36,20 @@ export function addManualAnchor(
   rightLine0: number,
 ): TextManualAlignSpec {
   const n = normalizeManual(m);
-  n.alignAnchors.push({
+  const next = {
     left: { start: Math.max(0, leftLine0), end: Math.max(0, leftLine0) + 1 },
     right: { start: Math.max(0, rightLine0), end: Math.max(0, rightLine0) + 1 },
-  });
+  };
+  // 引擎 validate 要求左右起点均严格单调不重叠：剔除与新锚点交叉/重叠或破坏顺序的旧锚点，
+  // 按 left.start 排序。旧集合原本两两合法，剔除冲突后归纳保证恒通过引擎 validate。
+  const kept = n.alignAnchors.filter(
+    (a) =>
+      (a.left.end <= next.left.start && a.right.end <= next.right.start) ||
+      (a.left.start >= next.left.end && a.right.start >= next.right.end),
+  );
+  kept.push(next);
+  kept.sort((a, b) => a.left.start - b.left.start || a.right.start - b.right.start);
+  n.alignAnchors = kept;
   return n;
 }
 

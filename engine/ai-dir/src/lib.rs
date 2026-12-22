@@ -443,6 +443,70 @@ pub fn rows_from_arena(arena: &[DirNode]) -> Vec<DirRow> {
         .collect()
 }
 
+/// 单侧报告扩展列元数据补全（attributes/owner/group）：仅在字段缺失且报告请求时查 VFS stat。
+/// 供引擎 report/generate 与 CLI aic report 共用（避免只修一个入口）。
+pub async fn enrich_side_info(
+    vfs: &dyn ai_vfs::VfsProvider,
+    si: &mut Option<ai_protocol::SideInfo>,
+    vp: &VfsPath,
+    need_attr: bool,
+    need_uid: bool,
+    need_gid: bool,
+) {
+    let Some(info) = si else { return };
+    let want_attr = need_attr && info.attribute.is_none();
+    let want_uid = need_uid && info.uid.is_none();
+    let want_gid = need_gid && info.gid.is_none();
+    if !want_attr && !want_uid && !want_gid {
+        return;
+    }
+    if let Ok(st) = vfs.stat(vp).await {
+        if want_attr {
+            info.attribute = Some(ai_vfs::dos_attr::to_letters(st.dos_attrs));
+        }
+        if want_uid {
+            info.uid = st.uid;
+        }
+        if want_gid {
+            info.gid = st.gid;
+        }
+    }
+}
+
+/// 目录报告行扩展列补齐（引擎 RPC 入口复用）
+#[allow(clippy::too_many_arguments)]
+pub async fn enrich_dir_rows_meta(
+    vfs: &dyn ai_vfs::VfsProvider,
+    rows: &mut [ai_protocol::DirRow],
+    left_root: Option<&VfsPath>,
+    right_root: Option<&VfsPath>,
+    need_attr: bool,
+    need_owner: bool,
+    need_group: bool,
+) {
+    for row in rows.iter_mut() {
+        for side_left in [true, false] {
+            let root = if side_left { left_root } else { right_root };
+            let Some(root) = root else { continue };
+            let rel = if side_left {
+                row.left_path.clone().unwrap_or_else(|| row.id.clone())
+            } else {
+                row.right_path.clone().unwrap_or_else(|| row.id.clone())
+            };
+            if rel.is_empty() {
+                continue;
+            }
+            let vp = root.join(&rel);
+            let side = if side_left {
+                &mut row.left
+            } else {
+                &mut row.right
+            };
+            enrich_side_info(vfs, side, &vp, need_attr, need_owner, need_group).await;
+        }
+    }
+}
+
 pub fn compute_stats(arena: &[DirNode]) -> DirStats {
     let mut s = DirStats::default();
     for n in &arena[1..] {

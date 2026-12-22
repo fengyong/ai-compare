@@ -1,4 +1,5 @@
 import type { SessionKind } from '../session/model';
+import type { TableOptionsSpec } from '../protocol/generated/TableOptionsSpec';
 import type { DiffSide, DirRow } from '../protocol/types';
 import type { CloseGuardKind, PendingClose } from './closeGuard';
 
@@ -46,6 +47,8 @@ export interface TableTabData {
   left: string;
   right: string;
   sessionId: string;
+  /** 当前生效的表格比较选项（切标签重挂后按此恢复而非重置为默认） */
+  options?: TableOptionsSpec | null;
   /** 孤立项子会话的空侧；普通表格比较缺省 */
   emptySide?: DiffSide;
 }
@@ -132,6 +135,8 @@ export interface SessionLink {
 export interface PatchTabData {
   path: string;
   rootHint?: string;
+  /** 会话内补丁文本草稿（切标签卸载重挂恢复，不随命名会话持久化） */
+  draftText?: string;
 }
 
 export interface Tab {

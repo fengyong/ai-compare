@@ -267,8 +267,13 @@ async fn run_diff(
     palette: &Palette,
 ) -> Result<(), DiffOutcome> {
     let vfs = RouteFs::new();
-    let left_path = VfsPath::parse(left_s).map_err(|e| DiffOutcome::Error(e.to_string()))?;
-    let right_path = VfsPath::parse(right_s).map_err(|e| DiffOutcome::Error(e.to_string()))?;
+    // 目录对 diff：裸归档根自动规范化成显式容器 URI（恢复 CLI 裸压缩包目录比较便利）
+    let left_path = ai_vfs::canonical_dir_session_root(
+        &VfsPath::parse(left_s).map_err(|e| DiffOutcome::Error(e.to_string()))?,
+    );
+    let right_path = ai_vfs::canonical_dir_session_root(
+        &VfsPath::parse(right_s).map_err(|e| DiffOutcome::Error(e.to_string()))?,
+    );
 
     // 目录递归输出（P2：aic diff 对接目录引擎，diff -r 风格摘要）
     {
@@ -690,8 +695,10 @@ async fn run_quick(
     imp: &ImportanceOptions,
 ) -> Result<QuickVerdict, String> {
     let vfs = RouteFs::new();
-    let left = VfsPath::parse(left_s).map_err(|e| e.to_string())?;
-    let right = VfsPath::parse(right_s).map_err(|e| e.to_string())?;
+    let left =
+        ai_vfs::canonical_dir_session_root(&VfsPath::parse(left_s).map_err(|e| e.to_string())?);
+    let right =
+        ai_vfs::canonical_dir_session_root(&VfsPath::parse(right_s).map_err(|e| e.to_string())?);
     let ls = vfs.stat(&left).await.map_err(|e| e.to_string())?;
     let rs = vfs.stat(&right).await.map_err(|e| e.to_string())?;
 

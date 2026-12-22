@@ -161,3 +161,37 @@ describe('textAlignManual', () => {
     expect(calls[0].options).toBeUndefined();
   });
 });
+
+describe('addManualAnchor 单调不重叠保证（恒通过引擎 validate）', () => {
+  const assertValid = (
+    anchors: Array<{ left: { start: number; end: number }; right: { start: number; end: number } }>,
+  ) => {
+    let pl = 0;
+    let pr = 0;
+    for (const a of anchors) {
+      expect(a.left.end - a.left.start).toBe(a.right.end - a.right.start);
+      expect(a.left.start).toBeGreaterThanOrEqual(pl);
+      expect(a.right.start).toBeGreaterThanOrEqual(pr);
+      pl = a.left.end;
+      pr = a.right.end;
+    }
+  };
+
+  it('逆序添加与右区间交叉添加均输出单调有效序列', () => {
+    let m = addManualAnchor({}, 10, 1);
+    m = addManualAnchor(m, 2, 5);
+    m = addManualAnchor(m, 5, 0);
+    assertValid(m.alignAnchors!);
+    // 确定性伪随机 40 次加点后每次都检查引擎 validate 不变量
+    let seed = 12345;
+    const rnd = () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed % 40;
+    };
+    let m2 = clearManualSpec();
+    for (let i = 0; i < 40; i++) {
+      m2 = addManualAnchor(m2, rnd(), rnd());
+      assertValid(m2.alignAnchors!);
+    }
+  });
+});

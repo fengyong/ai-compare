@@ -5,6 +5,7 @@ import {
   filterTableRows,
   normalizeDelimiter,
   parseKeyColumns,
+  optionFormFromSpec,
 } from './tableOptionsModel';
 
 describe('tableOptionsModel', () => {
@@ -51,5 +52,29 @@ describe('tableOptionsModel', () => {
     expect(filterTableRows(rows, 'diff')).toHaveLength(3);
     expect(filterTableRows(rows, 'important')).toHaveLength(2);
     expect(filterTableRows(rows, 'same')).toHaveLength(1);
+  });
+});
+
+describe('分隔符 trim 与选项反推', () => {
+  it('空格分隔符与带空白填充的输入分别正确处理', () => {
+    expect(normalizeDelimiter(' ')).toBe(' ');
+    expect(normalizeDelimiter(' , ')).toBe(',');
+    expect(normalizeDelimiter('  ')).toBe(',');
+  });
+  it('optionFormFromSpec 还原 tab 分隔符与键列', () => {
+    const f = optionFormFromSpec({
+      delimiter: '\t',
+      keyColumns: [2, 0],
+      hasHeader: false,
+      columnAlign: 'byLeftName',
+      rowAlign: 'standard',
+      skewTolerance: 3,
+      caseUnimportant: true,
+      whitespace: 'ignoreAll',
+    });
+    expect(f.delimiter).toBe('\\t');
+    expect(f.keyColumnsText).toBe('2,0');
+    expect(f.hasHeader).toBe(false);
+    expect(f.caseUnimportant).toBe(true);
   });
 });

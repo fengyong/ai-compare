@@ -12,9 +12,9 @@ import type { TableOptionsSpec } from '../../protocol/generated/TableOptionsSpec
 import { S } from '../../strings';
 import { useShell, type Tab } from '../../shell/store';
 import {
-  DEFAULT_TABLE_OPTION_FORM,
   buildTableOptionsSpec,
   filterTableRows,
+  optionFormFromSpec,
   type TableDisplayFilter,
   type TableOptionForm,
 } from './tableOptionsModel';
@@ -81,11 +81,16 @@ const MAX_FULL_ROWS = 100_000;
 export function TableCompareView({
   tab,
 }: {
-  tab: Tab & { kind: 'table'; table: { left: string; right: string; sessionId: string } };
+  tab: Tab & {
+    kind: 'table';
+    table: { left: string; right: string; sessionId: string; options?: TableOptionsSpec | null };
+  };
 }) {
   const [activeSessionId, setActiveSessionId] = useState(tab.table.sessionId);
-  const [options, setOptions] = useState<TableOptionsSpec | null>(null);
-  const [optForm, setOptForm] = useState<TableOptionForm>(DEFAULT_TABLE_OPTION_FORM);
+  const [options, setOptions] = useState<TableOptionsSpec | null>(tab.table.options ?? null);
+  const [optForm, setOptForm] = useState<TableOptionForm>(() =>
+    optionFormFromSpec(tab.table.options),
+  );
   const [optPanelOpen, setOptPanelOpen] = useState(false);
   const [reopening, setReopening] = useState(false);
 
@@ -107,7 +112,8 @@ export function TableCompareView({
   const [allLoaded, setAllLoaded] = useState(false);
   const [diffCursor, setDiffCursor] = useState(-1);
   const loadingRef = useRef(false);
-  const loadingAllRef = useRef(false);
+  const loadAllGenRef = useRef(0);
+  const loadAllActiveRef = useRef(false);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const openedRef = useRef<string | null>(null);
 
@@ -174,7 +180,7 @@ export function TableCompareView({
 
   const onScroll = useCallback(() => {
     const host = hostRef.current;
-    if (!host || loadingRef.current || loadingAllRef.current || allLoaded) return;
+    if (!host || loadingRef.current || loadAllActiveRef.current || allLoaded) return;
     if (rows.length >= rowCount) return;
     if (host.scrollTop + host.clientHeight < host.scrollHeight - 200) return;
     loadingRef.current = true;
@@ -188,36 +194,39 @@ export function TableCompareView({
       });
   }, [rows.length, rowCount, loadPage, allLoaded]);
 
-  // 非“全部”过滤下拉齐所有分页，避免只过滤了首屏
+  // 非“全部”过滤下拉齐所有分页（按代际隔离并发：任何时刻最新代际都会独立完整拉取并写状态，
+  // 旧代际看到代际号过期即退出，绝不会出现旧循环取消+新循环早退导致的永久残缺）。
   useEffect(() => {
-    if (!ready || filter === 'all' || allLoaded || loadingAllRef.current) return;
-    loadingAllRef.current = true;
-    let disposed = false;
+    if (!ready || filter === 'all' || allLoaded) return;
+    const myGen = ++loadAllGenRef.current;
+    loadAllActiveRef.current = true;
     void (async () => {
       try {
-        const fetched = [...rows];
-        let offset = fetched.length;
+        const fetched: TableRow[] = [];
+        let offset = 0;
         while (offset < rowCount && offset < MAX_FULL_ROWS) {
+          if (loadAllGenRef.current !== myGen) return;
           const next = await loadPage(offset);
           if (next.length === 0) break;
           fetched.push(...next);
           offset += next.length;
         }
-        if (!disposed) {
+        if (loadAllGenRef.current === myGen) {
           setRows(fetched);
           setAllLoaded(true);
           setDiffCursor(-1);
         }
       } catch (err) {
-        if (!disposed) setError(err instanceof Error ? err.message : String(err));
+        if (loadAllGenRef.current === myGen) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        loadingAllRef.current = false;
+        if (loadAllGenRef.current === myGen) loadAllActiveRef.current = false;
       }
     })();
     return () => {
-      disposed = true;
+      if (loadAllGenRef.current === myGen) loadAllGenRef.current += 1;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, filter, allLoaded, rowCount, loadPage]);
 
   const applyOptions = async () => {
@@ -259,7 +268,9 @@ export function TableCompareView({
         windows: st.windows.map((w) => ({
           ...w,
           tabs: w.tabs.map((t) =>
-            t.id === tab.id && t.table ? { ...t, table: { ...t.table, sessionId: nextId } } : t,
+            t.id === tab.id && t.table
+              ? { ...t, table: { ...t.table, sessionId: nextId, options: spec } }
+              : t,
           ),
         })),
       }));
