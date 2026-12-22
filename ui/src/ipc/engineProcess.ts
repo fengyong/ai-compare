@@ -1,5 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { RpcClient, RpcError } from '../protocol/client';
+import type { DirAlignParams } from '../protocol/generated/DirAlignParams';
+import type { DirAlignResult } from '../protocol/generated/DirAlignResult';
+import type { PatchApplyParams } from '../protocol/generated/PatchApplyParams';
+import type { PatchApplyResult } from '../protocol/generated/PatchApplyResult';
+import type { TableOptionsSpec } from '../protocol/generated/TableOptionsSpec';
 import type {
   DirCompareContentParams,
   DirCompareContentResult,
@@ -520,15 +525,7 @@ export async function openTable(params: {
   right: string;
   /** 目录孤立项子会话的显式空侧；缺省保持普通缺失文件报错 */
   emptySide?: DiffSide;
-  options?: {
-    delimiter?: string;
-    hasHeader?: boolean;
-    keyColumns?: number[];
-    columnAlign?: string;
-    rowAlign?: string;
-    skewTolerance?: number;
-    caseUnimportant?: boolean;
-  } | null;
+  options?: TableOptionsSpec | null;
 }): Promise<{
   sessionId: string;
   rowCount: number;
@@ -755,6 +752,38 @@ export async function saveText(params: TextSaveParams): Promise<TextSaveResult |
 export async function closeSession(params: SessionCloseParams): Promise<SessionCloseResult> {
   const c = await getEngineClient();
   return c.request<SessionCloseResult>('session/close', params);
+}
+
+/** dir/align：手动对齐 / 解除对齐（FR-DIR-022）。引擎不支持（-32601）时返回 null */
+export async function alignDir(
+  params: DirAlignParams,
+): Promise<DirAlignResult | null> {
+  const c = await getEngineClient();
+  try {
+    return await c.request('dir/align', params, 60_000);
+  } catch (err) {
+    if (isMethodNotFound(err)) return null;
+    throw err;
+  }
+}
+
+/** text/patch/apply：应用（或 dryRun 校验）补丁到目标根目录；引擎不支持时返回 null */
+export async function applyPatch(
+  params: PatchApplyParams,
+): Promise<PatchApplyResult | null> {
+  const c = await getEngineClient();
+  try {
+    return await c.request('text/patch/apply', params, 120_000);
+  } catch (err) {
+    if (isMethodNotFound(err)) return null;
+    throw err;
+  }
+}
+
+/** 经 Tauri 壳 `read_text_file` 读取本地文本文件（供补丁原文件读取等无会话读取场景） */
+export async function readLocalTextFile(path: string): Promise<string> {
+  const res = await invoke<{ text: string }>('read_text_file', { path });
+  return res.text;
 }
 
 export async function shutdownEngine(): Promise<void> {

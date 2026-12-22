@@ -6,6 +6,8 @@ import {
   compareClipboardEntry,
   compareLatestClipboard,
   comparePathWithClipboard,
+  compareSelectionWithClipboard,
+  compareClipboardOnSide,
 } from './clipboardActions';
 import { activeWindowSelector, bootstrapShell, resetShellForTest, useShell } from './store';
 
@@ -72,5 +74,33 @@ describe('剪贴板比较动作（FR-CLIP-002/004）', () => {
     expect(useShell.getState().clipboardPanelOpen).toBe(true);
     useShell.getState().toggleClipboardPanel();
     expect(useShell.getState().clipboardPanelOpen).toBe(false);
+  });
+});
+
+describe('剪贴板选区与置左/置右比较（FR-CLIP-004）', () => {
+  it('选中文本作为左侧临时内容、剪贴板作为右侧打开比较', async () => {
+    await compareSelectionWithClipboard(
+      '选区一行\n第二行',
+      '/tmp/left.txt',
+      gateway('剪贴板内容'),
+      notice,
+    );
+    const tab = activeWindowSelector(useShell.getState())!.tabs.at(-1)!;
+    expect(tab.kind).toBe('text');
+    const lId = Number(tab.text!.left.path.replace('clipboard://', ''));
+    const rId = Number(tab.text!.right.path.replace('clipboard://', ''));
+    expect(clipboardStore.getText(lId)).toBe('选区一行\n第二行');
+    expect(clipboardStore.getText(rId)).toBe('剪贴板内容');
+  });
+
+  it('无选区时回落到左文件路径；剪贴板置右时顺序正确', async () => {
+    await compareSelectionWithClipboard(null, '/tmp/fallback.txt', gateway('右侧剪贴板'), notice);
+    let tab = activeWindowSelector(useShell.getState())!.tabs.at(-1)!;
+    expect(tab.text?.left.path).toBe('/tmp/fallback.txt');
+
+    await compareClipboardOnSide('right', null, '/tmp/pane.txt', gateway('剪贴板文本'), notice);
+    tab = activeWindowSelector(useShell.getState())!.tabs.at(-1)!;
+    expect(tab.text?.right.path).toMatch(/^clipboard:\/\/\d+$/);
+    expect(tab.text?.left.path).toBe('/tmp/pane.txt');
   });
 });

@@ -328,6 +328,60 @@ fn engine_stop(state: State<'_, EngineState>) -> Result<(), String> {
 /// - `file`：普通文件（可作文本比较的一侧）
 /// - `other`：存在但既不是目录也不是普通文件（socket / fifo 等）
 /// - `missing`：路径不存在或不可访问
+#[derive(serde::Serialize)]
+struct ReadTextFileResult {
+    text: String,
+}
+
+/// 读取本地文本文件（供无会话读取场景，如补丁原文件与行内容兜底）。
+/// 支持 UTF-8（含 BOM）与 UTF-16LE/BE（含 BOM），无 BOM 非 UTF-8 按有损 UTF-8 回退。
+#[tauri::command]
+fn read_text_file(path: String) -> Result<ReadTextFileResult, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取文件元数据 {path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("不是普通文件: {path}"));
+    }
+    if meta.len() > 128 * 1024 * 1024 {
+        return Err(format!("文件超过 128 MiB 上限: {path}"));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("读取文件失败 {path}: {e}"))?;
+    Ok(ReadTextFileResult {
+        text: decode_text_bytes(&bytes),
+    })
+}
+
+fn decode_text_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let body = &bytes[2..];
+        let u16s: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let body = &bytes[2..];
+        let u16s: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    let utf8 = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &bytes[3..]
+    } else {
+        bytes
+    };
+    match std::str::from_utf8(utf8) {
+        Ok(s) => s.to_string(),
+        Err(_) => String::from_utf8_lossy(utf8).into_owned(),
+    }
+}
+
 #[tauri::command]
 fn drop_probe_path(path: String) -> String {
     match std::fs::metadata(Path::new(&path)) {
@@ -596,6 +650,7 @@ pub fn run() {
             native_menu_set_enabled,
             native_menu_set_profile,
             drop_probe_path,
+            read_text_file,
             file_icons
         ])
         .setup(|app| {
@@ -620,6 +675,28 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_text_file_decodes_utf8_bom_and_utf16_and_rejects_dir() {
+        let dir = std::env::temp_dir().join(format!("aic_read_text_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p8 = dir.join("a8.txt");
+        std::fs::write(&p8, b"\xEF\xBB\xBFhello\r\nworld").unwrap();
+        let r8 = read_text_file(p8.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(r8.text, "hello\r\nworld");
+
+        let p16 = dir.join("a16.txt");
+        let mut b16 = vec![0xFF, 0xFE];
+        for u in "中文行".encode_utf16() {
+            b16.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&p16, b16).unwrap();
+        let r16 = read_text_file(p16.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(r16.text, "中文行");
+
+        assert!(read_text_file(dir.to_string_lossy().into_owned()).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     use super::*;
 
     /// 每个管道测试在独立进程组中运行；监督进程用 deadline 兜底所有阻塞点，

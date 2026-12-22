@@ -42,17 +42,16 @@ pub fn aggregate_verdicts(vs: impl IntoIterator<Item = QuickVerdict>) -> QuickVe
 }
 
 /// 基于规则的两文件判定（FR-CLI /qc 缺省模式；FR-TXT-010 重要性判等）：
-/// 1. 任一侧不是合法 UTF-8 文本 -> 二进制比较（Same / BinaryDiff）；
-/// 2. 全部 section 相等 -> Same；
+/// 1. 二进制（含 NUL）或自动编码解码失败 -> 二进制比较（Same / BinaryDiff）；
+/// 2. 全部 section 相等 -> 按原始字节是否相同 + `imp.encoding_unimportant` 判 Same / RulesDiff；
 /// 3. 任一差异 section 重要性为 Important -> RulesDiff；
 /// 4. 其余（差异全部 Unimportant/Ignored）-> Similar。
 ///
 /// `imp` 为重要性模型（FR-CLI-003 /iu 语义的开关面；ai-core 默认模型下
 /// 差异恒重要，Similar 仅在空白/大小写不重要开关开启时可达）。
 ///
-/// 编码口径：此处按严格 UTF-8 判"是否文本"，非 UTF-8 一律回退二进制比较
-/// （BC 语义：规则比较不适用于二进制）。文本会话的编码检测/选择见
-/// ai-vfs::encoding（R3-15），目录规则比较暂不跨编码判等。
+/// 编码口径：使用 `ai_vfs::decode_text`（BOM → UTF-8 → 统计检测）支持跨编码
+/// 文本规则比较；含 NUL 的二进制文件仍回退逐字节比较。
 pub async fn rules_classify_file(
     vfs: &dyn VfsProvider,
     left: &VfsPath,
@@ -61,25 +60,36 @@ pub async fn rules_classify_file(
 ) -> Result<QuickVerdict, String> {
     use ai_core::sections::{Importance, SectionKind};
 
-    let l_text = vfs.read_file_text(left).await;
-    let r_text = vfs.read_file_text(right).await;
-    let (lt, rt) = match (l_text, r_text) {
-        (Ok(l), Ok(r)) => (l, r),
-        // 非文本（或读取失败）：回退二进制判等
-        _ => {
-            let same = crate::compare::content_same(vfs, left, right, ContentHashMode::Binary)
-                .await
-                .map_err(|e| e.to_string())?;
-            return Ok(if same {
-                QuickVerdict::Same
-            } else {
-                QuickVerdict::BinaryDiff
-            });
-        }
+    let lb = vfs.read_file_bytes(left).await.map_err(|e| e.to_string())?;
+    let rb = vfs
+        .read_file_bytes(right)
+        .await
+        .map_err(|e| e.to_string())?;
+    if lb == rb {
+        return Ok(QuickVerdict::Same);
+    }
+    // 二进制嗅探（前 8KB 含 NUL 且非 UTF-16 BOM）或解码失败 -> 回退二进制判等
+    let looks_binary = |b: &[u8]| {
+        let head = &b[..b.len().min(8192)];
+        let has_bom16 = b.starts_with(&[0xFF, 0xFE]) || b.starts_with(&[0xFE, 0xFF]);
+        !has_bom16 && head.contains(&0)
     };
+    if looks_binary(&lb) || looks_binary(&rb) {
+        return Ok(if lb == rb {
+            QuickVerdict::Same
+        } else {
+            QuickVerdict::BinaryDiff
+        });
+    }
+    let l_text = ai_vfs::decode_text(&lb, None)
+        .map_err(|e| e.to_string())?
+        .text;
+    let r_text = ai_vfs::decode_text(&rb, None)
+        .map_err(|e| e.to_string())?
+        .text;
 
-    let ltab = LineTable::from_text(&lt);
-    let rtab = LineTable::from_text(&rt);
+    let ltab = LineTable::from_text(&l_text);
+    let rtab = LineTable::from_text(&r_text);
     let cfg = DiffConfig {
         importance: imp.clone(),
         ..DiffConfig::default()
@@ -91,7 +101,13 @@ pub async fn rules_classify_file(
         .iter()
         .any(|s| s.kind != SectionKind::Equal);
     if !has_diff {
-        return Ok(QuickVerdict::Same);
+        // 解码后文本完全一致，但原始字节不同（纯编码 / BOM 差异）：
+        // 由 `encoding_unimportant` 决定判基于规则相同（Same）还是重要差异（RulesDiff）。
+        return Ok(if imp.encoding_unimportant {
+            QuickVerdict::Same
+        } else {
+            QuickVerdict::RulesDiff
+        });
     }
     let any_important = keyed
         .output
@@ -221,6 +237,82 @@ mod tests {
             VfsPath::parse(lp.to_str().unwrap()).unwrap(),
             VfsPath::parse(rp.to_str().unwrap()).unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn encoding_unimportant_controls_pure_encoding_diff_and_cross_encoding() {
+        let d = tempfile::tempdir().unwrap();
+        let lp = VfsPath::parse(d.path().join("l.txt").to_str().unwrap()).unwrap();
+        let rp = VfsPath::parse(d.path().join("r.txt").to_str().unwrap()).unwrap();
+        // UTF-8 带 BOM vs 不带 BOM（文本内容完全相同）
+        vfs_local_write(d.path().join("l.txt"), b"\xEF\xBB\xBFhello\n");
+        vfs_local_write(d.path().join("r.txt"), b"hello\n");
+        let mut imp = ImportanceOptions {
+            encoding_unimportant: true,
+            ..Default::default()
+        };
+        let vfs = LocalFs::new();
+        assert_eq!(
+            rules_classify_file(&vfs, &lp, &rp, &imp).await.unwrap(),
+            QuickVerdict::Same
+        );
+        imp.encoding_unimportant = false;
+        assert_eq!(
+            rules_classify_file(&vfs, &lp, &rp, &imp).await.unwrap(),
+            QuickVerdict::RulesDiff
+        );
+        // 手动四态结果映射同步生效
+        let r = content_compare_result(
+            &vfs,
+            &lp,
+            &rp,
+            FileStatSummary::new(7, 0),
+            FileStatSummary::new(6, 0),
+            ContentCompareMethod::RulesBased,
+            &imp,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r, ContentCompareResult::ImportantDiff);
+        imp.encoding_unimportant = true;
+        let r2 = content_compare_result(
+            &vfs,
+            &lp,
+            &rp,
+            FileStatSummary::new(7, 0),
+            FileStatSummary::new(6, 0),
+            ContentCompareMethod::RulesBased,
+            &imp,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2, ContentCompareResult::RulesSame);
+
+        // UTF-16LE (带 BOM) vs UTF-8 同一中文文本：跨编码规则比较生效
+        let u16: Vec<u8> = "中文测试\n"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let mut u16bom = vec![0xFF, 0xFE];
+        u16bom.extend(u16);
+        vfs_local_write(d.path().join("l.txt"), &u16bom);
+        vfs_local_write(d.path().join("r.txt"), "中文测试\n".as_bytes());
+        imp.encoding_unimportant = true;
+        assert_eq!(
+            rules_classify_file(&vfs, &lp, &rp, &imp).await.unwrap(),
+            QuickVerdict::Same
+        );
+        imp.encoding_unimportant = false;
+        assert_eq!(
+            rules_classify_file(&vfs, &lp, &rp, &imp).await.unwrap(),
+            QuickVerdict::RulesDiff
+        );
+    }
+
+    fn vfs_local_write(p: impl AsRef<std::path::Path>, bytes: &[u8]) {
+        std::fs::write(p.as_ref(), bytes).unwrap();
     }
 
     #[test]

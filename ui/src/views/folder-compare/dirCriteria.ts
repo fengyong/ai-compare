@@ -40,6 +40,8 @@ export function criteriaFromCompareGroup(group: { [key: string]: unknown }): Com
   const tol = group['mtimeToleranceSec'];
   const mode = group['contentCompare'];
   const method = group['contentMethod'];
+  const b = (v: unknown, dflt: boolean): boolean => (typeof v === 'boolean' ? v : dflt);
+  const letters = group['attributeLetters'];
   return {
     ...DEFAULT_DIR_CRITERIA,
     mtimeToleranceSec:
@@ -48,6 +50,17 @@ export function criteriaFromCompareGroup(group: { [key: string]: unknown }): Com
         : DEFAULT_DIR_CRITERIA.mtimeToleranceSec,
     contentCompare: isContentMode(mode) ? mode : DEFAULT_DIR_CRITERIA.contentCompare,
     contentMethod: isContentMethod(method) ? method : DEFAULT_DIR_CRITERIA.contentMethod,
+    ignoreDstHour: b(
+      group['ignoreDstHour'] ?? group['ignoreDst'],
+      DEFAULT_DIR_CRITERIA.ignoreDstHour,
+    ),
+    ignoreTzHour: b(group['ignoreTzHour'], DEFAULT_DIR_CRITERIA.ignoreTzHour),
+    ignoreTimestamp: b(group['ignoreTimestamp'], false),
+    compareCase: b(group['compareCase'], DEFAULT_DIR_CRITERIA.compareCase),
+    compareAttributes: b(group['compareAttributes'], DEFAULT_DIR_CRITERIA.compareAttributes),
+    attributeLetters:
+      typeof letters === 'string' && letters.trim().length > 0 ? letters.trim() : undefined,
+    unixMeta: b(group['unixMeta'], DEFAULT_DIR_CRITERIA.unixMeta),
   };
 }
 

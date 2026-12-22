@@ -89,6 +89,7 @@ dependencies = [
  "chardetng",
  "encoding_rs",
  "miniz_oxide 0.8.9",
+ "serde_json",
  "suppaftp",
  "tempfile",
  "thiserror",

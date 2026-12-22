@@ -202,6 +202,9 @@ pub struct CompareCriteria {
     /// 忽略整小时倍数的 mtime 差异（FR-DIR-010 时区差异；默认关）
     #[serde(default)]
     pub ignore_tz_hour: bool,
+    /// 完全忽略时间戳差异（FR-DIR-010「忽略时间戳」/ 脚本 `criteria size`；缺省 false）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_timestamp: bool,
     /// 比较文件名大小写：大小写不同的对齐对判异（FR-DIR-010；默认开）
     #[serde(default = "default_true")]
     pub compare_case: bool,
@@ -215,6 +218,14 @@ pub struct CompareCriteria {
     /// 比较 Unix 元数据（权限位/uid/gid）（FR-DIR-010；默认关，可配置开关）
     #[serde(default)]
     pub unix_meta: bool,
+    /// Unix 元数据子项字母（`p` 权限 / `o` 所有者 / `g` 组；None = 全部三项）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub unix_meta_flags: Option<String>,
+    /// 指定时区偏移（毫秒）：比较前左时间加该偏移再比对（脚本 `timezone:left+6` 等）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub timezone_offset_ms: Option<i64>,
 }
 
 fn default_true() -> bool {
@@ -229,10 +240,13 @@ impl Default for CompareCriteria {
             content_method: ContentCompareMethod::Crc,
             ignore_dst_hour: true,
             ignore_tz_hour: false,
+            ignore_timestamp: false,
             compare_case: true,
             compare_attributes: false,
             attribute_letters: None,
             unix_meta: false,
+            unix_meta_flags: None,
+            timezone_offset_ms: None,
         }
     }
 }
@@ -800,6 +814,8 @@ pub enum LineAlignAlgo {
     Myers,
     Patience,
     Histogram,
+    /// 不对齐：不根据内容对齐行，第 i 行与第 i 行按位置并排（FR-TXT-011）
+    None,
 }
 
 /// 空白重要性（FR-TXT-010 空白三类的 P0 载荷；判定逻辑已实现，默认 Significant）
@@ -1008,6 +1024,14 @@ pub struct TextSectionsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub importance: Option<ImportanceOptionsSpec>,
+    /// 手动对齐/隔离/忽略全量配置：传入即替换（传 `{}` 清除全部手动配置）并全量重 diff
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub manual: Option<TextManualAlignSpec>,
+    /// 骨架对齐选项（算法/空白/大小写/行尾）：传入即更新并全量重 diff（保留语法规则折叠）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub options: Option<TextDiffOptions>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1025,6 +1049,10 @@ pub struct TextSectionsResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub line_keys: Option<Vec<LineKeysEntry>>,
+    /// 重 diff（manual/options 更新）时返回的最新统计与摘要计数
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub summary: Option<DiffSummary>,
 }
 
 /// text/sections 流式推送变体（引擎 -> UI；P0 引擎走请求/响应，类型为协议稳定预留）

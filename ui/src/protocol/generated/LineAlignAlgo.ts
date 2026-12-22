@@ -3,4 +3,4 @@
 /**
  * 行对齐算法（docs/03 §3.1.1；P0 仅 Standard（Myers O(ND) 一次性），其余为 P1）
  */
-export type LineAlignAlgo = "standard" | "myers" | "patience" | "histogram";
+export type LineAlignAlgo = "standard" | "myers" | "patience" | "histogram" | "none";

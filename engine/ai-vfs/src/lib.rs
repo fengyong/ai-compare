@@ -20,6 +20,7 @@ pub mod encoding;
 pub mod ftp;
 pub mod local;
 pub mod route;
+pub mod snapshot;
 pub mod zip;
 
 pub use crc32::INITIAL as CRC32_INITIAL;
@@ -28,6 +29,7 @@ pub use encoding::{decode as decode_text, encode as encode_text, Bom, DecodedTex
 pub use ftp::{split_ftp_uri, FtpConfig, FtpFs};
 pub use local::LocalFs;
 pub use route::{provider_for_session, RouteFs};
+pub use snapshot::{write_snapshot_file, SnapshotFs, SnapshotItem};
 pub use zip::{ZipEntry, ZipFs, ZipFsMut};
 
 /// VFS 错误（引擎上层映射为协议领域错误码）

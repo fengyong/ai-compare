@@ -100,3 +100,73 @@ export async function comparePathWithClipboard(
     notice(`${S.clip.openFailed}: ${messageOf(err)}`);
   }
 }
+
+/** FR-CLIP-004 增强：当前选区/差异块文本（无则回落左侧文件）与剪贴板文本比较 */
+export async function compareSelectionWithClipboard(
+  selectionText: string | null,
+  fallbackLeftPath: string | undefined,
+  clipboard: ClipboardGateway,
+  notice: Notice,
+): Promise<void> {
+  let clipText = '';
+  try {
+    clipText = await clipboard.readText();
+  } catch {
+    clipText = clipboardStore.list()[clipboardStore.list().length - 1]?.text ?? '';
+  }
+  if (!clipText) {
+    notice(S.clip.empty);
+    return;
+  }
+  try {
+    const right = await clipboardStore.materialize(clipboardStore.registerText(clipText));
+    let left: string;
+    if (selectionText !== null && selectionText !== '') {
+      left = await clipboardStore.materialize(clipboardStore.registerText(selectionText));
+    } else if (fallbackLeftPath) {
+      left = fallbackLeftPath;
+    } else {
+      left = await clipboardStore.materialize(clipboardStore.registerText(selectionText ?? ''));
+    }
+    await useShell.getState().openTextTab(left, right);
+    notice(S.clip.compared);
+  } catch (err) {
+    notice(`${S.clip.openFailed}: ${messageOf(err)}`);
+  }
+}
+
+/** 剪贴板文本放到指定一侧（left/right），与当前活动窗格文本（或路径）比较 */
+export async function compareClipboardOnSide(
+  side: 'left' | 'right',
+  activePaneText: string | null,
+  activePanePath: string | undefined,
+  clipboard: ClipboardGateway,
+  notice: Notice,
+): Promise<void> {
+  let clipText = '';
+  try {
+    clipText = await clipboard.readText();
+  } catch {
+    clipText = clipboardStore.list()[clipboardStore.list().length - 1]?.text ?? '';
+  }
+  if (!clipText) {
+    notice(S.clip.empty);
+    return;
+  }
+  try {
+    const clipPath = await clipboardStore.materialize(clipboardStore.registerText(clipText));
+    let otherPath: string;
+    if (activePaneText !== null && activePaneText !== '') {
+      otherPath = await clipboardStore.materialize(clipboardStore.registerText(activePaneText));
+    } else if (activePanePath) {
+      otherPath = activePanePath;
+    } else {
+      otherPath = clipPath;
+    }
+    const [l, r] = side === 'left' ? [clipPath, otherPath] : [otherPath, clipPath];
+    await useShell.getState().openTextTab(l, r);
+    notice(S.clip.compared);
+  } catch (err) {
+    notice(`${S.clip.openFailed}: ${messageOf(err)}`);
+  }
+}

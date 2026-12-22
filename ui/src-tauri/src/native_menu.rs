@@ -212,7 +212,21 @@ pub fn build_native_menu(
         app,
         &mut items,
         "text.compareWithClipboard",
-        "与剪贴板比较",
+        "与剪贴板比较（选区/差异块优先）",
+        None,
+    )?;
+    let clip_left = item(
+        app,
+        &mut items,
+        "text.clipboardToLeft",
+        "剪贴板放左侧比较",
+        None,
+    )?;
+    let clip_right = item(
+        app,
+        &mut items,
+        "text.clipboardToRight",
+        "剪贴板放右侧比较",
         None,
     )?;
     let action_menu = SubmenuBuilder::new(app, "操作")
@@ -229,6 +243,8 @@ pub fn build_native_menu(
         .item(&text_next)
         .separator()
         .item(&compare_clip)
+        .item(&clip_left)
+        .item(&clip_right)
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -238,10 +254,35 @@ pub fn build_native_menu(
     let cut = PredefinedMenuItem::cut(app, Some("剪切")).map_err(|e| e.to_string())?;
     let copy = PredefinedMenuItem::copy(app, Some("复制")).map_err(|e| e.to_string())?;
     let paste = PredefinedMenuItem::paste(app, Some("粘贴")).map_err(|e| e.to_string())?;
+    let strip_ws = item(
+        app,
+        &mut items,
+        "text.stripTrailingWs",
+        "去行尾空白（活动侧）",
+        None,
+    )?;
+    let sp_to_tab = item(
+        app,
+        &mut items,
+        "text.spacesToTabs",
+        "行首空格转 Tab（活动侧）",
+        None,
+    )?;
+    let tab_to_sp = item(
+        app,
+        &mut items,
+        "text.tabsToSpaces",
+        "Tab 转空格（活动侧）",
+        None,
+    )?;
     let edit_menu = SubmenuBuilder::new(app, "编辑")
         .item(&cut)
         .item(&copy)
         .item(&paste)
+        .separator()
+        .item(&strip_ws)
+        .item(&sp_to_tab)
+        .item(&tab_to_sp)
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -351,7 +392,22 @@ pub fn build_native_menu(
         Some("F9"),
     )?;
     let toolbar = item(app, &mut items, "app.toolbarLayout", "切换工具栏布局", None)?;
+    let disp_context = item(
+        app,
+        &mut items,
+        "text.showContext",
+        "显示：上下文折叠",
+        None,
+    )?;
+    let disp_all = item(app, &mut items, "text.showAll", "显示：全部行", None)?;
+    let disp_diff = item(app, &mut items, "text.showDiffOnly", "显示：仅差异", None)?;
+    let disp_same = item(app, &mut items, "text.showSameOnly", "显示：仅相同", None)?;
     let view_menu = SubmenuBuilder::new(app, "视图")
+        .item(&disp_context)
+        .item(&disp_all)
+        .item(&disp_diff)
+        .item(&disp_same)
+        .separator()
         .item(&wrap)
         .item(&details)
         .item(&edit_wrap)
@@ -369,9 +425,11 @@ pub fn build_native_menu(
         Some("CmdOrCtrl+Alt+C"),
     )?;
     let clip_history = item(app, &mut items, "app.clipboardHistory", "剪贴板历史", None)?;
+    let open_patch = item(app, &mut items, "app.openPatch", "打开文本补丁…", None)?;
     let tools_menu = SubmenuBuilder::new(app, "工具")
         .item(&clip_compare)
         .item(&clip_history)
+        .item(&open_patch)
         .build()
         .map_err(|e| e.to_string())?;
 

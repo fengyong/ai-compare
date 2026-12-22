@@ -17,6 +17,7 @@ import { sessionService } from '../session/service';
 import { S } from '../strings';
 import { useShell } from './store';
 import { closeGuardKind, firstPendingGuard, guardOf, hasContentEdits } from './closeGuard';
+import { generalSettings } from './generalSettings';
 import { resolveViewKind } from './settings/formatsModel';
 import { effectiveFormatsFromSettings } from './settings/formatsRuntime';
 import { effectiveRulesFor } from '../views/text-compare/rulesRuntime';
@@ -103,7 +104,7 @@ export const createWindowsSlice: StateCreator<ShellStore, [], [], WindowsSlice> 
     if (!win) return;
     // 脏标签（未落盘编辑 / 命名会话修改）逐个确认；否则下方整窗移除会
     // 静默丢弃未保存内容（FR-SES-001 / R3-05）。
-    const pending = firstPendingGuard([win]);
+    const pending = firstPendingGuard([win], generalSettings().confirmBeforeSave);
     if (pending) {
       set({ closeGuard: pending, pendingClose: { kind: 'window', windowId } });
       return;
@@ -173,6 +174,34 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
       kind: 'merge3',
       title,
       merge3: { base, left, right, sessionId: engine.newSessionId('merge3') },
+      sessionLink: opts.sessionLink,
+    };
+    set((st) => {
+      const targetId = opts.windowId ?? st.activeWindowId;
+      const activate = opts.activate !== false;
+      return {
+        windows: st.windows.map((w) =>
+          w.id === targetId
+            ? {
+                ...w,
+                tabs: [...w.tabs, tab],
+                activeTabId: activate ? id : w.activeTabId,
+                title: activate ? title : w.title,
+              }
+            : w,
+        ),
+        activeWindowId: opts.windowId ? targetId : st.activeWindowId,
+      };
+    });
+  },
+  openPatchTab(path, rootHint, opts: OpenTabOpts = {}) {
+    const id = nextTabId('patch');
+    const title = `文本补丁：${path ? basename(path) : '未命名'}`;
+    const tab: Tab = {
+      id,
+      kind: 'patch',
+      title,
+      patch: { path: path ?? '', ...(rootHint ? { rootHint } : {}) },
       sessionLink: opts.sessionLink,
     };
     set((st) => {
@@ -537,6 +566,10 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
     const left = joinPath(folder.left, leftRel);
     const right = joinPath(folder.right, rightRel);
     const emptySide = !row.leftPath ? 'left' : !row.rightPath ? 'right' : undefined;
+    if (/\.(?:patch|diff)$/i.test(left || right)) {
+      get().openPatchTab(left, folder.left || folder.right, { windowId: found.windowId });
+      return;
+    }
     const kind = resolveViewKind(effectiveFormatsFromSettings(), row.name);
     if (kind === 'external') {
       get().setNotice(S.text.externalView);
@@ -930,10 +963,20 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
   async closeTab(tabId) {
     const found = get().findTab(tabId);
     if (!found || found.tab.kind === 'home' || found.tab.closing) return;
-    const pending = guardOf(found.tab);
+    const general = generalSettings();
+    const pending = guardOf(found.tab, general.confirmBeforeSave);
     if (pending) {
       set({ closeGuard: pending });
       return;
+    }
+    if (general.closeWindowOnLastTab) {
+      const win0 = get().windows.find((w) => w.id === found.windowId);
+      const remainingNonHome =
+        win0?.tabs.filter((t) => t.id !== tabId && t.kind !== 'home').length ?? 0;
+      if (remainingNonHome === 0) {
+        await get().closeWindow(found.windowId);
+        return;
+      }
     }
     markTabsClosing(new Set([tabId]));
     await cleanupTabEngines(found.tab);
@@ -961,7 +1004,7 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
       ...win,
       tabs: win.tabs.filter((t) => t.id !== tabId && !t.pinned),
     };
-    const pending = firstPendingGuard([closing]);
+    const pending = firstPendingGuard([closing], generalSettings().confirmBeforeSave);
     if (pending) {
       set({ closeGuard: pending, pendingClose: { kind: 'others', tabId } });
       return;

@@ -49,3 +49,18 @@ describe('settings/settingsSchema（P10 两页注册）', () => {
     ); /* '无 default 的 text 字段回落空串' */
   });
 });
+
+describe('设置页不再暴露未实现/过时 phaseNote 假字段', () => {
+  it('比较/同步/通用页字段均可编辑（无 phaseNote 禁用）且默认值明确', () => {
+    for (const id of ['compare', 'sync', 'general']) {
+      const page = pageById(id);
+      for (const f of page.fields) {
+        expect(f.phaseNote, `${id}.${f.key} 不应有 phaseNote`).toBeUndefined();
+      }
+    }
+    expect(fieldDefault(COMPARE_PAGE.fields.find((f) => f.key === 'ignoreDstHour')!)).toBe(true);
+    expect(fieldDefault(pageById('sync').fields.find((f) => f.key === 'preset')!)).toBe(
+      'mirrorLeftToRight',
+    );
+  });
+});

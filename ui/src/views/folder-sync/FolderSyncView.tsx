@@ -20,7 +20,6 @@ import { ensureDirCacheAttached } from '../folder-compare/dirRowCache';
 import {
   applyStrategyToPlan,
   buildSyncPlanRows,
-  DEFAULT_SYNC_STRATEGY,
   exportSyncReportText,
   planRowsToExecuteOps,
   reportFromExecute,
@@ -32,6 +31,9 @@ import {
   type SyncStrategyUi,
 } from './syncPlan';
 import { SYNC_PRESETS, SYNC_PRESET_LABELS } from '../folder-compare/dirOps';
+import { effectiveSyncSettings } from './syncSettings';
+import { buildSyncOpenTarget } from './syncOpenModel';
+import { effectiveFormatsFromSettings } from '../../shell/settings/formatsRuntime';
 
 /**
  * 文件夹同步视图（FR-SYNC-001~005，P8）：
@@ -65,11 +67,25 @@ export function FolderSyncView({ tab }: { tab: Tab }) {
 
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [preset, setPreset] = useState<SyncPreset>('mirrorLeftToRight');
-  const [strategy, setStrategy] = useState<SyncStrategyUi>(DEFAULT_SYNC_STRATEGY);
+  const sessionNodeId = tab.sessionLink?.sessionId;
+  const [preset, setPreset] = useState<SyncPreset>(
+    () => effectiveSyncSettings(sessionNodeId).preset,
+  );
+  const [strategy, setStrategy] = useState<SyncStrategyUi>(
+    () => effectiveSyncSettings(sessionNodeId).strategy,
+  );
+
+  // 会话设置页「同步」组（global → 类型默认 → 会话覆盖）切换会话或重开时同步到视图
+  useEffect(() => {
+    const s = effectiveSyncSettings(sessionNodeId);
+    setPreset(s.preset);
+    setStrategy(s.strategy);
+  }, [sessionNodeId]);
   // 阶段状态机：setup（选方法/策略）→ plan（预览确认）→ running → report
   const [phase, setPhase] = useState<'setup' | 'plan' | 'running' | 'report'>('setup');
   const [planRows, setPlanRows] = useState<SyncPlanRow[]>([]);
+  const [warnFocusPath, setWarnFocusPath] = useState<string | null>(null);
+  const warnCursorRef = useRef(-1);
   const [overrides, setOverrides] = useState<Record<string, RowOpOverride>>({});
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [report, setReport] = useState<SyncExecReport | null>(null);
@@ -145,6 +161,32 @@ export function FolderSyncView({ tab }: { tab: Tab }) {
           : S.syncView.opsFailedMsg(err instanceof Error ? err.message : String(err)),
       );
     }
+  };
+
+  const openSyncPlanRow = async (pr: SyncPlanRow): Promise<void> => {
+    const t = buildSyncOpenTarget(folder.left, folder.right, pr, effectiveFormatsFromSettings());
+    if (!t) return;
+    const st = useShell.getState();
+    const opts = {
+      windowId: st.activeWindowId,
+      ...(t.emptySide ? { emptySide: t.emptySide } : {}),
+    };
+    if (t.kind === 'folder') st.openFolderTab(t.left, t.right, opts);
+    else if (t.kind === 'table') st.openTableTab(t.left, t.right, opts);
+    else if (t.kind === 'hex') st.openHexTab(t.left, t.right, opts);
+    else if (t.kind === 'picture') st.openPictureTab(t.left, t.right, opts);
+    else await st.openTextTab(t.left, t.right, opts);
+  };
+
+  const jumpNextWarning = () => {
+    const warnRows = planRows.filter((pr) => pr.warning);
+    if (warnRows.length === 0) return;
+    warnCursorRef.current = (warnCursorRef.current + 1) % warnRows.length;
+    const target = warnRows[warnCursorRef.current];
+    setWarnFocusPath(target.path);
+    document
+      .querySelector(`[data-sync-row="${CSS.escape(target.path)}"]`)
+      ?.scrollIntoView?.({ block: 'center' });
   };
 
   const stats = summarizeSyncPlan(planRows);
@@ -337,6 +379,15 @@ export function FolderSyncView({ tab }: { tab: Tab }) {
           <div className="aic-sync-row">
             <b>{S.syncView.planTitle}</b>
             <span className="dim">{S.syncView.planDesc}</span>
+            <button
+              type="button"
+              className="mini"
+              disabled={!planRows.some((r) => r.warning)}
+              onClick={jumpNextWarning}
+              title="跳到下一处删除/警示项"
+            >
+              下一处警示
+            </button>
           </div>
           <div className="aic-sync-stats">
             {stats.copyL2R > 0 && (
@@ -377,6 +428,10 @@ export function FolderSyncView({ tab }: { tab: Tab }) {
                 {planRows.map((pr) => (
                   <div
                     key={pr.path}
+                    data-sync-row={pr.path}
+                    onDoubleClick={() => void openSyncPlanRow(pr)}
+                    title="双击打开对应左右文件比较"
+                    style={warnFocusPath === pr.path ? { outline: '1px solid #4a90e2' } : undefined}
                     className={`aic-sync-tr${pr.warning ? ' warn' : ''}${pr.source === 'strategySkip' ? ' skipped' : ''}`}
                   >
                     <span

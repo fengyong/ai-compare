@@ -218,6 +218,7 @@ export type SessionCloseResult = null;
  */
 export const DEFAULT_DIR_CRITERIA: CompareCriteria = {
   mtimeToleranceSec: 2,
+  ignoreTimestamp: false,
   contentCompare: 'auto',
   contentMethod: 'crc',
   ignoreDstHour: true,

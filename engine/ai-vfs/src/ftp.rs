@@ -142,7 +142,18 @@ impl FtpFs {
 
     async fn connect(&self) -> Result<AsyncFtpStream, VfsError> {
         let addr = format!("{}:{}", self.config.host, self.config.port);
-        let mut stream = AsyncFtpStream::connect(&addr).await.map_err(ftp_err)?;
+        let mut stream = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            AsyncFtpStream::connect(&addr),
+        )
+        .await
+        .map_err(|_| {
+            VfsError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("ftp 连接超时（15s）: {addr}"),
+            ))
+        })?
+        .map_err(ftp_err)?;
         stream
             .login(&self.config.user, &self.config.password)
             .await
@@ -155,7 +166,12 @@ impl FtpFs {
 }
 
 fn ftp_err(e: suppaftp::FtpError) -> VfsError {
-    VfsError::Unsupported(format!("ftp: {e}"))
+    // 连接层 IO 错误（拒绝连接/DNS 失败/断链）透传为 Io，避免误报“不支持的操作”；
+    // suppaftp 的 Display 只含 io 错误与服务器状态码，不回显 PASS 密码。
+    match e {
+        suppaftp::FtpError::ConnectionError(io) => VfsError::Io(io),
+        other => VfsError::Unsupported(format!("ftp: {other}")),
+    }
 }
 
 fn not_found(path: &VfsPath) -> VfsError {
@@ -198,27 +214,33 @@ impl VfsProvider for FtpFs {
                 })
             })
             .await;
-        if let Ok((size, mdtm)) = size_mdtm {
-            let mtime_ms = mdtm.and_utc().timestamp_millis().try_into().unwrap_or(0);
-            return Ok(StatInfo {
-                size: size as u64,
-                mtime_ms,
-                kind: EntryKind::File,
-                unix_mode: None,
-                uid: None,
-                gid: None,
-                dos_attrs: 0,
-            });
+        match size_mdtm {
+            Ok((size, mdtm)) => {
+                let mtime_ms = mdtm.and_utc().timestamp_millis().try_into().unwrap_or(0);
+                return Ok(StatInfo {
+                    size: size as u64,
+                    mtime_ms,
+                    kind: EntryKind::File,
+                    unix_mode: None,
+                    uid: None,
+                    gid: None,
+                    dos_attrs: 0,
+                });
+            }
+            // 网络拒绝/超时/断链不能当成“文件不存在”：直接上抛真实 IO 错误
+            Err(e @ VfsError::Io(_)) => return Err(e),
+            Err(_) => {}
         }
-        let is_dir = self
+        let dir_probe = self
             .with_stream(move |s| {
                 let sp = sp.clone();
                 Box::pin(async move { s.list(Some(&sp)).await.map(|_| ()) })
             })
-            .await
-            .is_ok();
-        if is_dir {
-            return Ok(StatInfo::minimal(0, 0, EntryKind::Dir));
+            .await;
+        match dir_probe {
+            Ok(()) => return Ok(StatInfo::minimal(0, 0, EntryKind::Dir)),
+            Err(e @ VfsError::Io(_)) => return Err(e),
+            Err(_) => {}
         }
         Err(not_found(path))
     }
@@ -632,5 +654,33 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, VfsError::Unsupported(_)), "实际: {err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn routefs_ftp_end_to_end_lists_via_authority_prefix() {
+        use crate::route::RouteFs;
+        let port = spawn_fake_ftp(
+            "",
+            Some("type=file;size=12;modify=20261118100000; a.txt\r\ntype=dir;modify=20261118100000; sub\r\n"),
+        )
+        .await;
+        let rf = RouteFs::new();
+        let root = VfsPath::parse(&format!("ftp://u:p@127.0.0.1:{port}/pub")).unwrap();
+        let entries = rf
+            .list_dir(&root)
+            .await
+            .expect("RouteFs 应路由到 FTP 并返回条目");
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            names.contains(&"a.txt") && names.contains(&"sub"),
+            "实际条目: {names:?}"
+        );
+        // 相同 authority 的第二个子目录复用同一 FtpFs 控制连接（伪服务器只接受单控制连接）
+        let sub = VfsPath::parse(&format!("ftp://u:p@127.0.0.1:{port}/pub/sub")).unwrap();
+        let entries2 = rf
+            .list_dir(&sub)
+            .await
+            .expect("同一 authority 子路径应复用连接");
+        assert_eq!(entries2.len(), 2);
     }
 }

@@ -178,12 +178,18 @@ pub fn cmd_report(args: &[String]) -> ExitCode {
                 _ => return arg_error("--wrap-columns 需要正整数"),
             },
             "--columns" => match next(&mut i) {
-                Some(spec) => parse_columns(&spec, &mut flags),
-                None => return arg_error("--columns 需要逗号分隔列名（size,timestamp,attributes,...）"),
+                Some(spec) => {
+                    if let Err(e) = parse_columns(&spec, &mut flags) {
+                        return arg_error(&e);
+                    }
+                }
+                None => return arg_error("--columns 需要逗号分隔列名（size,timestamp,attributes,owner,group）"),
             },
             _ if next_or_eq(a, "--columns=").is_some() => {
                 let spec = next_or_eq(a, "--columns=").unwrap();
-                parse_columns(&spec, &mut flags);
+                if let Err(e) = parse_columns(&spec, &mut flags) {
+                    return arg_error(&e);
+                }
             }
             "--file-links" => flags.include_file_links = true,
             "--kind" => match next(&mut i).as_deref() {
@@ -236,7 +242,7 @@ pub fn cmd_report(args: &[String]) -> ExitCode {
     }
 }
 
-fn parse_columns(spec: &str, flags: &mut ReportFlags) {
+fn parse_columns(spec: &str, flags: &mut ReportFlags) -> Result<(), String> {
     // column-none 清除全部（FR-RPT-002）
     if spec.trim() == "none" {
         flags.columns = DirColumns {
@@ -250,22 +256,30 @@ fn parse_columns(spec: &str, flags: &mut ReportFlags) {
             owner: false,
             group: false,
         };
-        return;
+        return Ok(());
     }
     for part in spec.split(',') {
         match part.trim() {
             "size" => flags.columns.size = true,
             "timestamp" => flags.columns.timestamp = true,
             "attributes" => flags.columns.attributes = true,
-            "crc" => flags.columns.crc = true,
-            "vcs" => flags.columns.vcs = true,
-            "revision" => flags.columns.revision = true,
-            "version" => flags.columns.version = true,
             "owner" => flags.columns.owner = true,
             "group" => flags.columns.group = true,
-            _ => {}
+            "crc" | "vcs" | "revision" | "version" => {
+                return Err(format!(
+                    "列 {} 无数据源暂不支持（支持 size,timestamp,attributes,owner,group）",
+                    part.trim()
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "未知报告列 {}（支持 size,timestamp,attributes,owner,group）",
+                    part.trim()
+                ))
+            }
         }
     }
+    Ok(())
 }
 
 async fn run_report(
@@ -475,6 +489,8 @@ pub(crate) fn dir_node_to_report_row(n: &ai_dir::DirNode) -> ai_core::DirReportR
             size: i.size,
             mtime_ms: i.mtime_ms,
             attribute: i.attribute.clone(),
+            uid: i.uid,
+            gid: i.gid,
         })
     };
     ai_core::DirReportRow {

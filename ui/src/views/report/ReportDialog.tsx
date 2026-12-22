@@ -15,6 +15,7 @@ import {
   REPORT_CHUNK,
   REPORT_LAYOUT_LABELS,
   REPORT_TARGET_LABELS,
+  SUPPORTED_DIR_COLUMN_KEYS,
   buildReportParams,
   defaultReportForm,
   deliverReport,
@@ -47,17 +48,7 @@ const DIR_DISPLAY_OPTIONS: ReportDirDisplayFilter[] = [
   'rightOrphans',
 ];
 
-const COLUMN_KEYS = [
-  'size',
-  'timestamp',
-  'attributes',
-  'crc',
-  'vcs',
-  'revision',
-  'version',
-  'owner',
-  'group',
-] as const;
+const COLUMN_KEYS = SUPPORTED_DIR_COLUMN_KEYS;
 
 function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);

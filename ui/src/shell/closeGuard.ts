@@ -22,23 +22,26 @@ export function hasContentEdits(tab: Tab): boolean {
   return tab.contentDirty !== undefined && (tab.contentDirty.left || tab.contentDirty.right);
 }
 
-export function closeGuardKind(tab: Tab): CloseGuardKind | null {
+export function closeGuardKind(tab: Tab, confirmSessionSave = true): CloseGuardKind | null {
   if (tab.kind === 'home') return null;
   if (hasContentEdits(tab)) return 'content';
-  if (tab.sessionLink && tab.dirty) return 'session';
+  if (confirmSessionSave && tab.sessionLink && tab.dirty) return 'session';
   return null;
 }
 
-export function guardOf(tab: Tab): PendingGuard | null {
-  const kind = closeGuardKind(tab);
+export function guardOf(tab: Tab, confirmSessionSave = true): PendingGuard | null {
+  const kind = closeGuardKind(tab, confirmSessionSave);
   return kind === null ? null : { tabId: tab.id, kind };
 }
 
 /** 按窗口/标签顺序取第一个需要守卫的标签（批量关闭与退出逐个提示） */
-export function firstPendingGuard(windows: WindowState[]): PendingGuard | null {
+export function firstPendingGuard(
+  windows: WindowState[],
+  confirmSessionSave = true,
+): PendingGuard | null {
   for (const w of windows) {
     for (const t of w.tabs) {
-      const g = guardOf(t);
+      const g = guardOf(t, confirmSessionSave);
       if (g) return g;
     }
   }

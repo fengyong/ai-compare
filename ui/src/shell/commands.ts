@@ -5,7 +5,8 @@ import { S } from '../strings';
 import {
   captureClipboard,
   compareLatestClipboard,
-  comparePathWithClipboard,
+  compareClipboardOnSide,
+  compareSelectionWithClipboard,
 } from './clipboardActions';
 import { activeTextView } from '../views/text-compare/textViewBus';
 import { activeEditView } from '../views/text-edit/editViewBus';
@@ -92,6 +93,7 @@ export class CommandRegistry {
       'picture',
       'table',
       'hex',
+      'patch',
     ];
     const contexts = tabKinds.map((activeTabKind) => ({
       activeTabKind,
@@ -429,6 +431,13 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
   });
 
   reg.register({
+    id: 'app.openPatch',
+    title: '打开文本补丁…',
+    category: '工具',
+    run: () => useShell.getState().openPatchTab(),
+  });
+
+  reg.register({
     id: 'app.clipboardHistory',
     title: '剪贴板历史',
     category: '工具',
@@ -441,7 +450,11 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
     title: '会话报告',
     category: '会话',
     phaseNote: 'FR-RPT-001/002：报告对话框（布局/布局级选项/输出目标）',
-    when: (ctx) => ctx.activeTabKind !== null && ctx.activeTabKind !== 'home',
+    when: (ctx) =>
+      ctx.activeTabKind !== null &&
+      ctx.activeTabKind !== 'home' &&
+      ctx.activeTabKind !== 'merge' &&
+      ctx.activeTabKind !== 'patch',
     run: () => useShell.getState().openReportDialog(),
   });
 
@@ -492,6 +505,56 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
     when: textWhen,
     run: () => activeTextView()?.toggleDetails(),
   });
+  reg.register({
+    id: 'text.showContext',
+    title: '显示：上下文折叠',
+    category: '视图',
+    when: textWhen,
+    run: () => activeTextView()?.setDisplayFilter?.('context'),
+  });
+  reg.register({
+    id: 'text.showAll',
+    title: '显示：全部行',
+    category: '视图',
+    when: textWhen,
+    run: () => activeTextView()?.setDisplayFilter?.('all'),
+  });
+  reg.register({
+    id: 'text.showDiffOnly',
+    title: '显示：仅差异',
+    category: '视图',
+    when: textWhen,
+    run: () => activeTextView()?.setDisplayFilter?.('diff'),
+  });
+  reg.register({
+    id: 'text.showSameOnly',
+    title: '显示：仅相同',
+    category: '视图',
+    when: textWhen,
+    run: () => activeTextView()?.setDisplayFilter?.('same'),
+  });
+  reg.register({
+    id: 'text.stripTrailingWs',
+    title: '去行尾空白（活动侧）',
+    category: '编辑',
+    when: textWhen,
+    run: () => activeTextView()?.applyTransform?.('stripTrailing'),
+  });
+  reg.register({
+    id: 'text.spacesToTabs',
+    title: '行首空格转 Tab（活动侧）',
+    category: '编辑',
+    when: textWhen,
+    run: () => activeTextView()?.applyTransform?.('spacesToTabs'),
+  });
+  reg.register({
+    id: 'text.tabsToSpaces',
+    title: 'Tab 转空格（活动侧）',
+    category: '编辑',
+    when: textWhen,
+    run: () => activeTextView()?.applyTransform?.('tabsToSpaces'),
+  });
+
   reg.register({
     id: 'text.toggleWrap',
     title: '自动换行',
@@ -608,20 +671,56 @@ export function registerBuiltinCommands(reg: CommandRegistry): void {
 
   reg.register({
     id: 'text.compareWithClipboard',
-    title: '与剪贴板比较',
+    title: '与剪贴板比较（选区/差异块优先）',
     category: '编辑',
-    phaseNote: 'FR-CLIP-004：当前文本会话左侧文件与剪贴板文本比较',
     when: (ctx) => ctx.activeTabKind === 'text',
     run: async (ctx) => {
       const st = useShell.getState();
       const win = st.windows.find((w) => w.id === st.activeWindowId);
       const tab = win?.tabs.find((t) => t.id === win.activeTabId);
       const left = tab?.text?.left.path;
-      if (!left) {
+      const selText = activeTextView()?.selectionOrSectionText?.() ?? null;
+      if (!left && selText === null) {
         ctx.notice(S.clip.noLeftFile);
         return;
       }
-      await comparePathWithClipboard(left, ctx.clipboard, ctx.notice);
+      await compareSelectionWithClipboard(selText, left, ctx.clipboard, ctx.notice);
+    },
+  });
+  reg.register({
+    id: 'text.clipboardToLeft',
+    title: '剪贴板放左侧比较',
+    category: '操作',
+    when: (ctx) => ctx.activeTabKind === 'text',
+    run: async (ctx) => {
+      const st = useShell.getState();
+      const win = st.windows.find((w) => w.id === st.activeWindowId);
+      const tab = win?.tabs.find((t) => t.id === win.activeTabId);
+      await compareClipboardOnSide(
+        'left',
+        activeTextView()?.selectionOrSectionText?.() ?? null,
+        tab?.text?.left.path,
+        ctx.clipboard,
+        ctx.notice,
+      );
+    },
+  });
+  reg.register({
+    id: 'text.clipboardToRight',
+    title: '剪贴板放右侧比较',
+    category: '操作',
+    when: (ctx) => ctx.activeTabKind === 'text',
+    run: async (ctx) => {
+      const st = useShell.getState();
+      const win = st.windows.find((w) => w.id === st.activeWindowId);
+      const tab = win?.tabs.find((t) => t.id === win.activeTabId);
+      await compareClipboardOnSide(
+        'right',
+        activeTextView()?.selectionOrSectionText?.() ?? null,
+        tab?.text?.left.path,
+        ctx.clipboard,
+        ctx.notice,
+      );
     },
   });
 }

@@ -109,6 +109,7 @@ export function PictureCompareView({ tab }: { tab: PictureTab }) {
   const [data, setData] = useState<PictureOpenData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tolerance, setTolerance] = useState(8);
+  const [blockSize, setBlockSize] = useState(32);
   const [zoom, setZoom] = useState<ZoomState>(actualZoom());
   const [autoScale, setAutoScale] = useState(false);
   const [blinkMode, setBlinkMode] = useState<BlinkMode>('off');
@@ -142,13 +143,13 @@ export function PictureCompareView({ tab }: { tab: PictureTab }) {
           left: tab.picture.left,
           right: tab.picture.right,
           emptySide: tab.picture.emptySide,
-          options: { tolerance, block: 32 },
+          options: { tolerance, block: blockSize },
         });
         trackSession(tab.picture.sessionId, 'picture', {
           left: tab.picture.left,
           right: tab.picture.right,
           emptySide: tab.picture.emptySide,
-          options: { tolerance, block: 32 },
+          options: { tolerance, block: blockSize },
         });
         if (!disposed && seq === requestSeqRef.current) setData(r);
       } catch (err) {
@@ -162,7 +163,7 @@ export function PictureCompareView({ tab }: { tab: PictureTab }) {
     };
     // 容差变化触发重比较；openPictureIdempotent 处理 411（先 close 再 open）
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.picture.sessionId, tolerance]);
+  }, [tab.picture.sessionId, tolerance, blockSize]);
 
   // 闪烁/混合节拍（off 时停表）
   useEffect(() => {
@@ -278,6 +279,20 @@ export function PictureCompareView({ tab }: { tab: PictureTab }) {
             onChange={(e) => setTolerance(Number(e.target.value))}
           />
           <span className="val">{tolerance}</span>
+        </label>
+        <label>
+          聚合块
+          <select
+            value={blockSize}
+            onChange={(e) => setBlockSize(Number(e.target.value))}
+            title="差异聚合块边长（像素）"
+          >
+            {[8, 16, 32, 64, 128].map((b) => (
+              <option key={b} value={b}>
+                {b}px
+              </option>
+            ))}
+          </select>
         </label>
         <span className="meta sep">|</span>
         <button onClick={() => setZoom(zoomOut(zoom))} title={S.picture.zoomOutHint}>

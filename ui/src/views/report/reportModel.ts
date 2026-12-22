@@ -24,14 +24,25 @@ export const LAYOUTS_BY_KIND: Record<ReportKind, readonly ReportLayout[]> = {
   text: ['sideBySide', 'summary', 'interleaved', 'patch', 'csv', 'xml', 'html', 'stats'],
   // D2：单文件编辑与文本比较共用布局族（report/generate 按会话句柄取内容）
   edit: ['summary', 'stats', 'html'],
-  table: ['sideBySide', 'summary', 'interleaved', 'csv', 'xml', 'html', 'stats'],
-  hex: ['sideBySide', 'summary', 'interleaved', 'xml', 'html', 'stats'],
-  folder: ['sideBySide', 'summary', 'xml', 'tree', 'list', 'stats', 'html'],
-  sync: ['summary', 'list', 'stats', 'html'],
-  merge: ['summary', 'list', 'stats', 'html'],
-  merge3: ['summary', 'sideBySide', 'html', 'xml', 'stats'],
+  table: ['sideBySide', 'summary', 'html', 'csv', 'xml', 'stats'],
+  hex: ['sideBySide', 'summary', 'html', 'csv', 'xml', 'stats'],
+  folder: ['sideBySide', 'summary', 'xml', 'tree', 'list', 'stats', 'html', 'csv'],
+  sync: ['summary', 'sideBySide', 'list', 'stats', 'html'],
+  // 文件夹合并会话走 dir/mergeExecute 的执行报告，report/generate 不支持 DirMerge 句柄
+  merge: [],
+  merge3: ['summary', 'html', 'xml', 'csv', 'list', 'stats'],
   picture: ['sideBySide', 'summary', 'html'],
+  patch: [],
 };
+
+/** 有真实数据源且渲染器消费的目录报告列（crc/vcs/revision/version 引擎明确拒绝） */
+export const SUPPORTED_DIR_COLUMN_KEYS = [
+  'size',
+  'timestamp',
+  'attributes',
+  'owner',
+  'group',
+] as const;
 
 export const REPORT_LAYOUT_LABELS: Record<ReportLayout, string> = {
   sideBySide: '并排（side-by-side）',
@@ -129,7 +140,16 @@ export function buildReportParams(
   p.wrap = form.layout === 'html' && form.wrap === 'character' ? 'word' : form.wrap;
   p.wrapColumns = Math.max(1, Math.trunc(form.wrapColumns));
   p.includeFileLinks = form.includeFileLinks;
-  if (kind === 'folder' || kind === 'sync' || kind === 'merge') p.columns = { ...form.columns };
+  if (kind === 'folder' || kind === 'sync') {
+    p.columns = {
+      ...form.columns,
+      // 无数据源列强制关闭，避免旧草稿把 crc/vcs 等带进引擎触发拒绝
+      crc: false,
+      vcs: false,
+      revision: false,
+      version: false,
+    };
+  }
   return p;
 }
 

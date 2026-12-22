@@ -28,6 +28,10 @@ ignoreDstHour: boolean,
  */
 ignoreTzHour: boolean, 
 /**
+ * 完全忽略时间戳差异（FR-DIR-010「忽略时间戳」/ 脚本 `criteria size`；缺省 false）
+ */
+ignoreTimestamp?: boolean, 
+/**
  * 比较文件名大小写：大小写不同的对齐对判异（FR-DIR-010；默认开）
  */
 compareCase: boolean, 
@@ -42,4 +46,12 @@ attributeLetters?: string,
 /**
  * 比较 Unix 元数据（权限位/uid/gid）（FR-DIR-010；默认关，可配置开关）
  */
-unixMeta: boolean, };
+unixMeta: boolean, 
+/**
+ * Unix 元数据子项字母（`p` 权限 / `o` 所有者 / `g` 组；None = 全部三项）
+ */
+unixMetaFlags?: string, 
+/**
+ * 指定时区偏移（毫秒）：比较前左时间加该偏移再比对（脚本 `timezone:left+6` 等）
+ */
+timezoneOffsetMs?: number, };

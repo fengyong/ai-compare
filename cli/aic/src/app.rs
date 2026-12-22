@@ -5,7 +5,7 @@
 //!
 //! 命令面：
 //! ```text
-//! aic diff <left> <right> [--algo standard|myers|patience|histogram]
+//! aic diff <left> <right> [--algo standard|myers|patience|histogram|none]
 //!          [-w|--ignore-whitespace] [--ignore-whitespace-amount]
 //!          [--ignore-case] [--compare-eol] [-U <n>] [--color auto|always|never]
 //!          （两侧为目录时递归输出，diff -r 风格）
@@ -75,7 +75,7 @@ pub fn print_usage() {
         "aic —— ai-compare 命令行\n\
          \n\
          用法:\n  \
-         aic diff <left> <right> [--algo standard|myers|patience|histogram]\n  \
+         aic diff <left> <right> [--algo standard|myers|patience|histogram|none]\n  \
                 [-w|--ignore-whitespace] [--ignore-whitespace-amount] [--ignore-case]\n  \
                 [--compare-eol] [-U <n>] [--color auto|always|never]\n  \
                 [--rules <rules.json>] [--format-load <formats.bcpack>]\n  \
@@ -143,6 +143,7 @@ fn parse_algo(s: &str) -> Option<LineAlignAlgo> {
         "myers" => Some(LineAlignAlgo::Myers),
         "patience" => Some(LineAlignAlgo::Patience),
         "histogram" => Some(LineAlignAlgo::Histogram),
+        "none" => Some(LineAlignAlgo::None),
         _ => None,
     }
 }
@@ -170,12 +171,14 @@ pub fn parse_diff_flags(args: &[String]) -> Result<(Vec<&String>, DiffFlags), St
                 i += 1;
                 match args.get(i).map(String::as_str).and_then(parse_algo) {
                     Some(algo) => flags.opts.algo = algo,
-                    None => return Err("--algo 仅支持 standard|myers|patience|histogram".into()),
+                    None => {
+                        return Err("--algo 仅支持 standard|myers|patience|histogram|none".into())
+                    }
                 }
             }
             _ if a.starts_with("--algo=") => match parse_algo(&a["--algo=".len()..]) {
                 Some(algo) => flags.opts.algo = algo,
-                None => return Err("--algo 仅支持 standard|myers|patience|histogram".into()),
+                None => return Err("--algo 仅支持 standard|myers|patience|histogram|none".into()),
             },
             "-w" | "--ignore-whitespace" => flags.opts.whitespace = WhitespaceMode::IgnoreAll,
             "--ignore-whitespace-amount" => flags.opts.whitespace = WhitespaceMode::IgnoreAmount,

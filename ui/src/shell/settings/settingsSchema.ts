@@ -3,9 +3,9 @@ import type { SettingsScope } from '../../session/model';
 /**
  * 设置对话框 schema（FR-SES-002：分页选项卡 + 作用域下拉；M34 表单 schema 渲染器）。
  *
- * 三页起步（docs/04 §P4）：比较 / 同步 / 通用。字段声明驱动表单渲染
- * （SchemaForm），值按"组.键"落入 SettingsTree；同步页字段为 P8 数据位
- * （先可配置、引擎消费属 P8）。
+ * 三页基础（docs/04 §P4）+ 文件格式 / 比较规则页：比较 / 同步 / 通用。
+ * 字段声明驱动表单渲染（SchemaForm），值按"组.键"落入 SettingsTree；
+ * 各页键均由对应视图/判据映射模块真实消费。
  */
 
 export type FieldType = 'number' | 'boolean' | 'select' | 'text';
@@ -57,6 +57,7 @@ export const COMPARE_PAGE: SettingsPage = {
       min: 0,
       max: 3600,
       step: 1,
+      default: 2,
       help: '两侧修改时间相差在该容差内视为相同（引擎 CompareCriteria.mtimeToleranceSec）',
     },
     {
@@ -68,6 +69,7 @@ export const COMPARE_PAGE: SettingsPage = {
         { value: 'auto', label: '自动（时间戳不同才读内容）' },
         { value: 'always', label: '总是比较内容' },
       ],
+      default: 'auto',
       help: '快速相同跳过/覆盖策略（ContentCompareMode）',
     },
     {
@@ -75,23 +77,60 @@ export const COMPARE_PAGE: SettingsPage = {
       label: '内容比较方法',
       type: 'select',
       options: [
-        { value: 'crc', label: 'CRC 比较（快；zip 等预计算 CRC 直接复用）' },
+        { value: 'crc', label: 'CRC 比较（快；zip/快照等预计算 CRC 直接复用）' },
         { value: 'binary', label: '二进制比较（逐字节）' },
         { value: 'rulesBased', label: '基于规则的比较（忽略行尾/空白/注释等不重要差异）' },
       ],
+      default: 'crc',
       help: 'FR-DIR-011 三方式；「操作 > 比较内容」也用此方法（ContentCompareMethod）',
     },
     {
-      key: 'ignoreDst',
-      label: '忽略夏令时差异',
+      key: 'ignoreDstHour',
+      label: '忽略夏令时差异（±1 小时）',
       type: 'boolean',
-      phaseNote: 'DST 判据属 P2 快速测试全集',
+      default: true,
+      help: '忽略正好 1 小时的 mtime 差异（CompareCriteria.ignoreDstHour，默认开）',
+    },
+    {
+      key: 'ignoreTzHour',
+      label: '忽略时区差异（整小时倍数）',
+      type: 'boolean',
+      default: false,
+      help: '忽略整小时倍数的 mtime 差异（CompareCriteria.ignoreTzHour）',
     },
     {
       key: 'ignoreTimestamp',
       label: '忽略时间戳差异',
       type: 'boolean',
-      phaseNote: '判据扩展属 P2 快速测试全集',
+      default: false,
+      help: '完全跳过 mtime 判异（CompareCriteria.ignoreTimestamp；引擎已生效）',
+    },
+    {
+      key: 'compareCase',
+      label: '比较文件名大小写',
+      type: 'boolean',
+      default: true,
+      help: '文件名仅大小写不同也判为差异（CompareCriteria.compareCase，默认开）',
+    },
+    {
+      key: 'compareAttributes',
+      label: '比较文件属性',
+      type: 'boolean',
+      default: false,
+      help: '比较 DOS 属性位（FR-DIR-010；默认关，复制文件会改变存档位）',
+    },
+    {
+      key: 'attributeLetters',
+      label: '参与比较的属性字母',
+      type: 'text',
+      help: '如 rhsa；留空 = 全部属性位（仅在勾选「比较文件属性」时生效）',
+    },
+    {
+      key: 'unixMeta',
+      label: '比较 Unix 元数据',
+      type: 'boolean',
+      default: false,
+      help: '比较权限位 / 所有者 UID / 组 GID（CompareCriteria.unixMeta）',
     },
   ],
 };
@@ -103,27 +142,50 @@ export const SYNC_PAGE: SettingsPage = {
   scope: 'session-scoped',
   fields: [
     {
-      key: 'method',
+      key: 'preset',
       label: '同步方法',
       type: 'select',
       options: [
-        { value: 'update', label: '更新（较新者胜）' },
-        { value: 'mirrorLeftToRight', label: '镜像（左 → 右）' },
-        { value: 'mirrorRightToLeft', label: '镜像（右 → 左）' },
+        { value: 'updateLeftToRight', label: '更新右侧（较新+左孤立 → 右）' },
+        { value: 'updateRightToLeft', label: '更新左侧（较新+右孤立 → 左）' },
+        { value: 'updateBoth', label: '双向更新（两侧较新+孤立互拷）' },
+        { value: 'mirrorLeftToRight', label: '镜像到右侧（左 → 右，删右孤立）' },
+        { value: 'mirrorRightToLeft', label: '镜像到左侧（右 → 左，删左孤立）' },
       ],
-      phaseNote: '同步状态机 UI 属 P8（SYNC-002），当前仅保存配置',
+      default: 'mirrorLeftToRight',
+      help: '同步视图「同步方法」下拉的初始方法（SyncPreset 五预设）',
     },
     {
-      key: 'syncDeletions',
-      label: '同步删除操作',
+      key: 'deleteOrphans',
+      label: '删除孤立项（镜像类）',
       type: 'boolean',
-      phaseNote: '属 P8',
+      default: true,
+      help: '关闭即保留对侧孤立项（仅复制不删除）',
     },
     {
-      key: 'includeEmptyDirs',
-      label: '包括空文件夹',
+      key: 'leftWins',
+      label: '时间冲突左侧优先',
       type: 'boolean',
-      phaseNote: '属 P8',
+      default: false,
+      help: '关闭 = 较新者胜（相等取左）；开启 = 左侧优先',
+    },
+    {
+      key: 'readonlySide',
+      label: '只读侧（不写入该侧）',
+      type: 'select',
+      options: [
+        { value: 'none', label: '无' },
+        { value: 'left', label: '左侧只读' },
+        { value: 'right', label: '右侧只读' },
+      ],
+      default: 'none',
+    },
+    {
+      key: 'syncEmptyDirs',
+      label: '同步空文件夹',
+      type: 'boolean',
+      default: true,
+      help: '关闭 = 孤立空目录跳过（不复制不删除）',
     },
   ],
 };
@@ -138,34 +200,33 @@ export const GENERAL_PAGE: SettingsPage = {
       key: 'showHomeOnStart',
       label: '启动时显示主页视图',
       type: 'boolean',
-      help: 'SET-005：默认显示主页；关闭后恢复上次工作区（P13）',
+      default: true,
+      help: 'SET-005：默认显示主页；关闭后启动时自动恢复上次未关闭的工作区标签',
     },
     {
       key: 'closeWindowOnLastTab',
-      label: '关闭最后一个标签页时关闭窗口',
+      label: '关闭最后一个会话标签时关闭窗口',
       type: 'boolean',
-      help: 'FR-WIN-001 标签页选项（当前默认回到主页标签）',
+      default: false,
+      help: 'FR-WIN-001：关闭最后一个非主页标签后关闭窗口（默认回到主页标签）',
     },
     {
       key: 'confirmBeforeSave',
-      label: '关闭会话前确认保存',
+      label: '关闭命名会话前确认保存',
       type: 'boolean',
-      help: 'FR-SES-001：修改命名会话后退出时提示（当前始终开启）',
+      default: true,
+      help: 'FR-SES-001：关闭有未保存修改的命名会话前提示（文件未落盘编辑仍始终保护）',
     },
     {
       key: 'showSessionPanel',
       label: '显示会话管理面板',
       type: 'boolean',
+      default: true,
       help: 'FR-HOME-002：主页左侧会话树常驻（F9 切换）',
     },
   ],
 };
 
-/**
- * P10 文件格式页（FR-FMT-001）：格式列表/掩码/语法元素/导入导出。
- * 格式为程序级资源（BC 语义）→ 作用域 app（settings.json 全局层）。
- * fields 声明两个持久化键的口径（值由 FileFormatsPage 结构化写入）。
- */
 export const FILE_FORMATS_PAGE: SettingsPage = {
   id: 'fileFormats',
   title: '文件格式',
@@ -237,7 +298,7 @@ export const COMPARE_RULES_PAGE: SettingsPage = {
       label: '纯编码差异不重要',
       type: 'boolean',
       default: true,
-      help: '引擎缺省 true',
+      help: '默认 true：纯编码/BOM 差异忽略；取消勾选后文本相同但编码/BOM 不同也判重要差异',
     },
     {
       key: 'formatBindings',

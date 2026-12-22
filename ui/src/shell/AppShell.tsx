@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { activeWindowSelector, useShell } from './store';
 import { menuProfileForTabKind } from './menuProfile';
 import { TabBar } from './TabBar';
@@ -13,6 +13,7 @@ import { FolderMergeView } from '../views/folder-merge/FolderMergeView';
 import { PictureCompareView } from '../views/picture-compare/PictureCompareView';
 import { TableCompareView } from '../views/table-compare/TableCompareView';
 import { HexCompareView } from '../views/hex-compare/HexCompareView';
+import { PatchView } from '../views/patch/PatchView';
 import { Merge3View } from '../views/merge3/Merge3View';
 import { ClipboardHistoryPanel } from '../views/home/ClipboardHistoryPanel';
 import { ReportDialog } from '../views/report/ReportDialog';
@@ -34,6 +35,12 @@ import { commandRegistry } from './commands';
 import { createShortcutEngine, type ShortcutEngine } from './shortcutEngine';
 import { commandEnabled, runCommandSafely } from './menuModel';
 import { isMacTauriRuntime } from '../lib/env';
+import {
+  parseWorkspaceEntries,
+  restoreWorkspaceEntries,
+  shouldRestoreWorkspaceOnStart,
+  workspaceEntriesOf,
+} from './workspaceRestore';
 import { S } from '../strings';
 
 /**
@@ -60,9 +67,13 @@ export function AppShell() {
   const [engineState, setEngineState] = useState(getEngineState);
   const [initNotice, setInitNotice] = useState<string | null>(null);
 
+  const workspaceRestoredRef = useRef(false);
+
   // ---- 会话服务启动：sessions/state.json 加载 + 损坏恢复提示（SET-001/R12） ----
   useEffect(() => {
     let disposed = false;
+    let unsub: (() => void) | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     void sessionService.init().then((report) => {
       if (disposed) return;
       const parts: string[] = [];
@@ -74,11 +85,37 @@ export function AppShell() {
       }
       if (report.portable) parts.push('便携模式（设置存于程序目录）');
       if (parts.length > 0) setInitNotice(parts.join('；'));
+      // 通用 > 启动行为：showHomeOnStart=false 时恢复上次退出前的非主页工作区标签
+      if (
+        !workspaceRestoredRef.current &&
+        shouldRestoreWorkspaceOnStart(sessionService.getGlobalSettings())
+      ) {
+        workspaceRestoredRef.current = true;
+        void restoreWorkspaceEntries(parseWorkspaceEntries(sessionService.getUiState())).then(
+          (count) => {
+            if (count > 0) setNotice(`已恢复上次工作区（${count} 个会话标签）`);
+          },
+        );
+      }
+      // 工作区快照持久化到 state.json ui.openWorkspace（去抖，供下次启动恢复）
+      let lastJson = JSON.stringify(workspaceEntriesOf(useShell.getState().windows));
+      unsub = useShell.subscribe((st) => {
+        const entries = workspaceEntriesOf(st.windows);
+        const json = JSON.stringify(entries);
+        if (json === lastJson) return;
+        lastJson = json;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          void sessionService.setUiState({ openWorkspace: entries });
+        }, 300);
+      });
     });
     return () => {
       disposed = true;
+      unsub?.();
+      if (timer) clearTimeout(timer);
     };
-  }, []);
+  }, [setNotice]);
 
   // ---- 原生窗口关闭守卫（R3-05：未落盘编辑/未保存会话先提示，处理完才退出）----
   useEffect(() => attachNativeExitGuard(), []);
@@ -288,6 +325,7 @@ export function AppShell() {
             }
           />
         )}
+        {activeTab?.kind === 'patch' && <PatchView key={activeTab.id} tab={activeTab} />}
         {activeTab?.kind === 'merge3' && activeTab.merge3 && (
           <Merge3View
             key={activeTab.id}

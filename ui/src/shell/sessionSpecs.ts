@@ -27,6 +27,8 @@ export function sessionKindOfTab(kind: Tab['kind']): SessionKind {
       return 'table-compare';
     case 'hex':
       return 'hex-compare';
+    case 'patch':
+      return 'text-compare';
     default:
       return 'folder-compare';
   }

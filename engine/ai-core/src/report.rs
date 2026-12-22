@@ -28,6 +28,7 @@
 
 use crate::hex::{HexBlockKind, HexByteStatus, HexDiffModel, HEX_LINE_BYTES};
 use crate::merge::{ChunkOrigin, MergeModel};
+use crate::picture::PictureDiffBlock;
 use crate::sections::{Importance, Section, SectionKind};
 use crate::table::{ComparisonColumn, TableDiffRow, TableDiffSummary};
 
@@ -110,6 +111,10 @@ pub struct ReportSideInfo {
     pub mtime_ms: u64,
     /// DOS 属性字母串（可选列 attributes）
     pub attribute: Option<String>,
+    /// Unix 所有者 id（会话开启 unix_meta 判据时填充）
+    pub uid: Option<u32>,
+    /// Unix 组 id（会话开启 unix_meta 判据时填充）
+    pub gid: Option<u32>,
 }
 
 impl ReportSideInfo {
@@ -118,6 +123,8 @@ impl ReportSideInfo {
             size,
             mtime_ms,
             attribute: None,
+            uid: None,
+            gid: None,
         }
     }
 }
@@ -282,6 +289,22 @@ pub struct MergeSnapshot {
     pub unresolved: Vec<u32>,
 }
 
+/// 图片比较快照（P14：统计 + 差异聚合块；像素已由容差筛选）
+#[derive(Debug, Clone, PartialEq)]
+pub struct PictureSnapshot {
+    pub left_label: String,
+    pub right_label: String,
+    pub width: u32,
+    pub height: u32,
+    pub left_size: (u32, u32),
+    pub right_size: (u32, u32),
+    pub diff_pixels: u64,
+    pub total_pixels: u64,
+    pub similarity_pct: f64,
+    pub tolerance: u8,
+    pub blocks: Vec<PictureDiffBlock>,
+}
+
 /// 会话快照（报告输入的统一形态）
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReportSnapshot {
@@ -290,6 +313,7 @@ pub enum ReportSnapshot {
     Table(TableSnapshot),
     Hex(HexSnapshot),
     Merge(MergeSnapshot),
+    Picture(PictureSnapshot),
 }
 
 impl ReportSnapshot {
@@ -301,6 +325,7 @@ impl ReportSnapshot {
             ReportSnapshot::Table(_) => "table",
             ReportSnapshot::Hex(_) => "hex",
             ReportSnapshot::Merge(_) => "merge",
+            ReportSnapshot::Picture(_) => "picture",
         }
     }
 
@@ -323,6 +348,7 @@ impl ReportSnapshot {
                     || s.model.summary.inserted_bytes > 0
                     || s.model.summary.deleted_bytes > 0
             }
+            ReportSnapshot::Picture(s) => s.diff_pixels > 0 || s.left_size != s.right_size,
             ReportSnapshot::Merge(s) => {
                 s.model.conflict_count() > 0
                     || s.model.chunks.iter().any(|c| {
@@ -601,6 +627,8 @@ pub enum ReportError {
     },
     #[error("报告渲染失败: {0}")]
     Render(String),
+    #[error("目录报告列 {0} 无数据源暂不支持（可用 size/timestamp/attributes/owner/group）")]
+    UnsupportedColumn(&'static str),
 }
 
 // ---------------------------------------------------------------------------
@@ -631,6 +659,18 @@ pub fn renderer_for_layout(layout: ReportLayout) -> Box<dyn ReportRenderer> {
 
 /// 一站式渲染入口（按 opts.layout 分发）
 pub fn render_report(snap: &ReportSnapshot, opts: &ReportOptions) -> Result<String, ReportError> {
+    if snap.kind() == "dir" {
+        for (on, name) in [
+            (opts.columns.crc, "crc"),
+            (opts.columns.vcs, "vcs"),
+            (opts.columns.revision, "revision"),
+            (opts.columns.version, "version"),
+        ] {
+            if on {
+                return Err(ReportError::UnsupportedColumn(name));
+            }
+        }
+    }
     renderer_for_layout(opts.layout).render(snap, opts)
 }
 
@@ -856,8 +896,41 @@ impl ReportRenderer for SummaryRenderer {
                     }
                 }
             }
+            ReportSnapshot::Picture(s) => render_picture_summary(&mut out, s, opts),
         }
         Ok(out)
+    }
+}
+
+fn render_picture_summary(out: &mut String, s: &PictureSnapshot, opts: &ReportOptions) {
+    out.push_str(&format!(
+        "左: {} ({}, {})  右: {} ({}, {})\n画布: {}x{}  容差: {}\n差异像素: {}/{}  相似度: {:.2}%  差异块数: {}{}\n",
+        s.left_label,
+        s.left_size.0,
+        s.left_size.1,
+        s.right_label,
+        s.right_size.0,
+        s.right_size.1,
+        s.width,
+        s.height,
+        s.tolerance,
+        s.diff_pixels,
+        s.total_pixels,
+        s.similarity_pct,
+        s.blocks.len(),
+        if opts.ignore_unimportant { "（已忽略容差内不重要差异）" } else { "" },
+    ));
+    if opts.display != DisplayFilter::Matches {
+        for b in &s.blocks {
+            out.push_str(&format!(
+                "  [diff] 块 ({}, {}) {}x{} 差异占比 {:.1}%\n",
+                b.x,
+                b.y,
+                b.w,
+                b.h,
+                b.diff_ratio * 100.0
+            ));
+        }
     }
 }
 
@@ -1435,6 +1508,7 @@ impl ReportRenderer for HtmlRenderer {
             ReportSnapshot::Table(s) => html_table(&mut out, s, opts),
             ReportSnapshot::Hex(s) => html_hex(&mut out, s, opts),
             ReportSnapshot::Merge(s) => html_merge(&mut out, s, opts),
+            ReportSnapshot::Picture(s) => html_picture(&mut out, s, opts),
         }
         out.push_str("</body>\n</html>\n");
         Ok(out)
@@ -1552,6 +1626,12 @@ fn html_dir(out: &mut String, s: &DirSnapshot, opts: &ReportOptions) {
     if opts.columns.attributes {
         out.push_str("<th>左属性</th><th>右属性</th>");
     }
+    if opts.columns.owner {
+        out.push_str("<th>左所有者</th><th>右所有者</th>");
+    }
+    if opts.columns.group {
+        out.push_str("<th>左组</th><th>右组</th>");
+    }
     out.push_str("</tr>\n");
     for row in &s.rows {
         if !opts.dir_display.keeps(row) {
@@ -1614,6 +1694,36 @@ fn html_dir(out: &mut String, s: &DirSnapshot, opts: &ReportOptions) {
                 row.right
                     .as_ref()
                     .and_then(|i| i.attribute.clone())
+                    .unwrap_or_default()
+            ));
+        }
+        if opts.columns.owner {
+            out.push_str(&format!(
+                "<td>{}</td><td>{}</td>",
+                row.left
+                    .as_ref()
+                    .and_then(|i| i.uid)
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                row.right
+                    .as_ref()
+                    .and_then(|i| i.uid)
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            ));
+        }
+        if opts.columns.group {
+            out.push_str(&format!(
+                "<td>{}</td><td>{}</td>",
+                row.left
+                    .as_ref()
+                    .and_then(|i| i.gid)
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                row.right
+                    .as_ref()
+                    .and_then(|i| i.gid)
+                    .map(|v| v.to_string())
                     .unwrap_or_default()
             ));
         }
@@ -1743,6 +1853,41 @@ fn html_hex(out: &mut String, s: &HexSnapshot, opts: &ReportOptions) {
         &s.status_right,
         opts,
     );
+}
+
+fn html_picture(out: &mut String, s: &PictureSnapshot, opts: &ReportOptions) {
+    out.push_str(&format!(
+        "<p class=\"meta\">左: {} ({}x{})　右: {} ({}x{})</p>\n",
+        html_escape(&s.left_label),
+        s.left_size.0,
+        s.left_size.1,
+        html_escape(&s.right_label),
+        s.right_size.0,
+        s.right_size.1
+    ));
+    out.push_str(&format!(
+        "<p class=\"stats\">画布 {}×{}　容差 {}　差异像素 {}/{}　相似度 {:.2}%　差异块数 {}</p>\n",
+        s.width,
+        s.height,
+        s.tolerance,
+        s.diff_pixels,
+        s.total_pixels,
+        s.similarity_pct,
+        s.blocks.len()
+    ));
+    out.push_str("<table class=\"picture\">\n<tr><th>x</th><th>y</th><th>w</th><th>h</th><th>差异占比</th></tr>\n");
+    for b in &s.blocks {
+        out.push_str(&format!(
+            "<tr class=\"chg\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1}%</td></tr>\n",
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            b.diff_ratio * 100.0
+        ));
+    }
+    out.push_str("</table>\n");
+    let _ = opts;
 }
 
 fn html_merge(out: &mut String, s: &MergeSnapshot, _opts: &ReportOptions) {
@@ -2015,6 +2160,30 @@ impl ReportRenderer for XmlRenderer {
                 }
                 out.push_str("</chunks>\n</report>\n");
             }
+            ReportSnapshot::Picture(s) => {
+                out.push_str(&format!(
+                    "<picture left=\"{}\" right=\"{}\" width=\"{}\" height=\"{}\" leftWidth=\"{}\" leftHeight=\"{}\" rightWidth=\"{}\" rightHeight=\"{}\" diffPixels=\"{}\" totalPixels=\"{}\" similarityPct=\"{:.2}\" tolerance=\"{}\">\n<blocks>\n",
+                    xml_escape(&s.left_label),
+                    xml_escape(&s.right_label),
+                    s.width,
+                    s.height,
+                    s.left_size.0,
+                    s.left_size.1,
+                    s.right_size.0,
+                    s.right_size.1,
+                    s.diff_pixels,
+                    s.total_pixels,
+                    s.similarity_pct,
+                    s.tolerance
+                ));
+                for b in &s.blocks {
+                    out.push_str(&format!(
+                        "  <block x=\"{}\" y=\"{}\" w=\"{}\" h=\"{}\" diffRatio=\"{:.4}\"/>\n",
+                        b.x, b.y, b.w, b.h, b.diff_ratio
+                    ));
+                }
+                out.push_str("</blocks>\n</picture>\n");
+            }
         }
         Ok(out)
     }
@@ -2097,6 +2266,18 @@ impl ReportRenderer for CsvRenderer {
                     header.push("leftMtimeMs".into());
                     header.push("rightMtimeMs".into());
                 }
+                if opts.columns.attributes {
+                    header.push("leftAttr".into());
+                    header.push("rightAttr".into());
+                }
+                if opts.columns.owner {
+                    header.push("leftUid".into());
+                    header.push("rightUid".into());
+                }
+                if opts.columns.group {
+                    header.push("leftGid".into());
+                    header.push("rightGid".into());
+                }
                 out.push_str(&csv_row(&header, d));
                 for row in &s.rows {
                     if !opts.dir_display.keeps(row) {
@@ -2133,6 +2314,52 @@ impl ReportRenderer for CsvRenderer {
                             row.right
                                 .as_ref()
                                 .map(|i| i.mtime_ms.to_string())
+                                .unwrap_or_default(),
+                        );
+                    }
+                    if opts.columns.attributes {
+                        cells.push(
+                            row.left
+                                .as_ref()
+                                .and_then(|i| i.attribute.clone())
+                                .unwrap_or_default(),
+                        );
+                        cells.push(
+                            row.right
+                                .as_ref()
+                                .and_then(|i| i.attribute.clone())
+                                .unwrap_or_default(),
+                        );
+                    }
+                    if opts.columns.owner {
+                        cells.push(
+                            row.left
+                                .as_ref()
+                                .and_then(|i| i.uid)
+                                .map(|v| v.to_string())
+                                .unwrap_or_default(),
+                        );
+                        cells.push(
+                            row.right
+                                .as_ref()
+                                .and_then(|i| i.uid)
+                                .map(|v| v.to_string())
+                                .unwrap_or_default(),
+                        );
+                    }
+                    if opts.columns.group {
+                        cells.push(
+                            row.left
+                                .as_ref()
+                                .and_then(|i| i.gid)
+                                .map(|v| v.to_string())
+                                .unwrap_or_default(),
+                        );
+                        cells.push(
+                            row.right
+                                .as_ref()
+                                .and_then(|i| i.gid)
+                                .map(|v| v.to_string())
                                 .unwrap_or_default(),
                         );
                     }
@@ -2230,6 +2457,30 @@ impl ReportRenderer for CsvRenderer {
                             } else {
                                 "false".into()
                             },
+                        ],
+                        d,
+                    ));
+                }
+            }
+            ReportSnapshot::Picture(s) => {
+                out.push_str(&csv_row(
+                    &[
+                        "x".into(),
+                        "y".into(),
+                        "w".into(),
+                        "h".into(),
+                        "diffRatio".into(),
+                    ],
+                    d,
+                ));
+                for b in &s.blocks {
+                    out.push_str(&csv_row(
+                        &[
+                            b.x.to_string(),
+                            b.y.to_string(),
+                            b.w.to_string(),
+                            b.h.to_string(),
+                            format!("{:.4}", b.diff_ratio),
                         ],
                         d,
                     ));
@@ -2409,6 +2660,14 @@ impl ReportRenderer for ListRenderer {
                     ));
                 }
             }
+            ReportSnapshot::Picture(s) => {
+                for b in &s.blocks {
+                    out.push_str(&format!(
+                        "block\t({}, {})\t{}x{}\t{:.4}\n",
+                        b.x, b.y, b.w, b.h, b.diff_ratio
+                    ));
+                }
+            }
         }
         Ok(out)
     }
@@ -2512,6 +2771,19 @@ impl ReportRenderer for StatsRenderer {
                 out.push_str(&format!("conflicts={}\n", s.model.conflict_count()));
                 out.push_str(&format!("unresolved={}\n", s.unresolved.len()));
                 out.push_str(&format!("hasDifferences={}\n", snap.has_differences()));
+            }
+            ReportSnapshot::Picture(s) => {
+                out.push_str(&format!(
+                    "totalPixels={} diffPixels={} similarityPct={:.2} blocks={} leftSize={}x{} rightSize={}x{}\n",
+                    s.total_pixels,
+                    s.diff_pixels,
+                    s.similarity_pct,
+                    s.blocks.len(),
+                    s.left_size.0,
+                    s.left_size.1,
+                    s.right_size.0,
+                    s.right_size.1
+                ));
             }
         }
         Ok(out)
@@ -2641,43 +2913,214 @@ impl ReportRenderer for SideBySideRenderer {
             }
             ReportSnapshot::Dir(s) => {
                 let mut out = String::new();
-                out.push_str(&format!(
-                    "{:<40} {:<12} {:>12} {:>12}\n",
-                    "路径", "状态", "左大小", "右大小"
-                ));
+                let mut header = vec!["路径".to_string(), "状态".to_string()];
+                if opts.columns.size {
+                    header.push("左大小".into());
+                    header.push("右大小".into());
+                }
+                if opts.columns.timestamp {
+                    header.push("左时间".into());
+                    header.push("右时间".into());
+                }
+                if opts.columns.attributes {
+                    header.push("左属性".into());
+                    header.push("右属性".into());
+                }
+                if opts.columns.owner {
+                    header.push("左所有者".into());
+                    header.push("右所有者".into());
+                }
+                if opts.columns.group {
+                    header.push("左组".into());
+                    header.push("右组".into());
+                }
+                out.push_str(&format!("{}\n", header.join(" | ")));
                 for row in &s.rows {
                     if !opts.dir_display.keeps(row) {
                         continue;
                     }
+                    let mut cells = vec![row.display_path(), row.status.as_str().to_string()];
+                    if opts.columns.size {
+                        cells.push(
+                            row.left
+                                .as_ref()
+                                .map(|i| i.size.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                        );
+                        cells.push(
+                            row.right
+                                .as_ref()
+                                .map(|i| i.size.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                        );
+                    }
+                    if opts.columns.timestamp {
+                        cells.push(
+                            row.left
+                                .as_ref()
+                                .map(|i| i.mtime_ms.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                        );
+                        cells.push(
+                            row.right
+                                .as_ref()
+                                .map(|i| i.mtime_ms.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                        );
+                    }
+                    if opts.columns.attributes {
+                        cells.push(
+                            row.left
+                                .as_ref()
+                                .and_then(|i| i.attribute.clone())
+                                .unwrap_or_default(),
+                        );
+                        cells.push(
+                            row.right
+                                .as_ref()
+                                .and_then(|i| i.attribute.clone())
+                                .unwrap_or_default(),
+                        );
+                    }
+                    if opts.columns.owner {
+                        cells.push(
+                            row.left
+                                .as_ref()
+                                .and_then(|i| i.uid)
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                        );
+                        cells.push(
+                            row.right
+                                .as_ref()
+                                .and_then(|i| i.uid)
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                        );
+                    }
+                    if opts.columns.group {
+                        cells.push(
+                            row.left
+                                .as_ref()
+                                .and_then(|i| i.gid)
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                        );
+                        cells.push(
+                            row.right
+                                .as_ref()
+                                .and_then(|i| i.gid)
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                        );
+                    }
+                    out.push_str(&format!("{}\n", cells.join(" | ")));
+                }
+                Ok(out)
+            }
+            ReportSnapshot::Table(s) => {
+                let mut out = String::new();
+                out.push_str(&format!("{} | {}\n", s.left_label, s.right_label));
+                let mut header = Vec::new();
+                for c in &s.columns {
+                    header.push(format!(
+                        "{}(L{})/{}",
+                        c.name,
+                        c.left
+                            .map(|v| (v + 1).to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        c.right
+                            .map(|v| (v + 1).to_string())
+                            .unwrap_or_else(|| "-".into())
+                    ));
+                }
+                if !header.is_empty() {
+                    out.push_str(&format!("{}\n", header.join(" | ")));
+                }
+                for row in &s.rows {
+                    if row.kind == crate::table::TableRowKind::Same
+                        && opts.display != DisplayFilter::All
+                    {
+                        continue;
+                    }
+                    if opts.ignore_unimportant
+                        && !row.important
+                        && row.kind != crate::table::TableRowKind::Same
+                    {
+                        continue;
+                    }
+                    let cells: Vec<String> = row
+                        .cells
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "{} <> {}",
+                                c.left.as_deref().unwrap_or(""),
+                                c.right.as_deref().unwrap_or("")
+                            )
+                        })
+                        .collect();
+                    out.push_str(&format!("[{}] {}\n", row.kind.as_str(), cells.join(" | ")));
+                }
+                Ok(out)
+            }
+            ReportSnapshot::Hex(s) => {
+                let mut out = String::new();
+                let max_len = s.left.len().max(s.right.len());
+                for off in (0..max_len).step_by(HEX_LINE_BYTES) {
+                    if opts.line_numbers {
+                        out.push_str(&format!("{off:08x}  "));
+                    }
+                    let mut lpart = Vec::new();
+                    let mut rpart = Vec::new();
+                    for k in 0..HEX_LINE_BYTES {
+                        lpart.push(
+                            s.left
+                                .get(off + k)
+                                .map(|b| format!("{b:02x}"))
+                                .unwrap_or_else(|| "  ".into()),
+                        );
+                        rpart.push(
+                            s.right
+                                .get(off + k)
+                                .map(|b| format!("{b:02x}"))
+                                .unwrap_or_else(|| "  ".into()),
+                        );
+                    }
+                    out.push_str(&format!("{}  |  {}\n", lpart.join(" "), rpart.join(" ")));
+                }
+                Ok(out)
+            }
+            ReportSnapshot::Picture(s) => {
+                let mut out = String::new();
+                out.push_str(&format!("左: {} | 右: {}\n", s.left_label, s.right_label));
+                out.push_str(&format!(
+                    "左尺寸: {}x{} | 右尺寸: {}x{}\n",
+                    s.left_size.0, s.left_size.1, s.right_size.0, s.right_size.1
+                ));
+                out.push_str(&format!(
+                    "画布: {}x{} | 容差: {} | 相似度: {:.2}%\n",
+                    s.width, s.height, s.tolerance, s.similarity_pct
+                ));
+                out.push_str(&format!(
+                    "差异像素: {} | 差异块数: {}\n",
+                    s.diff_pixels,
+                    s.blocks.len()
+                ));
+                for b in &s.blocks {
                     out.push_str(&format!(
-                        "{:<40} {:<12} {:>12} {:>12}\n",
-                        truncate_pad(&row.display_path(), 40),
-                        row.status.as_str(),
-                        row.left
-                            .as_ref()
-                            .map(|i| i.size.to_string())
-                            .unwrap_or_else(|| "-".into()),
-                        row.right
-                            .as_ref()
-                            .map(|i| i.size.to_string())
-                            .unwrap_or_else(|| "-".into()),
+                        "块 ({}, {}) {}x{} 差异占比 {:.1}%\n",
+                        b.x,
+                        b.y,
+                        b.w,
+                        b.h,
+                        b.diff_ratio * 100.0
                     ));
                 }
                 Ok(out)
             }
             _ => Err(unsupported(ReportLayout::SideBySide, snap)),
         }
-    }
-}
-
-fn truncate_pad(s: &str, w: usize) -> String {
-    let n = s.chars().count();
-    if n >= w {
-        let mut t: String = s.chars().take(w.saturating_sub(1)).collect();
-        t.push('…');
-        t
-    } else {
-        format!("{s}{}", " ".repeat(w - n))
     }
 }
 
@@ -3664,5 +4107,168 @@ mod tests {
         let out = render_report(&snap, &opts).unwrap();
         assert!(out.contains("2d1"), "{out}");
         assert!(out.contains("< b"));
+    }
+
+    #[test]
+    fn picture_report_supported_layouts_render_and_include_stats() {
+        let snap = ReportSnapshot::Picture(PictureSnapshot {
+            left_label: "l.png".into(),
+            right_label: "r.png".into(),
+            width: 32,
+            height: 32,
+            left_size: (32, 32),
+            right_size: (32, 32),
+            diff_pixels: 256,
+            total_pixels: 1024,
+            similarity_pct: 75.0,
+            tolerance: 8,
+            blocks: vec![PictureDiffBlock {
+                x: 16,
+                y: 0,
+                w: 16,
+                h: 16,
+                diff_ratio: 1.0,
+            }],
+        });
+        assert!(snap.has_differences());
+        for layout in [
+            ReportLayout::Summary,
+            ReportLayout::SideBySide,
+            ReportLayout::Html,
+            ReportLayout::Xml,
+            ReportLayout::Csv,
+            ReportLayout::Stats,
+            ReportLayout::List,
+        ] {
+            let opts = ReportOptions {
+                layout,
+                ..Default::default()
+            };
+            let out =
+                render_report(&snap, &opts).unwrap_or_else(|e| panic!("{layout:?} failed: {e}"));
+            assert!(!out.is_empty(), "{layout:?} empty output");
+            if matches!(
+                layout,
+                ReportLayout::Summary
+                    | ReportLayout::SideBySide
+                    | ReportLayout::Html
+                    | ReportLayout::Xml
+            ) {
+                assert!(out.contains("l.png"), "{layout:?}: {out}");
+            }
+        }
+        let patch_opts = ReportOptions {
+            layout: ReportLayout::Patch,
+            ..Default::default()
+        };
+        assert!(render_report(&snap, &patch_opts).is_err());
+    }
+
+    #[test]
+    fn table_and_hex_side_by_side_render_and_unsupported_columns_error() {
+        let t = ReportSnapshot::Table(TableSnapshot {
+            left_label: "a.csv".into(),
+            right_label: "b.csv".into(),
+            columns: vec![ComparisonColumn {
+                name: "v".into(),
+                ty: crate::table::ColumnType::Text,
+                left: Some(0),
+                right: Some(0),
+            }],
+            rows: vec![TableDiffRow {
+                kind: crate::table::TableRowKind::Changed,
+                left: Some(0),
+                right: Some(0),
+                cells: vec![crate::table::CellDiff {
+                    left: Some("1".into()),
+                    right: Some("2".into()),
+                    status: crate::table::CellDiffStatus::ImportantDiff,
+                }],
+                important: true,
+            }],
+            summary: TableDiffSummary {
+                same_rows: 0,
+                changed_rows: 1,
+                added_rows: 0,
+                removed_rows: 0,
+                unimportant_rows: 0,
+            },
+            has_header: true,
+        });
+        let sbs = ReportOptions {
+            layout: ReportLayout::SideBySide,
+            ..Default::default()
+        };
+        let tout = render_report(&t, &sbs).unwrap();
+        assert!(tout.contains("1 <> 2"), "{tout}");
+        assert!(render_report(
+            &t,
+            &ReportOptions {
+                layout: ReportLayout::Interleaved,
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        let h = ReportSnapshot::Hex(HexSnapshot {
+            left_label: "l.bin".into(),
+            right_label: "r.bin".into(),
+            left: vec![0x00, 0xab, 0x10],
+            right: vec![0x00, 0xcd, 0x10],
+            model: HexDiffModel {
+                left_len: 3,
+                right_len: 3,
+                blocks: vec![],
+                summary: Default::default(),
+            },
+            status_left: vec![
+                HexByteStatus::Same,
+                HexByteStatus::Changed,
+                HexByteStatus::Same,
+            ],
+            status_right: vec![
+                HexByteStatus::Same,
+                HexByteStatus::Changed,
+                HexByteStatus::Same,
+            ],
+        });
+        let hout = render_report(&h, &sbs).unwrap();
+        assert!(hout.contains("ab"), "{hout}");
+        assert!(hout.contains("cd"), "{hout}");
+        assert!(render_report(
+            &h,
+            &ReportOptions {
+                layout: ReportLayout::Interleaved,
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        let d = ReportSnapshot::Dir(dir_snap());
+        let bad = ReportOptions {
+            layout: ReportLayout::Csv,
+            columns: DirColumns {
+                crc: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            render_report(&d, &bad),
+            Err(ReportError::UnsupportedColumn("crc"))
+        ));
+        let cols = ReportOptions {
+            layout: ReportLayout::Csv,
+            columns: DirColumns {
+                attributes: true,
+                owner: true,
+                group: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dout = render_report(&d, &cols).unwrap();
+        assert!(dout.contains("leftAttr"), "{dout}");
+        assert!(dout.contains("leftUid"), "{dout}");
     }
 }

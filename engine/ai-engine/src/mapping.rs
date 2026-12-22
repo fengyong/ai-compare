@@ -82,6 +82,7 @@ pub fn text_options_from_dto(opts: &ai_protocol::TextDiffOptions) -> ai_core::Te
             ai_protocol::LineAlignAlgo::Myers => ai_core::LineAlignAlgo::Myers,
             ai_protocol::LineAlignAlgo::Patience => ai_core::LineAlignAlgo::Patience,
             ai_protocol::LineAlignAlgo::Histogram => ai_core::LineAlignAlgo::Histogram,
+            ai_protocol::LineAlignAlgo::None => ai_core::LineAlignAlgo::None,
         },
         whitespace: match opts.whitespace {
             ai_protocol::WhitespaceMode::Significant => ai_core::WhitespaceMode::Significant,
@@ -475,6 +476,7 @@ pub fn merge_options_from_dto(spec: &ai_protocol::Merge3OptionsSpec) -> ai_core:
             ai_protocol::LineAlignAlgo::Myers => ai_core::LineAlignAlgo::Myers,
             ai_protocol::LineAlignAlgo::Patience => ai_core::LineAlignAlgo::Patience,
             ai_protocol::LineAlignAlgo::Histogram => ai_core::LineAlignAlgo::Histogram,
+            ai_protocol::LineAlignAlgo::None => ai_core::LineAlignAlgo::None,
         };
     }
     if let Some(ws) = spec.whitespace {
@@ -1135,6 +1137,8 @@ pub fn dir_row_to_report_row(row: &ai_protocol::DirRow) -> ai_core::DirReportRow
             size: i.size,
             mtime_ms: i.mtime_ms,
             attribute: i.attribute.clone(),
+            uid: i.uid,
+            gid: i.gid,
         })
     };
     ai_core::DirReportRow {

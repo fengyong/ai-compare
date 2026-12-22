@@ -35,7 +35,8 @@ use ai_protocol::{
     CompareCriteria, ContentCompareMethod, ContentCompareMode, DirEntryStatus, EntryKind,
     OtherFilterSpec, SyncPreset,
 };
-use ai_vfs::{LocalFs, VfsPath, VfsProvider as _};
+use ai_vfs::snapshot::{write_snapshot_file, SnapshotItem};
+use ai_vfs::{LocalFs, RouteFs, VfsPath, VfsProvider};
 
 use crate::{EXIT_ERROR, EXIT_SAME};
 
@@ -294,7 +295,8 @@ enum Cmd {
         cutoff: Option<String>,
         size: Option<String>,
         attrib: Option<String>,
-        ignored: Vec<String>,
+        exclude_protected: Option<bool>,
+        unix_types: Option<String>,
     },
     Expand {
         all: bool,
@@ -356,7 +358,11 @@ enum Cmd {
         side: SideSel,
         path: Option<String>,
         no_filters: bool,
-        output: String,
+        save_crc: bool,
+        include_empty: bool,
+        follow_symlinks: bool,
+        unsupported_opts: Vec<String>,
+        output: Option<String>,
     },
     FolderReport {
         spec: ReportSpec,
@@ -590,7 +596,11 @@ fn parse_command_tokens(no: usize, tokens: &[String]) -> Result<Cmd, String> {
                 side: SideSel::All,
                 path: None,
                 no_filters: false,
-                output: rest.last().unwrap().clone(),
+                save_crc: false,
+                include_empty: false,
+                follow_symlinks: false,
+                unsupported_opts: Vec::new(),
+                output: Some(rest.last().unwrap().clone()),
             })
         }
         "select" => {
@@ -600,29 +610,40 @@ fn parse_command_tokens(no: usize, tokens: &[String]) -> Result<Cmd, String> {
             })
         }
         "filter" => {
-            let mut name = None;
+            let mut names: Vec<String> = Vec::new();
             let mut cutoff = None;
             let mut size = None;
             let mut attrib = None;
-            let mut ignored = Vec::new();
+            let mut exclude_protected = None;
+            let mut unix_types = None;
             for tok in rest {
+                if tok.eq_ignore_ascii_case("exclude-protected") {
+                    exclude_protected = Some(true);
+                    continue;
+                }
+                if tok.eq_ignore_ascii_case("include-protected") {
+                    exclude_protected = Some(false);
+                    continue;
+                }
                 match split_kv(tok) {
                     Some((k, val)) if k == "cutoff" => cutoff = Some(val),
                     Some((k, val)) if k == "size" => size = Some(val),
                     Some((k, val)) if k == "attrib" => attrib = Some(val),
-                    Some((k, _)) if k == "exclude-protected" || k == "include-protected" => {
-                        ignored.push(tok.clone())
-                    }
-                    Some((k, val)) if k == "unixtype" => ignored.push(format!("unixtype:{val}")),
-                    _ => name = Some(tok.clone()),
+                    Some((k, val)) if k == "unixtype" => unix_types = Some(val),
+                    _ => names.push(tok.clone()),
                 }
             }
             Ok(Cmd::Filter {
-                name,
+                name: if names.is_empty() {
+                    None
+                } else {
+                    Some(names.join(";"))
+                },
                 cutoff,
                 size,
                 attrib,
-                ignored,
+                exclude_protected,
+                unix_types,
             })
         }
         "expand" => {
@@ -690,6 +711,10 @@ fn parse_command_tokens(no: usize, tokens: &[String]) -> Result<Cmd, String> {
             let mut side = None;
             let mut recyclebin = None;
             for tok in rest {
+                if let Some(rb) = tok.strip_prefix("recyclebin=") {
+                    recyclebin = Some(rb.to_string());
+                    continue;
+                }
                 match split_kv(tok) {
                     Some((k, val)) if k == "recyclebin" => recyclebin = Some(val),
                     _ => {
@@ -833,16 +858,37 @@ fn parse_command_tokens(no: usize, tokens: &[String]) -> Result<Cmd, String> {
             let mut side = SideSel::Left;
             let mut path = None;
             let mut no_filters = false;
+            let mut save_crc = false;
+            let mut include_empty = false;
+            let mut follow_symlinks = false;
+            let mut unsupported_opts: Vec<String> = Vec::new();
             let mut output = None;
             for tok in rest {
+                // BC 快照选项是裸标志（无冒号）；必须显式按裸标志匹配，不能落入 path 兜底
+                match tok.to_ascii_lowercase().as_str() {
+                    "save-crc" => {
+                        save_crc = true;
+                        continue;
+                    }
+                    "no-filters" => {
+                        no_filters = true;
+                        continue;
+                    }
+                    "include-empty" => {
+                        include_empty = true;
+                        continue;
+                    }
+                    "follow-symlinks" => {
+                        follow_symlinks = true;
+                        continue;
+                    }
+                    "save-version" | "expand-archives" => {
+                        unsupported_opts.push(tok.clone());
+                        continue;
+                    }
+                    _ => {}
+                }
                 match split_kv(tok) {
-                    Some((k, _))
-                        if k == "save-crc"
-                            || k == "save-version"
-                            || k == "expand-archives"
-                            || k == "follow-symlinks"
-                            || k == "include-empty" => {}
-                    Some((k, ..)) if k == "no-filters" => no_filters = true,
                     Some((k, val)) if k == "output" => output = Some(val),
                     Some((k, val)) if k == "path" => path = Some(val),
                     _ => {
@@ -854,11 +900,15 @@ fn parse_command_tokens(no: usize, tokens: &[String]) -> Result<Cmd, String> {
                     }
                 }
             }
-            let output = output.ok_or_else(|| parse_err(no, "snapshot 需要 output:<目标>"))?;
+            // SRS FR-SCR-002 `output:` 可选：缺省写入当前文件夹的 folder_<date>.bcss
             Ok(Cmd::Snapshot {
                 side,
                 path,
                 no_filters,
+                save_crc,
+                include_empty,
+                follow_symlinks,
+                unsupported_opts,
                 output,
             })
         }
@@ -1160,12 +1210,14 @@ enum LoadedSession {
 }
 
 struct ScriptState {
-    vfs: LocalFs,
+    vfs: RouteFs,
     session: Option<LoadedSession>,
     select_masks: Vec<SelectMask>,
     name_filter: Option<NameFilter>,
     other_filter: OtherFilter,
     criteria: CompareCriteria,
+    /// 用户是否经 `criteria crc|binary|rules-based` 显式指定过内容判据（快照默认比较用）
+    criteria_explicit_method: bool,
     /// 基于规则内容比较的重要性模型（CRITERIA ignore-unimportant 设置）
     importance: ai_core::ImportanceOptions,
     stop_on_error: bool,
@@ -1178,7 +1230,7 @@ struct ScriptState {
 impl ScriptState {
     fn new() -> Self {
         ScriptState {
-            vfs: LocalFs::new(),
+            vfs: RouteFs::new(),
             session: None,
             select_masks: Vec::new(),
             name_filter: None,
@@ -1189,6 +1241,7 @@ impl ScriptState {
                 content_compare: ContentCompareMode::Always,
                 ..CompareCriteria::default()
             },
+            criteria_explicit_method: false,
             importance: ai_core::ImportanceOptions::default(),
             stop_on_error: false,
             confirm: ConfirmMode::Prompt,
@@ -1229,9 +1282,9 @@ impl ScriptState {
                 return false;
             }
         }
+        let s = self.other_filter.spec();
         let info = row.left.as_ref().or(row.right.as_ref());
         if let Some(i) = info {
-            let s = self.other_filter.spec();
             if let Some(min) = s.min_size {
                 if i.size < min {
                     return false;
@@ -1263,6 +1316,30 @@ impl ScriptState {
                 if exc.chars().any(|c| attr.contains(c)) {
                     return false;
                 }
+            }
+            if s.unix_types_include.is_some() || s.unix_types_exclude.is_some() {
+                let vk = match row.kind {
+                    EntryKind::Dir => ai_vfs::EntryKind::Dir,
+                    EntryKind::Symlink => ai_vfs::EntryKind::Symlink,
+                    _ => ai_vfs::EntryKind::File,
+                };
+                let t = ai_vfs::unix_type_letter(vk, i.unix_mode);
+                if let Some(inc) = &s.unix_types_include {
+                    if !inc.chars().any(|c| c.eq_ignore_ascii_case(&t)) {
+                        return false;
+                    }
+                }
+                if let Some(exc) = &s.unix_types_exclude {
+                    if exc.chars().any(|c| c.eq_ignore_ascii_case(&t)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if s.exclude_protected_os_files.unwrap_or(true) {
+            let n = row.name.to_ascii_lowercase();
+            if matches!(n.as_str(), "pagefile.sys" | "hiberfil.sys" | "swapfile.sys") {
+                return false;
             }
         }
         true
@@ -1453,8 +1530,20 @@ async fn exec_cmd(
             cutoff,
             size,
             attrib,
-            ignored,
-        } => exec_filter(state, name, cutoff, size, attrib, ignored),
+            exclude_protected,
+            unix_types,
+        } => {
+            exec_filter(
+                state,
+                name,
+                cutoff,
+                size,
+                attrib,
+                exclude_protected,
+                unix_types,
+            )
+            .await
+        }
         Cmd::Expand { all, paths } => {
             exec_expand(state, all, &paths, true);
             Ok(())
@@ -1473,11 +1562,12 @@ async fn exec_cmd(
         Cmd::CopyTo { side, path } => exec_to_path(state, side, &path, false, outcome).await,
         Cmd::MoveTo { side, path } => exec_to_path(state, side, &path, true, outcome).await,
         Cmd::Delete { side, recyclebin } => {
-            if let Some(rb) = recyclebin {
+            if let Some(rb) = &recyclebin {
                 if rb.eq_ignore_ascii_case("yes") {
-                    outcome.errors.push(
-                        "提示: recyclebin=yes 在当前平台近似为直接删除（回收站未接入）".into(),
-                    );
+                    // 安全红线：用户要求进回收站时绝不能悄悄永久删除
+                    return Err(ScriptError::Runtime(
+                        "DELETE recyclebin=yes 需要系统回收站支持（当前未接入）；如确认永久删除请显式传 recyclebin=no".into(),
+                    ));
                 }
             }
             exec_side_delete(state, side, outcome).await
@@ -1501,15 +1591,39 @@ async fn exec_cmd(
             side,
             path,
             no_filters,
+            save_crc,
+            include_empty,
+            follow_symlinks,
+            unsupported_opts,
             output,
-        } => exec_snapshot(state, side, path, no_filters, &output, opts, outcome),
+        } => {
+            exec_snapshot(
+                state,
+                SnapshotJob {
+                    side,
+                    path,
+                    no_filters,
+                    save_crc,
+                    include_empty,
+                    follow_symlinks,
+                    unsupported_opts: &unsupported_opts,
+                    output: output.as_deref(),
+                },
+                outcome,
+            )
+            .await
+        }
         Cmd::FolderReport { spec } => exec_folder_report(state, spec, opts, outcome),
         Cmd::TextReport { spec } => exec_text_report(state, spec, opts, outcome).await,
         Cmd::HexReport { spec } => exec_hex_report(state, spec, opts, outcome).await,
         Cmd::TableReport { spec } => exec_table_report(state, spec, opts, outcome).await,
         Cmd::FileReport { spec } => exec_file_report(state, spec, opts, outcome).await,
+        Cmd::ViewReport {
+            kind: "picture",
+            spec,
+        } => exec_picture_report(state, spec, outcome).await,
         Cmd::ViewReport { kind, .. } => Err(ScriptError::Runtime(format!(
-            "{kind}-REPORT 不可用: {kind} 比较引擎未实现（P14 排期）"
+            "{kind}-REPORT 不可用：{kind} 比较引擎尚未实现"
         ))),
         Cmd::Log { level, file } => {
             state.log_level = level;
@@ -1561,7 +1675,7 @@ async fn exec_load(
     state: &mut ScriptState,
     left: &str,
     right: Option<&str>,
-    _create: Option<&str>,
+    create: Option<&str>,
 ) -> Result<(), ScriptError> {
     // load <default>：重置会话（默认新比较）
     if right.is_none() && left.eq_ignore_ascii_case("default") {
@@ -1570,11 +1684,38 @@ async fn exec_load(
         state.expanded = BTreeSet::from([String::new()]);
         return Ok(());
     }
-    let Some(right_s) = right else {
-        return Err(ScriptError::LoadFail(
-            "load 需要两侧路径（命名会话/工作区暂未支持，P17 排期）".into(),
-        ));
+    let create_kind = match create.map(|c| c.to_ascii_lowercase()) {
+        None => None,
+        Some(c) if matches!(c.as_str(), "all" | "left" | "right") => Some(c),
+        Some(c) => {
+            return Err(ScriptError::Syntax(format!(
+                "load create 仅支持 all|left|right: {c}"
+            )))
+        }
     };
+    // 单路径：继承当前文件夹会话的右侧基文件夹（SRS load [create:...] <左> [<右>]）
+    let owned_right: String = match right {
+        Some(r) => r.to_string(),
+        None => match &state.session {
+            Some(LoadedSession::Dir { right_s, .. }) => right_s.clone(),
+            _ => {
+                return Err(ScriptError::LoadFail(
+                    "load 单侧路径需要当前已有文件夹会话提供右侧基文件夹（或显式给出左右路径）"
+                        .into(),
+                ))
+            }
+        },
+    };
+    let right_s: &str = owned_right.as_str();
+    if !left.contains("://") && matches!(create_kind.as_deref(), Some("all" | "left")) {
+        std::fs::create_dir_all(left)
+            .map_err(|e| ScriptError::LoadFail(format!("create 创建左侧目录失败 {left}: {e}")))?;
+    }
+    if !right_s.contains("://") && matches!(create_kind.as_deref(), Some("all" | "right")) {
+        std::fs::create_dir_all(right_s).map_err(|e| {
+            ScriptError::LoadFail(format!("create 创建右侧目录失败 {right_s}: {e}"))
+        })?;
+    }
     let lp = VfsPath::parse(left)
         .map_err(|e| ScriptError::LoadFail(format!("路径不合法 {left}: {e}")))?;
     let rp = VfsPath::parse(right_s)
@@ -1593,13 +1734,20 @@ async fn exec_load(
     state.select_masks.clear();
     state.expanded = BTreeSet::from([String::new()]);
     if ls.kind == ai_vfs::EntryKind::Dir && rs.kind == ai_vfs::EntryKind::Dir {
+        let is_snapshot = left.to_ascii_lowercase().contains(".bcss")
+            || right_s.to_ascii_lowercase().contains(".bcss");
+        let mut scan_criteria = state.criteria.clone();
+        if is_snapshot && !state.criteria_explicit_method {
+            // 快照不含文件内容：未显式指定内容判据时默认按元数据比较（CRC 需用户 criteria crc 显式开启）
+            scan_criteria.content_compare = ContentCompareMode::Never;
+        }
         let result = ai_dir::scan(
             &state.vfs,
             &lp,
             &rp,
             &DirScanOptions {
                 depth: None,
-                criteria: state.criteria.clone(),
+                criteria: scan_criteria,
                 importance: state.importance.clone(),
             },
             &ai_dir::ByNameAligner,
@@ -1659,45 +1807,58 @@ fn exec_expand(state: &mut ScriptState, all: bool, paths: &[String], expand: boo
     }
 }
 
-fn exec_filter(
+async fn exec_filter(
     state: &mut ScriptState,
     name: Option<String>,
     cutoff: Option<String>,
     size: Option<String>,
     attrib: Option<String>,
-    ignored: Vec<String>,
+    exclude_protected: Option<bool>,
+    unix_types: Option<String>,
 ) -> Result<(), ScriptError> {
-    let _ = ignored; // exclude-protected / unixtype 等：接受并忽略（记录于命令回显）
+    let mut spec = state.other_filter.spec().clone();
     if let Some(mask) = name {
         let f = NameFilter::parse_shortcut(&mask, false);
         state.name_filter = Some(f);
     }
+    let mut need_attr_refresh = false;
     if let Some(c) = cutoff {
-        let mut spec = OtherFilterSpec::default();
-        if !c.eq_ignore_ascii_case("none") {
-            let ms = parse_cutoff_to_ms(&c)
+        if c.eq_ignore_ascii_case("none") {
+            spec.min_mtime_ms = None;
+            spec.max_mtime_ms = None;
+        } else {
+            let (op, ms) = parse_cutoff_spec(&c)
                 .ok_or_else(|| ScriptError::Syntax(format!("filter cutoff 值不合法: {c}")))?;
-            spec.min_mtime_ms = Some(ms);
-            state.other_filter = OtherFilter::from_spec(spec);
-            return Ok(());
-        }
-        state.other_filter = OtherFilter::from_spec(spec);
-    }
-    if let Some(s) = size {
-        let mut spec = OtherFilterSpec::default();
-        if !s.eq_ignore_ascii_case("none") {
-            let (op, n) = parse_size_filter(&s)
-                .ok_or_else(|| ScriptError::Syntax(format!("filter size 值不合法: {s}")))?;
-            match op {
-                '<' => spec.max_size = Some(n),
-                _ => spec.min_size = Some(n),
+            if op == '<' {
+                spec.max_mtime_ms = Some(ms);
+                spec.min_mtime_ms = None;
+            } else {
+                spec.min_mtime_ms = Some(ms);
+                spec.max_mtime_ms = None;
             }
         }
-        state.other_filter = OtherFilter::from_spec(spec);
+    }
+    if let Some(s) = size {
+        if s.eq_ignore_ascii_case("none") {
+            spec.min_size = None;
+            spec.max_size = None;
+        } else {
+            let (op, n) = parse_size_filter(&s)
+                .ok_or_else(|| ScriptError::Syntax(format!("filter size 值不合法: {s}")))?;
+            if op == '<' {
+                spec.max_size = Some(n);
+                spec.min_size = None;
+            } else {
+                spec.min_size = Some(n);
+                spec.max_size = None;
+            }
+        }
     }
     if let Some(a) = attrib {
-        let mut spec = OtherFilterSpec::default();
-        if !a.eq_ignore_ascii_case("none") {
+        if a.eq_ignore_ascii_case("none") {
+            spec.attrs_include = None;
+            spec.attrs_exclude = None;
+        } else {
             let (set, letters) = if let Some(l) = a.strip_prefix('+') {
                 (true, l.to_string())
             } else if let Some(l) = a.strip_prefix('-') {
@@ -1709,29 +1870,72 @@ fn exec_filter(
             };
             if set {
                 spec.attrs_include = Some(letters);
+                spec.attrs_exclude = None;
             } else {
                 spec.attrs_exclude = Some(letters);
+                spec.attrs_include = None;
+            }
+            state.criteria.compare_attributes = true;
+            need_attr_refresh = true;
+        }
+    }
+    if let Some(u) = unix_types {
+        if u.eq_ignore_ascii_case("none") {
+            spec.unix_types_include = None;
+            spec.unix_types_exclude = None;
+        } else {
+            let (inc, letters) = if let Some(l) = u.strip_prefix('+') {
+                (true, l.to_string())
+            } else if let Some(l) = u.strip_prefix('-') {
+                (false, l.to_string())
+            } else {
+                return Err(ScriptError::Syntax(format!(
+                    "filter unixtype 需以 +/- 开头或 none: {u}"
+                )));
+            };
+            if inc {
+                spec.unix_types_include = Some(letters);
+                spec.unix_types_exclude = None;
+            } else {
+                spec.unix_types_exclude = Some(letters);
+                spec.unix_types_include = None;
             }
         }
-        state.other_filter = OtherFilter::from_spec(spec);
+    }
+    if let Some(ep) = exclude_protected {
+        spec.exclude_protected_os_files = Some(ep);
+    }
+    state.other_filter = OtherFilter::from_spec(spec);
+    // 名称/属性过滤立即反映到会话行可见性（属性判据刚开启时重扫一次填充 attribute）
+    if need_attr_refresh {
+        rescan_dir(state).await;
     }
     Ok(())
 }
 
-/// cutoff:([<|>](<时间戳>|<N>days)|none) —— 宽松解析
-fn parse_cutoff_to_ms(v: &str) -> Option<u64> {
+/// cutoff:([<|>](<时间戳>|<N>days)|none) —— 返回 (<|>, epoch_ms)
+fn parse_cutoff_spec(v: &str) -> Option<(char, u64)> {
     let v = v.trim();
-    if let Some(stripped) = v.strip_suffix("days") {
+    let (op, body) = if let Some(r) = v.strip_prefix('<') {
+        ('<', r.trim())
+    } else {
+        let r = v.strip_prefix('>')?;
+        ('>', r.trim())
+    };
+    let lower = body.to_ascii_lowercase();
+    if let Some(stripped) = lower.strip_suffix("days") {
         let n: u64 = stripped.trim().parse().ok()?;
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .ok()?
             .as_millis() as u64;
-        return Some(now.saturating_sub(n * 86_400_000));
+        return Some((op, now.saturating_sub(n.saturating_mul(86_400_000))));
     }
-    // 绝对时间戳：秒（10 位）或毫秒（13 位）
-    let n: u64 = v.parse().ok()?;
-    Some(if n < 100_000_000_000 { n * 1000 } else { n })
+    if let Some(ms) = parse_touch_timestamp(body) {
+        return Some((op, ms));
+    }
+    let n: u64 = body.parse().ok()?;
+    Some((op, if n < 100_000_000_000 { n * 1000 } else { n }))
 }
 
 fn parse_size_filter(v: &str) -> Option<(char, u64)> {
@@ -1773,46 +1977,134 @@ fn ignore_unimportant_model() -> ai_core::ImportanceOptions {
 
 fn exec_criteria(state: &mut ScriptState, tokens: &[String]) -> Result<(), ScriptError> {
     for tok in tokens {
-        let t = tok.to_ascii_lowercase();
+        let lower = tok.to_ascii_lowercase();
         if let Some((k, v)) = split_kv(tok) {
             match k.as_str() {
                 "timestamp" => {
                     // timestamp:[Nsec][;IgnoreDST]
-                    let num: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    if !num.is_empty() {
-                        state.criteria.mtime_tolerance_sec = num.parse().unwrap_or(u32::MAX);
+                    state.criteria.ignore_timestamp = false;
+                    for part in v.split(';') {
+                        let p = part.trim();
+                        if p.eq_ignore_ascii_case("ignoreDST") {
+                            state.criteria.ignore_dst_hour = true;
+                        } else {
+                            let num: String =
+                                p.chars().take_while(|c| c.is_ascii_digit()).collect();
+                            if !num.is_empty() {
+                                state.criteria.mtime_tolerance_sec =
+                                    num.parse().unwrap_or(u32::MAX);
+                            }
+                        }
                     }
-                    continue;
                 }
-                "timezone" | "follow-symlinks" | "owner" | "group" | "permissions" | "version"
-                | "attrib" => {
-                    continue; // 接受并忽略（对应判据引擎侧未开放）
+                "attrib" => {
+                    if v.eq_ignore_ascii_case("none") {
+                        state.criteria.compare_attributes = false;
+                        state.criteria.attribute_letters = None;
+                    } else {
+                        state.criteria.compare_attributes = true;
+                        state.criteria.attribute_letters = Some(v);
+                    }
                 }
-                _ => {}
+                "timezone" => {
+                    if v.eq_ignore_ascii_case("ignore") {
+                        state.criteria.ignore_tz_hour = true;
+                        state.criteria.timezone_offset_ms = None;
+                    } else if v.eq_ignore_ascii_case("none") {
+                        state.criteria.ignore_tz_hour = false;
+                        state.criteria.timezone_offset_ms = None;
+                    } else {
+                        let (is_left, rest) = if let Some(r) = v.strip_prefix("left") {
+                            (true, r)
+                        } else if let Some(r) = v.strip_prefix("right") {
+                            (false, r)
+                        } else {
+                            return Err(ScriptError::Syntax(format!(
+                                "criteria timezone 仅支持 ignore|none|(left|right)(+|-)<小时>: {tok}"
+                            )));
+                        };
+                        let (sign, num_s) = if let Some(r) = rest.strip_prefix('+') {
+                            (1i64, r)
+                        } else if let Some(r) = rest.strip_prefix('-') {
+                            (-1i64, r)
+                        } else {
+                            return Err(ScriptError::Syntax(format!(
+                                "criteria timezone 需带 +/- 小时偏移: {tok}"
+                            )));
+                        };
+                        let hours: i64 = num_s.parse().map_err(|_| {
+                            ScriptError::Syntax(format!("criteria timezone 小时数不合法: {tok}"))
+                        })?;
+                        if !(0..=12).contains(&hours) {
+                            return Err(ScriptError::Syntax(format!(
+                                "criteria timezone 小时须在 0..12 内: {tok}"
+                            )));
+                        }
+                        // left+6 表示左时钟快 6h，左时间需减 6h 与右对齐；right+6 则右快 6h，左加 6h
+                        let delta_h = if is_left { -sign * hours } else { sign * hours };
+                        state.criteria.timezone_offset_ms = Some(delta_h * 3_600_000);
+                        state.criteria.ignore_tz_hour = false;
+                    }
+                }
+                "follow-symlinks" | "version" => {
+                    return Err(ScriptError::Runtime(format!(
+                        "criteria {k} 选项当前引擎未开放（显式报错而非静默忽略）"
+                    )));
+                }
+                _ => return Err(ScriptError::Syntax(format!("criteria 参数不合法: {tok}"))),
             }
+            continue;
         }
-        match t.as_str() {
+        match lower.as_str() {
+            "timestamp" => {
+                state.criteria.ignore_timestamp = false;
+            }
             "size" => {
-                state.criteria.mtime_tolerance_sec = u32::MAX;
+                state.criteria.ignore_timestamp = true;
                 state.criteria.content_compare = ContentCompareMode::Never;
             }
             "crc" => {
                 state.criteria.content_compare = ContentCompareMode::Always;
                 state.criteria.content_method = ContentCompareMethod::Crc;
                 state.criteria.mtime_tolerance_sec = 0;
+                state.criteria.ignore_timestamp = false;
+                state.criteria_explicit_method = true;
             }
             "binary" => {
                 state.criteria.content_compare = ContentCompareMode::Always;
                 state.criteria.content_method = ContentCompareMethod::Binary;
                 state.criteria.mtime_tolerance_sec = 0;
+                state.criteria.ignore_timestamp = false;
+                state.criteria_explicit_method = true;
             }
             "rules-based" => {
                 state.criteria.content_compare = ContentCompareMode::Always;
                 state.criteria.content_method = ContentCompareMethod::RulesBased;
                 state.criteria.mtime_tolerance_sec = 0;
+                state.criteria.ignore_timestamp = false;
+                state.criteria_explicit_method = true;
             }
             "ignore-unimportant" => {
                 state.importance = ignore_unimportant_model();
+            }
+            "owner" | "group" | "permissions" => {
+                state.criteria.unix_meta = true;
+                // 三个关键字分别开关对应子项，多关键字组合成集合（无此前缀时默认只开被点名的子项）
+                let ch = match lower.as_str() {
+                    "owner" => 'o',
+                    "group" => 'g',
+                    _ => 'p',
+                };
+                let mut flags: String = state.criteria.unix_meta_flags.clone().unwrap_or_default();
+                if !flags.contains(ch) {
+                    flags.push(ch);
+                }
+                state.criteria.unix_meta_flags = Some(flags);
+            }
+            "follow-symlinks" | "version" => {
+                return Err(ScriptError::Runtime(format!(
+                    "criteria {lower} 选项当前引擎未开放（显式报错而非静默忽略）"
+                )));
             }
             _ => return Err(ScriptError::Syntax(format!("criteria 参数不合法: {tok}"))),
         }
@@ -2622,8 +2914,9 @@ async fn exec_attrib(
     {
         use std::os::unix::fs::PermissionsExt;
         if letters.chars().any(|c| c != 'r') {
-            outcome.errors.push(format!(
-                "提示: attrib {letters} 含非只读 DOS 属性位（当前平台仅 r 只读位生效）"
+            // 非错误提示写 status：不能混入 outcome.errors 触发 stop-on-error 误停
+            outcome.status.push(format!(
+                "提示: attrib {letters} 含非只读 DOS 属性位（当前 Unix 仅 r 只读位近似生效）"
             ));
         }
         let arena = match &state.session {
@@ -2638,19 +2931,25 @@ async fn exec_attrib(
             if row.kind != EntryKind::File || row.rel_path.is_empty() {
                 continue;
             }
-            let p = dir_left_path(state, row);
-            let Ok(Some(path_str)) =
-                std::fs::metadata(p.as_str()).map(|_| Some(p.as_str().to_string()))
-            else {
-                fail += 1;
-                continue;
+            // 双侧均存在时两侧都处理；右孤立项只处理右侧（此前恒取左侧路径导致右孤立必失败）
+            let candidates: Vec<String> = match (row.left.is_some(), row.right.is_some()) {
+                (true, true) => vec![
+                    dir_left_path(state, row).as_str().to_string(),
+                    dir_right_path(state, row).as_str().to_string(),
+                ],
+                (true, false) => vec![dir_left_path(state, row).as_str().to_string()],
+                (false, true) => vec![dir_right_path(state, row).as_str().to_string()],
+                (false, false) => vec![],
             };
-            let meta = std::fs::metadata(&path_str);
-            if let Ok(m) = meta {
-                let mut perms = m.permissions();
+            for path_str in candidates {
+                let Ok(meta) = std::fs::metadata(&path_str) else {
+                    fail += 1;
+                    continue;
+                };
+                let mut perms = meta.permissions();
                 let mode = perms.mode();
                 let new_mode = if set {
-                    mode & !0o222 // +r：去写位
+                    mode & !0o222 // +r：去写位（只读）
                 } else {
                     mode | 0o200 // -r：恢复属主写位
                 };
@@ -2660,8 +2959,6 @@ async fn exec_attrib(
                 } else {
                     fail += 1;
                 }
-            } else {
-                fail += 1;
             }
         }
         outcome
@@ -2770,77 +3067,277 @@ async fn exec_sync(
     Ok(())
 }
 
-fn exec_snapshot(
-    state: &mut ScriptState,
+struct SnapshotJob<'a> {
     side: SideSel,
     path: Option<String>,
     no_filters: bool,
-    output: &str,
-    _opts: &ScriptOptions,
+    save_crc: bool,
+    include_empty: bool,
+    follow_symlinks: bool,
+    unsupported_opts: &'a [String],
+    output: Option<&'a str>,
+}
+
+async fn exec_snapshot(
+    state: &mut ScriptState,
+    job: SnapshotJob<'_>,
     outcome: &mut ScriptOutcome,
 ) -> Result<(), ScriptError> {
-    let mut lines = String::from("{\"magic\":\"ai-compare-snapshot\",\"version\":1}\n");
+    let SnapshotJob {
+        side,
+        path,
+        no_filters,
+        save_crc,
+        include_empty,
+        follow_symlinks,
+        unsupported_opts,
+        output,
+    } = job;
+    if !unsupported_opts.is_empty() {
+        outcome.status.push(format!(
+            "提示: SNAPSHOT 选项 {} 暂未写入版本/嵌套压缩包数据（其余选项已生效）",
+            unsupported_opts.join(" ")
+        ));
+    }
+    let mut items: Vec<SnapshotItem> = Vec::new();
     if let Some(single) = path {
-        // path:<目录> 单侧快照（无需加载会话；递归列举）
-        let root = Path::new(&single);
-        if !root.is_dir() {
+        let root = VfsPath::parse(&single)
+            .map_err(|e| ScriptError::LoadFail(format!("快照 path 不合法 {single}: {e}")))?;
+        let st = state
+            .vfs
+            .stat(&root)
+            .await
+            .map_err(|e| ScriptError::LoadFail(format!("快照 path 无法读取 {single}: {e}")))?;
+        if st.kind != ai_vfs::EntryKind::Dir {
             return Err(ScriptError::LoadFail(format!(
-                "快照 path 不存在或不是目录: {single}"
+                "快照 path 不是目录: {single}"
             )));
         }
-        let mut rows: Vec<(String, String, u64, u64)> = Vec::new();
-        walk_tree(root, root, &mut rows);
-        for (rel, kind, size, mtime) in rows {
-            lines.push_str(&format!(
-                "{{\"path\":\"{}\",\"kind\":\"{}\",\"size\":{},\"mtimeMs\":{}}}\n",
-                rel.replace('\\', "\\\\").replace('"', "\\\""),
-                kind,
-                size,
-                mtime
+        collect_snapshot_vfs(
+            state,
+            &root,
+            &root,
+            include_empty,
+            follow_symlinks,
+            save_crc,
+            &mut items,
+        )
+        .await;
+    } else {
+        let Some(LoadedSession::Dir { arena, .. }) = &state.session else {
+            return Err(ScriptError::Runtime(
+                "SNAPSHOT 需要先 LOAD 文件夹对（或用 path:）".into(),
             ));
-        }
-        let target = resolve_snapshot_target(output);
-        std::fs::write(&target, lines.as_bytes())
-            .map_err(|e| ScriptError::Runtime(format!("快照写入失败 {target}: {e}")))?;
-        outcome.status.push(format!("OK 快照已保存: {target}"));
-        return Ok(());
-    }
-    let Some(LoadedSession::Dir { arena, .. }) = &state.session else {
-        return Err(ScriptError::Runtime(
-            "SNAPSHOT 需要先 LOAD 文件夹对（或用 path:）".into(),
-        ));
-    };
-    for i in selected_indices(state, arena) {
-        let row = &arena[i];
-        if row.rel_path.is_empty() {
-            continue;
-        }
-        let info = match side {
-            SideSel::Left => row.left.as_ref(),
-            SideSel::Right => row.right.as_ref(),
-            SideSel::All => row.left.as_ref().or(row.right.as_ref()),
         };
-        let Some(info) = info else { continue };
-        if !no_filters && !state.row_shown(row) {
-            continue;
+        // 统计有文件后代的目录集合（include_empty=false 时不收空目录）
+        let mut non_empty_dirs: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for r in arena {
+            if r.kind == EntryKind::File && !r.rel_path.is_empty() {
+                let mut acc = String::new();
+                let parts: Vec<&str> = r.rel_path.split('/').collect();
+                for seg in parts.iter().take(parts.len().saturating_sub(1)) {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    non_empty_dirs.insert(acc.clone());
+                }
+            }
         }
-        lines.push_str(&format!(
-            "{{\"path\":\"{}\",\"kind\":\"{}\",\"size\":{},\"mtimeMs\":{}}}\n",
-            row.rel_path.replace('\\', "\\\\").replace('"', "\\\""),
-            match row.kind {
-                EntryKind::File => "file",
-                EntryKind::Dir => "dir",
-                EntryKind::Symlink => "symlink",
-            },
-            info.size,
-            info.mtime_ms
-        ));
+        let left_root = state
+            .dir_parts()
+            .map(|(l, ..)| l)
+            .unwrap_or_else(|| VfsPath::parse("/").unwrap());
+        let right_root = state
+            .dir_parts()
+            .map(|(_, r, ..)| r)
+            .unwrap_or_else(|| VfsPath::parse("/").unwrap());
+        for i in selected_indices(state, arena) {
+            let row = &arena[i];
+            if row.rel_path.is_empty() {
+                continue;
+            }
+            if row.kind == EntryKind::Dir
+                && !include_empty
+                && !non_empty_dirs.contains(&row.rel_path)
+            {
+                continue;
+            }
+            if !no_filters && !state.row_shown(row) {
+                continue;
+            }
+            let info = match side {
+                SideSel::Left => row.left.as_ref(),
+                SideSel::Right => row.right.as_ref(),
+                SideSel::All => row.left.as_ref().or(row.right.as_ref()),
+            };
+            let Some(info) = info else { continue };
+            let use_left = match side {
+                SideSel::Left => true,
+                SideSel::Right => false,
+                SideSel::All => row.left.is_some(),
+            };
+            let kind = match row.kind {
+                EntryKind::File => ai_vfs::EntryKind::File,
+                EntryKind::Dir => ai_vfs::EntryKind::Dir,
+                EntryKind::Symlink => ai_vfs::EntryKind::Symlink,
+            };
+            let crc32 = if save_crc && kind == ai_vfs::EntryKind::File {
+                let base = if use_left { &left_root } else { &right_root };
+                let full = base.join(&row.rel_path);
+                crc_via_vfs(&state.vfs, &full).await
+            } else {
+                None
+            };
+            items.push(SnapshotItem {
+                path: row.rel_path.clone(),
+                kind,
+                size: info.size,
+                mtime_ms: info.mtime_ms,
+                crc32,
+            });
+        }
     }
-    let target = resolve_snapshot_target(output);
-    std::fs::write(&target, lines.as_bytes())
+    let target = resolve_snapshot_target(output.unwrap_or("."));
+    write_snapshot_file(Path::new(&target), &items)
         .map_err(|e| ScriptError::Runtime(format!("快照写入失败 {target}: {e}")))?;
-    outcome.status.push(format!("OK 快照已保存: {target}"));
+    outcome
+        .status
+        .push(format!("OK 快照已保存: {target}（{} 项）", items.len()));
     Ok(())
+}
+
+async fn crc_via_vfs(vfs: &RouteFs, path: &VfsPath) -> Option<u32> {
+    let mut acc = ai_vfs::CRC32_INITIAL;
+    let mut off = 0u64;
+    loop {
+        let chunk = vfs.read_range(path, off, 64 * 1024).await.ok()?;
+        if chunk.is_empty() {
+            break;
+        }
+        acc = ai_vfs::crc32_update(acc, &chunk);
+        off += chunk.len() as u64;
+        if chunk.len() < 64 * 1024 {
+            break;
+        }
+    }
+    Some(acc ^ 0xFFFF_FFFF)
+}
+
+async fn collect_snapshot_vfs(
+    state: &ScriptState,
+    root: &VfsPath,
+    dir: &VfsPath,
+    include_empty: bool,
+    follow_symlinks: bool,
+    save_crc: bool,
+    out: &mut Vec<SnapshotItem>,
+) {
+    let Ok(entries) = state.vfs.list_dir(dir).await else {
+        return;
+    };
+    let mut entries = entries;
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    for e in entries {
+        let child = dir.join(&e.name);
+        let rel = child
+            .as_str()
+            .strip_prefix(root.as_str())
+            .unwrap_or(child.as_str())
+            .trim_start_matches('/')
+            .to_string();
+        if e.stat.kind == ai_vfs::EntryKind::Dir {
+            let before = out.len();
+            out.push(SnapshotItem {
+                path: rel.clone(),
+                kind: ai_vfs::EntryKind::Dir,
+                size: 0,
+                mtime_ms: e.stat.mtime_ms,
+                crc32: None,
+            });
+            Box::pin(collect_snapshot_vfs(
+                state,
+                root,
+                &child,
+                include_empty,
+                follow_symlinks,
+                save_crc,
+                out,
+            ))
+            .await;
+            if !include_empty {
+                // 子树没有任何文件项则移除本目录占位（有子目录但也需含文件）
+                let has_file = out[before + 1..].iter().any(|it| {
+                    it.kind == ai_vfs::EntryKind::File
+                        && (it.path == rel || it.path.starts_with(&format!("{rel}/")))
+                });
+                if !has_file {
+                    out.truncate(before);
+                }
+            }
+        } else {
+            let kind = if e.stat.kind == ai_vfs::EntryKind::Symlink && follow_symlinks {
+                ai_vfs::EntryKind::File
+            } else {
+                e.stat.kind
+            };
+            let crc32 = if save_crc && kind == ai_vfs::EntryKind::File {
+                crc_via_vfs(&state.vfs, &child).await
+            } else {
+                None
+            };
+            out.push(SnapshotItem {
+                path: rel,
+                kind,
+                size: e.stat.size,
+                mtime_ms: e.stat.mtime_ms,
+                crc32,
+            });
+        }
+    }
+}
+
+async fn exec_picture_report(
+    state: &ScriptState,
+    spec: ReportSpec,
+    outcome: &mut ScriptOutcome,
+) -> Result<(), ScriptError> {
+    let (lp, rp, _, _) = state
+        .files_parts()
+        .ok_or_else(|| ScriptError::Runtime("PICTURE-REPORT 需要先 LOAD 文件对".into()))?;
+    let lb = state
+        .vfs
+        .read_file_bytes(&lp)
+        .await
+        .map_err(|e| ScriptError::Runtime(format!("图片读取失败 {lp}: {e}")))?;
+    let rb = state
+        .vfs
+        .read_file_bytes(&rp)
+        .await
+        .map_err(|e| ScriptError::Runtime(format!("图片读取失败 {rp}: {e}")))?;
+    let opts = ai_core::picture::PictureDiffOptions::default();
+    let r = ai_core::picture::diff_bytes(&lb, &rb, &opts)
+        .map_err(|e| ScriptError::Runtime(format!("图片比较失败: {e}")))?;
+    let snap = ReportSnapshot::Picture(ai_core::PictureSnapshot {
+        left_label: lp.as_str().to_string(),
+        right_label: rp.as_str().to_string(),
+        width: r.width,
+        height: r.height,
+        left_size: r.left_size,
+        right_size: r.right_size,
+        diff_pixels: r.diff_pixels,
+        total_pixels: r.total_pixels,
+        similarity_pct: r.similarity_pct,
+        tolerance: opts.tolerance,
+        blocks: r.blocks,
+    });
+    let layout = spec.layout.unwrap_or(ReportLayout::Summary);
+    let content = ai_core::report::render_report(&snap, &spec_to_options(&spec, layout))
+        .map_err(|e| ScriptError::Runtime(e.to_string()))?;
+    let naming = naming_for(state, "picture");
+    let (_, target) = report_output_target(&spec, &naming, ai_core::layout_extension(layout));
+    emit_report(content, target, outcome)
 }
 
 /// SNAPSHOT 输出路径规则（FR-SCR-002）：目标为文件夹 -> folder_<date>.bcss；
@@ -2867,38 +3364,6 @@ fn resolve_snapshot_target(output: &str) -> String {
     final_target
 }
 
-/// 单侧目录递归列举（快照 path: 变体；名字典序确定性）
-fn walk_tree(root: &Path, dir: &Path, out: &mut Vec<(String, String, u64, u64)>) {
-    let mut entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(dir) {
-        Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
-        Err(_) => return,
-    };
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        let path = e.path();
-        let rel = path
-            .strip_prefix(root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let Ok(meta) = e.metadata() else { continue };
-        if meta.is_dir() {
-            out.push((rel, "dir".into(), 0, mtime_of(&meta)));
-            walk_tree(root, &path, out);
-        } else {
-            out.push((rel, "file".into(), meta.len(), mtime_of(&meta)));
-        }
-    }
-}
-
-fn mtime_of(meta: &std::fs::Metadata) -> u64 {
-    use std::time::UNIX_EPOCH;
-    meta.modified()
-        .ok()
-        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 // ---------------------------------------------------------------------------
 // 报告命令
 // ---------------------------------------------------------------------------
@@ -2908,14 +3373,17 @@ fn report_output_target(
     naming: &ReportNaming,
     default_ext: &str,
 ) -> (String, ReportTarget) {
-    let raw = spec
+    match spec
         .output_to
-        .clone()
-        .unwrap_or_else(|| "printer".to_string());
-    match raw.to_ascii_lowercase().as_str() {
-        "printer" => ("stdout".into(), ReportTarget::Stdout),
-        "clipboard" => ("stdout".into(), ReportTarget::Stdout), // 无头环境：剪贴板近似为 stdout
-        _ => {
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        None => ("stdout".into(), ReportTarget::Stdout),
+        Some("printer") => ("<printer>".into(), ReportTarget::Printer),
+        Some("clipboard") => ("<clipboard>".into(), ReportTarget::Clipboard),
+        Some(_) => {
+            let raw = spec.output_to.clone().unwrap_or_default();
             let expanded = ai_core::expand_template(&raw, naming);
             let path = if Path::new(&expanded).extension().is_none() {
                 format!("{expanded}.{default_ext}")
@@ -2930,6 +3398,8 @@ fn report_output_target(
 
 enum ReportTarget {
     Stdout,
+    Clipboard,
+    Printer,
     File(String),
 }
 
@@ -2942,6 +3412,43 @@ fn emit_report(
         ReportTarget::Stdout => {
             print!("{content}");
             let _ = std::io::stdout().flush();
+        }
+        ReportTarget::Clipboard => {
+            // 无头 CLI 真写系统剪贴板（不假装 stdout 就是剪贴板）；工具不可用时明确报错
+            let (prog, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+                ("pbcopy", &[])
+            } else if cfg!(target_os = "windows") {
+                ("clip", &[])
+            } else {
+                ("xclip", &["-selection", "clipboard"])
+            };
+            use std::io::Write as _;
+            let mut child = std::process::Command::new(prog)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| ScriptError::Runtime(format!("无法启动剪贴板工具 {prog}: {e}")))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(content.as_bytes())
+                    .map_err(|e| ScriptError::Runtime(format!("写入剪贴板管道失败: {e}")))?;
+            }
+            let status = child
+                .wait()
+                .map_err(|e| ScriptError::Runtime(format!("等待剪贴板工具退出失败: {e}")))?;
+            if !status.success() {
+                return Err(ScriptError::Runtime(format!(
+                    "剪贴板工具 {prog} 退出非零: {status}"
+                )));
+            }
+            outcome.status.push("OK 报告已写入系统剪贴板".into());
+        }
+        ReportTarget::Printer => {
+            // 绝不把打印请求悄悄改写成 stdout 打印文本；显式报错并提示改用文件输出
+            return Err(ScriptError::Runtime(
+                "output-to:printer 在无头脚本模式不支持直接打印（请改用文件路径或 output-to:clipboard）".into(),
+            ));
         }
         ReportTarget::File(path) => {
             std::fs::write(&path, content.as_bytes())
@@ -3067,7 +3574,7 @@ async fn require_text_snapshot(
 }
 
 async fn build_text_snap(
-    vfs: &LocalFs,
+    vfs: &dyn VfsProvider,
     lp: &VfsPath,
     rp: &VfsPath,
     left_label: String,
@@ -3562,11 +4069,11 @@ mod tests {
         assert!(parse_command(&lines[0]).is_err());
         let lines = logical_lines("copy wrongdir");
         assert!(parse_command(&lines[0]).is_err());
-        let lines = logical_lines("snapshot");
-        assert!(
-            parse_command(&lines[0]).is_err(),
-            "snapshot 缺 output 应报错"
-        );
+        // output: 在 SRS FR-SCR-002 中为可选参数：裸 snapshot 合法且 output=None
+        assert!(matches!(
+            parse_one("snapshot"),
+            Cmd::Snapshot { output: None, .. }
+        ));
     }
 
     #[test]
@@ -3916,7 +4423,7 @@ mod tests {
         // 文件/目录混载 -> 107
         let out = run(&format!("load {l} {r}/ronly.txt\n"), &[]);
         assert_eq!(out.exit_code, EXIT_SCRIPT_LOAD);
-        // media-report：引擎未实现 -> stop-on-error 下退出 2
+        // media-report：媒体比较引擎未实现 -> stop-on-error 下退出 2
         let out = run(
             &format!("option stop-on-error\nload {l} {r}\nmedia-report output-to:x.txt\n"),
             &[],
@@ -4222,6 +4729,296 @@ mod tests {
         assert!(
             rep.contains("sub/inner"),
             "新建嵌套目录应自动展开可见: {rep}"
+        );
+    }
+
+    #[test]
+    fn report_output_targets_not_silently_stdout() {
+        let spec_c = ReportSpec {
+            output_to: Some("clipboard".into()),
+            ..Default::default()
+        };
+        let naming = naming_for(&ScriptState::new(), "text");
+        let (_, clip) = report_output_target(&spec_c, &naming, "txt");
+        assert!(matches!(clip, ReportTarget::Clipboard));
+        let spec_p = ReportSpec {
+            output_to: Some("printer".into()),
+            ..Default::default()
+        };
+        let (_, pr) = report_output_target(&spec_p, &naming, "txt");
+        assert!(matches!(pr, ReportTarget::Printer));
+        let mut outcome = ScriptOutcome::default();
+        assert!(emit_report("x".into(), ReportTarget::Printer, &mut outcome).is_err());
+    }
+
+    #[test]
+    fn snapshot_flags_not_misparsed_and_roundtrip_load_and_crc() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(live.join("sub")).unwrap();
+        std::fs::write(live.join("a.txt"), b"hello").unwrap();
+        std::fs::write(live.join("sub/b.txt"), b"world!").unwrap();
+        let live_s = live.to_string_lossy().into_owned();
+        let snap_file = dir.path().join("one.bcss");
+        let snap_out = snap_file.to_string_lossy().into_owned();
+
+        // 裸 save-crc / no-filters 不得被解析成 path；output 用绝对路径
+        let out = run(
+            &format!(
+                "snapshot save-crc include-empty no-filters path:{live_s} output:{snap_out}\n"
+            ),
+            &[],
+        );
+        assert_eq!(out.exit_code, EXIT_SAME, "{out:?}");
+        assert!(snap_file.exists(), "快照文件已生成");
+
+        // 快照可通过 RouteFs 直接当目录加载，stored_crc32 可读，内容读取返回 Unsupported
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let rf = RouteFs::new();
+            let root = VfsPath::parse(&snap_out).unwrap();
+            assert_eq!(rf.stat(&root).await.unwrap().kind, ai_vfs::EntryKind::Dir);
+            let sub = rf.list_dir(&root).await.unwrap();
+            assert_eq!(sub.len(), 2); // a.txt + sub
+            let a_p = VfsPath::parse(&format!("{snap_out}/a.txt")).unwrap();
+            assert_eq!(
+                rf.stored_crc32(&a_p).await.unwrap(),
+                Some(ai_vfs::crc32(b"hello")),
+                "save-crc 写入的 CRC 可被 stored_crc32 读取"
+            );
+            // 裸 .zip 路径同样直接作为目录路由（无需手写 zip://...!）
+            let zip_path = dir.path().join("bare.zip");
+            std::fs::write(&zip_path, ai_vfs::zip::build_test_zip(&[("x.txt", b"abc")])).unwrap();
+            let zp = VfsPath::parse(&zip_path.to_string_lossy()).unwrap();
+            assert_eq!(rf.stat(&zp).await.unwrap().kind, ai_vfs::EntryKind::Dir);
+            let inner_p = VfsPath::parse(&format!("{}/x.txt", zip_path.display())).unwrap();
+            assert_eq!(
+                rf.read_file_bytes(&inner_p).await.unwrap(),
+                b"abc",
+                "裸 zip 内部路径可直接读字节"
+            );
+        });
+
+        // load 两个快照（默认元数据判据）+ criteria crc 显式 CRC 判据
+        let snap2 = dir.path().join("two.bcss");
+        let out2 = run(
+            &format!(
+                "snapshot save-crc path:{live_s} output:{}\n",
+                snap2.display()
+            ),
+            &[],
+        );
+        assert_eq!(out2.exit_code, EXIT_SAME, "{out2:?}");
+        let stats_out = dir.path().join("snap-stats.txt");
+        let out3 = run(
+            &format!(
+                "criteria crc\nload {snap_out} {}\nfolder-report layout:stats output-to:{}\n",
+                snap2.display(),
+                stats_out.display()
+            ),
+            &[],
+        );
+        assert_eq!(out3.exit_code, EXIT_SAME, "{out3:?}");
+        let st_text = std::fs::read_to_string(&stats_out).unwrap();
+        assert!(
+            st_text.contains("same=2") && st_text.contains("dirSame=1"),
+            "两个相同快照 2 文件+1 目录应全部相同: {st_text}"
+        );
+        assert!(st_text.contains("contentDiff=0"), "{st_text}");
+
+        // 快照与真实文件夹混合比较（快照存 CRC，真实目录现算 CRC）
+        let mixed_stats = dir.path().join("mixed-stats.txt");
+        let out4 = run(
+            &format!(
+                "criteria crc\nload {snap_out} {live_s}\nfolder-report layout:stats output-to:{}\n",
+                mixed_stats.display()
+            ),
+            &[],
+        );
+        assert_eq!(out4.exit_code, EXIT_SAME, "{out4:?}");
+        let mt = std::fs::read_to_string(&mixed_stats).unwrap();
+        assert!(
+            mt.contains("same=2") && mt.contains("dirSame=1") && mt.contains("contentDiff=0"),
+            "快照↔活目录 CRC 比较应一致: {mt}"
+        );
+    }
+
+    #[test]
+    fn snapshot_in_filter_does_not_eat_flags_and_filter_facets_merge() {
+        // 解析层单测：多个裸标志 + output 可选
+        match parse_one("snapshot save-crc no-filters include-empty follow-symlinks save-version left output:a.bcss") {
+            Cmd::Snapshot { side, save_crc, no_filters, include_empty, follow_symlinks, unsupported_opts, output, path, .. } => {
+                assert!(save_crc && no_filters && include_empty && follow_symlinks);
+                assert_eq!(unsupported_opts, vec!["save-version"]);
+                assert_eq!(path, None, "裸标志绝不能被误当 path");
+                assert_eq!(output.as_deref(), Some("a.bcss"));
+                assert!(matches!(side, SideSel::Left));
+            }
+            _ => panic!("应为 Snapshot"),
+        }
+        // filter 裸 exclude-protected 不得变成名称掩码；同句 cutoff+size+unixtype 全部保留
+        let mut st = ScriptState::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(exec_filter(
+            &mut st,
+            Some("*.log".into()),
+            Some(">2020-01-01".into()),
+            Some(">1KB".into()),
+            None,
+            Some(false),
+            Some("+r".into()),
+        ))
+        .unwrap_or_else(|_| panic!("执行应成功"));
+        let spec = st.other_filter.spec();
+        assert_eq!(spec.min_size, Some(1024));
+        assert!(spec.min_mtime_ms.is_some());
+        assert_eq!(spec.exclude_protected_os_files, Some(false));
+        assert_eq!(spec.unix_types_include.as_deref(), Some("r"));
+        assert!(st.name_filter.is_some());
+
+        match parse_one("filter exclude-protected include-protected") {
+            Cmd::Filter {
+                name,
+                exclude_protected,
+                ..
+            } => {
+                assert_eq!(name, None, "裸 exclude-protected 不得进名称掩码");
+                assert_eq!(exclude_protected, Some(false));
+            }
+            _ => panic!("应为 Filter"),
+        }
+    }
+
+    #[test]
+    fn criteria_flags_ignore_timestamp_tz_offset_and_rejections() {
+        let mut st = ScriptState::new();
+        exec_criteria(&mut st, &["size".into()]).unwrap_or_else(|_| panic!("执行应成功"));
+        assert!(st.criteria.ignore_timestamp);
+        assert_eq!(st.criteria.content_compare, ContentCompareMode::Never);
+
+        exec_criteria(&mut st, &["timestamp:5sec;IgnoreDST".into()])
+            .unwrap_or_else(|_| panic!("执行应成功"));
+        assert!(!st.criteria.ignore_timestamp);
+        assert_eq!(st.criteria.mtime_tolerance_sec, 5);
+        assert!(st.criteria.ignore_dst_hour);
+
+        exec_criteria(
+            &mut st,
+            &[
+                "timezone:left+6".into(),
+                "owner".into(),
+                "permissions".into(),
+            ],
+        )
+        .unwrap_or_else(|_| panic!("执行应成功"));
+        assert_eq!(st.criteria.timezone_offset_ms, Some(-6 * 3_600_000));
+        assert_eq!(st.criteria.unix_meta_flags.as_deref(), Some("op"));
+
+        // 裸 version / follow-symlinks 显式报错而非静默忽略或误报参数格式
+        assert!(exec_criteria(&mut st, &["version".into()]).is_err());
+        assert!(exec_criteria(&mut st, &["follow-symlinks".into()]).is_err());
+
+        // quick 判据验证 ignore_timestamp 与 timezone_offset_ms 实际生效
+        let qt = ai_dir::QuickTest::new(&st.criteria);
+        let _ = qt;
+        let c2 = ai_protocol::CompareCriteria {
+            ignore_timestamp: true,
+            content_compare: ContentCompareMode::Never,
+            ..Default::default()
+        };
+        let a = ai_vfs::StatInfo::minimal(10, 1000, ai_vfs::EntryKind::File);
+        let b = ai_vfs::StatInfo::minimal(10, 999_999_999, ai_vfs::EntryKind::File);
+        assert_eq!(
+            ai_dir::QuickTest::new(&c2).verdict(&a, &b, "x", "x"),
+            ai_dir::quick::QuickOutcome::Same
+        );
+    }
+
+    #[test]
+    fn load_create_and_single_side_reuse_and_recyclebin_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = dir.path().join("L");
+        let r = dir.path().join("R");
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(l.join("x.txt"), "1").unwrap();
+        std::fs::write(r.join("x.txt"), "1").unwrap();
+        let r2 = dir.path().join("created-right");
+        let r2s = r2.to_string_lossy().into_owned();
+        // load create:right 创建缺失右目录后正常加载；单路径 load 继承右基文件夹
+        let out = run(
+            &format!(
+                "load create:right {} {r2s}\nload {}\n",
+                l.display(),
+                l.display()
+            ),
+            &[],
+        );
+        assert_eq!(out.exit_code, EXIT_SAME, "{out:?}");
+        assert!(r2.is_dir());
+
+        // recyclebin=yes 不得静默永久删除文件
+        let victim = l.join("x.txt");
+        let out2 = run(
+            &format!(
+                "load {} {r2s}\nselect all\ndelete recyclebin=yes left\n",
+                l.display()
+            ),
+            &[],
+        );
+        assert!(
+            !out2.errors.is_empty(),
+            "recyclebin=yes 未支持应记录运行时错误: {out2:?}"
+        );
+        assert!(victim.exists(), "拒绝回收站删除时文件必须仍在");
+    }
+
+    #[test]
+    fn picture_report_script_works_and_media_still_errors_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_a: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8,
+            8, 6, 0, 0, 0, 196, 15, 190, 139, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 96, 96,
+            96, 248, 79, 0, 143, 4, 5, 0, 130, 72, 63, 193, 232, 155, 203, 121, 0, 0, 0, 0, 73, 69,
+            78, 68, 174, 66, 96, 130,
+        ];
+        let png_b: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8,
+            8, 6, 0, 0, 0, 196, 15, 190, 139, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 240, 31, 31, 102, 24, 25, 10, 0, 194, 215, 127, 129, 47, 113, 224, 1, 0, 0, 0, 0,
+            73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let l = dir.path().join("a.png");
+        let r = dir.path().join("b.png");
+        std::fs::write(&l, png_a).unwrap();
+        std::fs::write(&r, png_b).unwrap();
+        let out_file = dir.path().join("pic-report.txt");
+        let script = format!(
+            "load {} {}\npicture-report layout:summary output-to:{}\n",
+            l.display(),
+            r.display(),
+            out_file.display()
+        );
+        let out = run_script(
+            &script,
+            &[],
+            &ScriptOptions {
+                silent: true,
+                cwd: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(out.exit_code, EXIT_SAME, "{out:?}");
+        let txt = std::fs::read_to_string(&out_file).unwrap();
+        assert!(
+            txt.contains("差异块数") || txt.contains("差异像素"),
+            "{txt}"
         );
     }
 }

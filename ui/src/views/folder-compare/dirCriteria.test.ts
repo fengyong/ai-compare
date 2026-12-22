@@ -27,6 +27,28 @@ describe('criteriaFromCompareGroup', () => {
     expect(criteriaFromCompareGroup({})).toEqual(DEFAULT_DIR_CRITERIA);
   });
 
+  it('快速测试完整判据（DST/时区/忽略时间戳/大小写/属性/Unix）映射到引擎 CompareCriteria', () => {
+    const c = criteriaFromCompareGroup({
+      ignoreDstHour: false,
+      ignoreTzHour: true,
+      ignoreTimestamp: true,
+      compareCase: false,
+      compareAttributes: true,
+      attributeLetters: ' rs ',
+      unixMeta: true,
+    });
+    expect(c.ignoreDstHour).toBe(false);
+    expect(c.ignoreTzHour).toBe(true);
+    expect(c.ignoreTimestamp).toBe(true);
+    expect(c.compareCase).toBe(false);
+    expect(c.compareAttributes).toBe(true);
+    expect(c.attributeLetters).toBe('rs');
+    expect(c.unixMeta).toBe(true);
+    // 旧键名 ignoreDst 兼容
+    expect(criteriaFromCompareGroup({ ignoreDst: false }).ignoreDstHour).toBe(false);
+    expect(criteriaFromCompareGroup({ attributeLetters: '   ' }).attributeLetters).toBeUndefined();
+  });
+
   it('非法/缺失值回落默认，不把 undefined 传进引擎（serde 会整份拒绝）', () => {
     expect(isContentMethod('sha256')).toBe(false);
     expect(isContentMethod(undefined)).toBe(false);

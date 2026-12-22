@@ -26,6 +26,7 @@ export const S = {
   },
   /** 队列 5：报告对话框（FR-RPT-001/002） */
   report: {
+    unsupportedSession: '当前会话类型不支持会话报告',
     title: '报告',
     open: '报告',
     layout: '布局',

@@ -6,6 +6,8 @@
  * 多窗口/多标签：注册为栈，后挂载的视图优先接命令；某个视图卸载只摘除
  * 自己的条目，不会把仍在挂载的其它文本视图的注册一并清空。
  */
+import type { TextDisplayFilterMode, TextLineTransformKind } from './textDisplayFilter';
+
 export interface TextViewActions {
   toggleWrap(): void;
   toggleBookmark(): void;
@@ -24,6 +26,12 @@ export interface TextViewActions {
   /** BC 编辑菜单：把当前差异部分复制到左/右侧 */
   copyToLeft(): void;
   copyToRight(): void;
+  /** FR-TXT-003 显示过滤预设（全部/上下文/仅差异/仅相同） */
+  setDisplayFilter?(mode: TextDisplayFilterMode): void;
+  /** FR-TXT-021 文本转换（作用于当前活动侧，可撤销） */
+  applyTransform?(kind: TextLineTransformKind): void;
+  /** 当前选区文本；无选区时取活动侧当前差异块文本（用于与剪贴板比较） */
+  selectionOrSectionText?(): string | null;
 }
 
 interface Registration {

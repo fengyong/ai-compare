@@ -49,15 +49,35 @@ import {
 } from './alignment';
 import { loadTextSession, loadTextSessionReuse } from './textSession';
 import { effectiveRulesFor } from './rulesRuntime';
-import type { Importance, Section, TextEditOp } from '../../protocol/types';
+import type {
+  Importance,
+  LineAlignAlgo,
+  Section,
+  TextEditOp,
+  WhitespaceMode,
+} from '../../protocol/types';
+import type { TextManualAlignSpec } from '../../protocol/generated/TextManualAlignSpec';
+import {
+  addManualAnchor,
+  addManualIgnoreSection,
+  addManualIsolate,
+  clearManualSpec,
+  fetchAllSectionsAfterRediff,
+} from './textAlignManual';
 import {
   allCollapsibleKeys,
-  computeFolds,
   defaultCollapsedKeys,
   hiddenRowCount,
   unfoldKeysFor,
   type FoldRange,
 } from './folding';
+import {
+  computeDisplayFolds,
+  seedCollapsedForMode,
+  transformLines,
+  type TextDisplayFilterMode,
+  type TextLineTransformKind,
+} from './textDisplayFilter';
 import {
   applySidePatches,
   fullSideReplayOp,
@@ -183,6 +203,8 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   const [findIdx, setFindIdx] = useState(0);
   /** FR-TXT-002 自动换行（工具栏「换行」按钮 / 视图菜单） */
   const [wrap, setWrap] = useState(false);
+  const [displayFilter, setDisplayFilter] = useState<TextDisplayFilterMode>('context');
+  const displayFilterRef = useRef<TextDisplayFilterMode>('context');
   /** FR-TXT-023 书签：编号 0-9 → 0 基对齐行号 */
   const [bookmarks, setBookmarks] = useState<BookmarkMap>({});
   /** BC 底部行详细信息：跟随活动窗格光标/差异导航 */
@@ -255,7 +277,12 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     const importance = new Map<number, Importance>();
     for (const s of model.sections) importance.set(s.id, s.important);
     const diffSections = model.sections.filter((s) => s.kind !== 'equal');
-    const folds = computeFolds(aligned.left.rows, contextRowsRef.current, collapsedRef.current);
+    const folds = computeDisplayFolds(
+      aligned.left.rows,
+      displayFilterRef.current,
+      contextRowsRef.current,
+      collapsedRef.current,
+    );
     return { ...aligned, rows: aligned.left.rows, importance, diffSections, folds };
   }, []);
 
@@ -447,6 +474,62 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     },
     [rebuildAndRender],
   );
+
+  // ---- FR-TXT-011 手动对齐 / 对齐算法与选项（引擎内存重 diff，保留未落盘编辑）----
+  const [alignAlgo, setAlignAlgo] = useState<LineAlignAlgo>('standard');
+  const [manualSpec, setManualSpec] = useState<TextManualAlignSpec>(() => clearManualSpec());
+  const [alignWs, setAlignWs] = useState<WhitespaceMode>('significant');
+  const [alignIgnoreCase, setAlignIgnoreCase] = useState(false);
+  const [alignPanelOpen, setAlignPanelOpen] = useState(false);
+  const [alignBusy, setAlignBusy] = useState(false);
+  const alignBusyRef = useRef(false);
+
+  const applyAlignConfig = useCallback(
+    async (nextManual: TextManualAlignSpec, nextAlgo: LineAlignAlgo) => {
+      if (alignBusyRef.current) return;
+      const model = modelRef.current;
+      if (!model) return;
+      alignBusyRef.current = true;
+      setAlignBusy(true);
+      try {
+        const res = await fetchAllSectionsAfterRediff(
+          model.sessionId,
+          nextManual,
+          nextAlgo,
+          undefined,
+          { whitespace: alignWs, ignoreCase: alignIgnoreCase },
+        );
+        if (!res.summary) {
+          setNotice('当前会话不支持在线重对齐');
+          return;
+        }
+        model.sections = res.sections;
+        model.summary = res.summary;
+        currentSectionIdRef.current = null;
+        setManualSpec(nextManual);
+        setAlignAlgo(nextAlgo);
+        putTextSession(model);
+        await rebuildAndRender(model);
+      } catch (err) {
+        setNotice(`对齐失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        alignBusyRef.current = false;
+        setAlignBusy(false);
+      }
+    },
+    [alignIgnoreCase, alignWs, rebuildAndRender, setNotice],
+  );
+
+  const currentDiffSection = useCallback((): {
+    model: TextSessionModel;
+    sec: Section | null;
+  } | null => {
+    const model = modelRef.current;
+    if (!model) return null;
+    const side = activeSideRef.current === 'right' ? 'right' : 'left';
+    const line = (side === 'right' ? paneR.current : paneL.current)?.cursorPos().line ?? 0;
+    return { model, sec: findDiffSectionAtLine(model.sections, side, line) };
+  }, []);
 
   /**
    * 轻量装饰刷新（导航/滚动同步驱动）：只重灌窗格装饰（当前段侧标/查找命中），
@@ -870,7 +953,12 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       const firstRow = sec.left?.start ?? sec.right?.start ?? 0;
       setDetailsCursor((prev) => ({ ...prev, row: firstRow, col: 0 }));
       // 目标行落入折叠区（重 diff 后边界移动）时先展开
-      const folds = computeFolds(derived.rows, contextRowsRef.current, collapsedRef.current);
+      const folds = computeDisplayFolds(
+        derived.rows,
+        displayFilterRef.current,
+        contextRowsRef.current,
+        collapsedRef.current,
+      );
       const need = unfoldKeysFor(folds, [firstRow, Math.max(0, firstRow - 1)]);
       if (need.size > 0 && modelRef.current) {
         for (const k of need) collapsedRef.current.delete(k);
@@ -905,7 +993,12 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     (fromRow: number) => {
       const derived = derivedRef.current;
       if (!derived) return;
-      const folds = computeFolds(derived.rows, contextRowsRef.current, collapsedRef.current);
+      const folds = computeDisplayFolds(
+        derived.rows,
+        displayFilterRef.current,
+        contextRowsRef.current,
+        collapsedRef.current,
+      );
       const keys = unfoldKeysFor(folds, [fromRow]);
       for (const k of keys) collapsedRef.current.delete(k);
       refold();
@@ -936,7 +1029,12 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     (match: FindMatch) => {
       const derived = derivedRef.current;
       if (!derived) return;
-      const folds = computeFolds(derived.rows, contextRowsRef.current, collapsedRef.current);
+      const folds = computeDisplayFolds(
+        derived.rows,
+        displayFilterRef.current,
+        contextRowsRef.current,
+        collapsedRef.current,
+      );
       const need = unfoldKeysFor(folds, [match.line]);
       if (need.size > 0 && modelRef.current) {
         for (const k of need) collapsedRef.current.delete(k);
@@ -1032,6 +1130,43 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     }
     if (changed) void rediffAndRender(model, ops);
   }, [canEdit, findInfo, applySideContent, rediffAndRender]);
+
+  const changeDisplayFilter = useCallback(
+    (mode: TextDisplayFilterMode) => {
+      displayFilterRef.current = mode;
+      setDisplayFilter(mode);
+      const derived = derivedRef.current;
+      if (derived) {
+        collapsedRef.current = seedCollapsedForMode(derived.rows, mode, contextRowsRef.current);
+      }
+      if (modelRef.current) void rebuildAndRender(modelRef.current);
+    },
+    [rebuildAndRender],
+  );
+
+  const applyTextTransform = useCallback(
+    (kind: TextLineTransformKind) => {
+      const model = modelRef.current;
+      if (!model || !canEdit()) {
+        setNotice('当前会话不可编辑');
+        return;
+      }
+      const side = activeSideRef.current === 'right' ? 'right' : 'left';
+      const cur = side === 'left' ? model.leftLines : model.rightLines;
+      const newLines = transformLines(cur, kind, 4);
+      const patches = patchesFromLineReplacement(cur, newLines);
+      if (!patches) {
+        setNotice('当前内容无需转换');
+        return;
+      }
+      model.undo = pushUndo(model.undo, { side, patches, lastAt: Date.now() });
+      applySideContent(model, side, newLines);
+      const ops = opsFromPatches(side, patches);
+      void rediffAndRender(model, ops);
+      setNotice(`已对${side === 'left' ? '左' : '右'}侧执行文本转换（可撤销）`);
+    },
+    [applySideContent, canEdit, rediffAndRender, setNotice],
+  );
 
   const onSelectAllMatchedLines = useCallback(() => {
     const derived = derivedRef.current;
@@ -1233,9 +1368,39 @@ export function TextCompareView({ tab }: { tab: Tab }) {
       toggleDetails: () => setDetailsOpen((v) => !v),
       copyToLeft: () => copyCurrentSection('left'),
       copyToRight: () => copyCurrentSection('right'),
+      setDisplayFilter: changeDisplayFilter,
+      applyTransform: applyTextTransform,
+      selectionOrSectionText: () => {
+        const m = modelRef.current;
+        if (!m) return null;
+        const side = activeSideRef.current === 'right' ? 'right' : 'left';
+        const h = side === 'left' ? paneL.current : paneR.current;
+        const view = h?.getView();
+        if (view) {
+          const sel = view.state.selection.main;
+          if (!sel.empty) return view.state.doc.sliceString(sel.from, sel.to);
+        }
+        const line = h?.cursorPos().line ?? 0;
+        const sec = findDiffSectionAtLine(m.sections, side, line);
+        const r = sec?.[side];
+        if (r && r.end > r.start) {
+          const lines = side === 'left' ? m.leftLines : m.rightLines;
+          return lines.slice(r.start, r.end).join('\n');
+        }
+        return null;
+      },
     });
     return dispose;
-  }, [revealRow, doSave, doSaveAs, gotoSection, navIndex, copyCurrentSection]);
+  }, [
+    revealRow,
+    doSave,
+    doSaveAs,
+    gotoSection,
+    navIndex,
+    copyCurrentSection,
+    changeDisplayFilter,
+    applyTextTransform,
+  ]);
 
   // ---- 底部详细信息偏好持久化（常驻比较栏始终显示）----
   useEffect(() => {
@@ -1417,6 +1582,35 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         >
           {S.text.diffListTitle}
         </button>
+        <span className="meta">
+          显示
+          <select
+            className="aic-mini-select"
+            aria-label="文本显示过滤"
+            value={displayFilter}
+            onChange={(e) => changeDisplayFilter(e.target.value as TextDisplayFilterMode)}
+          >
+            <option value="context">上下文折叠</option>
+            <option value="all">全部行</option>
+            <option value="diff">仅差异</option>
+            <option value="same">仅相同</option>
+          </select>
+        </span>
+        <select
+          className="aic-mini-select"
+          aria-label="文本转换"
+          value=""
+          title="转换活动窗格侧（可撤销）"
+          onChange={(e) => {
+            const v = e.target.value as TextLineTransformKind | '';
+            if (v) applyTextTransform(v);
+          }}
+        >
+          <option value="">转换…</option>
+          <option value="stripTrailing">去行尾空白</option>
+          <option value="spacesToTabs">行首空格转 Tab</option>
+          <option value="tabsToSpaces">Tab 转空格</option>
+        </select>
         {/* FR-TXT-002 自动换行 / FR-TXT-023 书签 */}
         <button
           className={`nav${wrap ? ' on' : ''}`}
@@ -1549,6 +1743,87 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         <button className="nav" onClick={onUnfoldAll}>
           {S.text.unfoldAll}
         </button>
+        <span className="meta sep">|</span>
+        <span className="meta" title="行对齐算法（立即在引擎内重算）">
+          对齐
+          <select
+            className="aic-mini-select"
+            aria-label="对齐算法"
+            value={alignAlgo}
+            disabled={alignBusy}
+            onChange={(e) => void applyAlignConfig(manualSpec, e.target.value as LineAlignAlgo)}
+          >
+            <option value="standard">标准</option>
+            <option value="myers">Myers</option>
+            <option value="patience">Patience</option>
+            <option value="histogram">Histogram</option>
+            <option value="none">不对齐（逐行并排）</option>
+          </select>
+        </span>
+        <button
+          className="nav"
+          disabled={alignBusy}
+          title="把左右窗格当前光标所在行强制并排"
+          onClick={() =>
+            void applyAlignConfig(
+              addManualAnchor(
+                manualSpec,
+                paneL.current?.cursorPos().line ?? 0,
+                paneR.current?.cursorPos().line ?? 0,
+              ),
+              alignAlgo,
+            )
+          }
+        >
+          与之对齐
+        </button>
+        <button
+          className="nav"
+          disabled={alignBusy}
+          title="隔离当前光标行：不与对侧匹配，各自成独立增删块"
+          onClick={() =>
+            void applyAlignConfig(
+              addManualIsolate(
+                manualSpec,
+                paneL.current?.cursorPos().line ?? 0,
+                paneR.current?.cursorPos().line ?? 0,
+              ),
+              alignAlgo,
+            )
+          }
+        >
+          隔离
+        </button>
+        <button
+          className="nav"
+          disabled={alignBusy}
+          title="忽略活动窗格光标所在的差异部分（标为已忽略，不计入重要差异）"
+          onClick={() => {
+            const found = currentDiffSection();
+            if (!found?.sec) {
+              setNotice('当前行不在可忽略的差异部分中');
+              return;
+            }
+            void applyAlignConfig(addManualIgnoreSection(manualSpec, found.sec), alignAlgo);
+          }}
+        >
+          忽略本段
+        </button>
+        <button
+          className="nav"
+          disabled={alignBusy}
+          title="清除全部手动锚点、隔离与忽略配置"
+          onClick={() => void applyAlignConfig(clearManualSpec(), alignAlgo)}
+        >
+          清除手动
+        </button>
+        <button
+          className={`nav${alignPanelOpen ? ' on' : ''}`}
+          onClick={() => setAlignPanelOpen((v) => !v)}
+          title="展开更多对齐参数（空白、大小写、偏斜容差、接近度匹配）"
+        >
+          对齐选项
+        </button>
         <span className="meta">
           {S.text.contextLabel}
           <select
@@ -1603,6 +1878,84 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         )}
       </div>
 
+      {alignPanelOpen && (
+        <div className="aic-text-toolbar aic-text-align-panel">
+          <span className="meta">
+            空白
+            <select
+              className="aic-mini-select"
+              aria-label="空白比较方式"
+              value={alignWs}
+              disabled={alignBusy}
+              onChange={(e) => setAlignWs(e.target.value as WhitespaceMode)}
+            >
+              <option value="significant">重要（默认）</option>
+              <option value="ignoreAmount">忽略数量</option>
+              <option value="ignoreAll">忽略全部空白</option>
+            </select>
+          </span>
+          <label className="meta">
+            <input
+              type="checkbox"
+              checked={alignIgnoreCase}
+              disabled={alignBusy}
+              onChange={(e) => setAlignIgnoreCase(e.target.checked)}
+            />
+            忽略大小写
+          </label>
+          <label className="meta" title="从不对齐重要差异：重要差异显示为独立删除+插入块">
+            <input
+              type="checkbox"
+              checked={manualSpec.neverAlignImportant ?? false}
+              disabled={alignBusy}
+              onChange={(e) =>
+                void applyAlignConfig(
+                  { ...manualSpec, neverAlignImportant: e.target.checked },
+                  alignAlgo,
+                )
+              }
+            />
+            从不对齐重要差异
+          </label>
+          <label className="meta" title="对删除/插入相邻块按接近度重匹配">
+            <input
+              type="checkbox"
+              checked={manualSpec.proximityMatch ?? false}
+              disabled={alignBusy}
+              onChange={(e) =>
+                void applyAlignConfig(
+                  { ...manualSpec, proximityMatch: e.target.checked },
+                  alignAlgo,
+                )
+              }
+            />
+            接近度匹配
+          </label>
+          <span className="meta" title="0 表示引擎默认偏斜容差">
+            偏斜容差
+            <input
+              type="number"
+              min={0}
+              className="aic-mini-input"
+              style={{ width: 56 }}
+              value={manualSpec.skewTolerance ?? 0}
+              disabled={alignBusy}
+              onChange={(e) => {
+                const v = Math.max(0, Number(e.target.value) || 0);
+                void applyAlignConfig({ ...manualSpec, skewTolerance: v }, alignAlgo);
+              }}
+            />
+          </span>
+          <button
+            className="nav"
+            disabled={alignBusy}
+            onClick={() => void applyAlignConfig(manualSpec, alignAlgo)}
+          >
+            应用空白/大小写
+          </button>
+        </div>
+      )}
+
       {findOpen && (
         <FindPanel
           state={findState}
@@ -1656,8 +2009,9 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           currentRange={currentRange}
           viewport={viewport}
           onJump={(row) => {
-            const foldsNow = computeFolds(
+            const foldsNow = computeDisplayFolds(
               derived.rows,
+              displayFilterRef.current,
               contextRowsRef.current,
               collapsedRef.current,
             );

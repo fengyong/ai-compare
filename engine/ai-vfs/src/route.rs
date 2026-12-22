@@ -3,7 +3,7 @@
 //! - 无 scheme（`/abs/path`、`C:/path`、相对）→ [`LocalFs`]
 //! - `zip://<本地归档>![内部路径]` → [`ZipFsMut`]（可写归档；同归档路径
 //!   复用同一实例，write-through 自动回写）
-//! - `ftp://` / `ftps://` / `sftp://` → P12-c 预留（本阶段 Unsupported）
+//! - `ftp://` → 内嵌 `FtpFs`（按 authority 复用控制连接）；`ftps://` / `sftp://` → 明确 Unsupported
 //!
 //! [`RouteFs`] 实现 [`VfsProvider`]：引擎/CLI 以单一 provider 服务
 //! 「本地目录 vs 压缩包内 vs 远程」混合会话（两侧 scheme 可不同）。
@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
+use crate::ftp::{split_ftp_uri, FtpFs};
+use crate::snapshot::SnapshotFs;
 use crate::zip::ZipFsMut;
 use crate::{StatInfo, VfsCaps, VfsDirEntry, VfsError, VfsPath, VfsProvider};
 
@@ -33,6 +35,8 @@ pub fn scheme_of(s: &str) -> Option<&'static str> {
         Some("ftp")
     } else if lower_prefix("sftp://") {
         Some("sftp")
+    } else if lower_prefix("bcss://") {
+        Some("bcss")
     } else {
         None
     }
@@ -40,14 +44,62 @@ pub fn scheme_of(s: &str) -> Option<&'static str> {
 
 /// 拆 zip URI：`zip://<本地归档路径>![内部路径]` -> (归档路径, 内部路径或空)。
 /// 归档路径不含 `!`（zip 条目名允许 `!`，分隔取**第一个** `!`）。
-fn split_zip_uri(s: &str) -> Option<(String, String)> {
+fn split_scheme_uri(s: &str, scheme_prefix: &str) -> Option<(String, String)> {
     let rest = s
-        .strip_prefix("zip://")
-        .or_else(|| s.strip_prefix("ZIP://"))?;
+        .get(..scheme_prefix.len())
+        .filter(|p| p.eq_ignore_ascii_case(scheme_prefix))
+        .map(|_| &s[scheme_prefix.len()..])?;
     match rest.split_once('!') {
         Some((archive, inner)) => Some((archive.to_string(), inner.to_string())),
         None => Some((rest.to_string(), String::new())),
     }
+}
+
+fn split_zip_uri(s: &str) -> Option<(String, String)> {
+    split_scheme_uri(s, "zip://")
+}
+
+fn split_bcss_uri(s: &str) -> Option<(String, String)> {
+    split_scheme_uri(s, "bcss://")
+}
+
+/// 无 scheme 路径里识别真实的 `.zip` / `.bcss` 归档文件边界（其后须为结尾或 `/`），
+/// 支持直接输入 `a.zip`、`a.zip/sub/f.txt`、`s.bcss` 与 `s.bcss/sub`。
+/// 返回 `(归档本地路径, 内部相对路径, 是否快照)`。
+fn bare_archive_match(s: &str) -> Option<(String, String, bool)> {
+    let lower = s.to_ascii_lowercase();
+    let bytes = s.as_bytes();
+    let mut best: Option<(usize, bool)> = None;
+    for (idx, _) in lower.match_indices(".zip") {
+        let end = idx + 4;
+        if (end == s.len() || bytes[end] == b'/') && best.map(|(b, _)| end > b).unwrap_or(true) {
+            best = Some((end, false));
+        }
+    }
+    for (idx, _) in lower.match_indices(".bcss") {
+        let end = idx + 5;
+        if (end == s.len() || bytes[end] == b'/') && best.map(|(b, _)| end > b).unwrap_or(true) {
+            best = Some((end, true));
+        }
+    }
+    let (end, is_bcss) = best?;
+    let archive = &s[..end];
+    if !std::path::Path::new(archive).is_file() {
+        return None;
+    }
+    let inner = if end < s.len() {
+        s[end + 1..].to_string()
+    } else {
+        String::new()
+    };
+    Some((archive.to_string(), inner, is_bcss))
+}
+
+fn transport_kind(s: &str) -> Option<&'static str> {
+    if let Some(sc) = scheme_of(s) {
+        return Some(sc);
+    }
+    bare_archive_match(s).map(|(_, _, is_bcss)| if is_bcss { "bcss" } else { "zip" })
 }
 
 /// 剥 scheme 前缀的包装 Provider：`zip://repo.zip!/a.txt` -> 内层收到 `a.txt`。
@@ -56,14 +108,24 @@ struct ZipPrefixProvider {
     inner: Arc<ZipFsMut>,
     /// 剥除前缀（`zip:///repo.zip!`，含尾分隔）
     base: String,
+    /// 无 scheme 直接输入的归档路径前缀（如 `/a/b.zip`）
+    bare_root: String,
 }
 
 impl ZipPrefixProvider {
     fn strip(&self, path: &VfsPath) -> Result<VfsPath, VfsError> {
         let s = path.as_str();
-        let rel = s
-            .strip_prefix(&self.base)
-            .ok_or_else(|| VfsError::InvalidPath(format!("路径不属于该归档: {s}")))?;
+        let rel = if let Some(r) = s.strip_prefix(&self.base) {
+            r.to_string()
+        } else if s == self.bare_root {
+            String::new()
+        } else if let Some(r) =
+            s.strip_prefix(&format!("{}/", self.bare_root.trim_end_matches('/')))
+        {
+            r.to_string()
+        } else {
+            return Err(VfsError::InvalidPath(format!("路径不属于该归档: {s}")));
+        };
         let rel = rel.trim_start_matches('/');
         if rel.is_empty() {
             Ok(VfsPath::parse("/").expect("根路径恒可解析"))
@@ -128,11 +190,167 @@ impl VfsProvider for ZipPrefixProvider {
     }
 }
 
+/// 快照前缀包装：`bcss://s.bcss!sub/a` 或裸路径 `s.bcss/sub/a` -> 内层相对路径
+struct SnapshotPrefixProvider {
+    inner: Arc<SnapshotFs>,
+    base: String,
+    bare_root: String,
+}
+
+impl SnapshotPrefixProvider {
+    fn strip(&self, path: &VfsPath) -> Result<VfsPath, VfsError> {
+        let s = path.as_str();
+        let rel = if let Some(r) = s.strip_prefix(&self.base) {
+            r.to_string()
+        } else if s == self.bare_root {
+            String::new()
+        } else if let Some(r) =
+            s.strip_prefix(&format!("{}/", self.bare_root.trim_end_matches('/')))
+        {
+            r.to_string()
+        } else {
+            return Err(VfsError::InvalidPath(format!("路径不属于该快照: {s}")));
+        };
+        let rel = rel.trim_start_matches('/');
+        if rel.is_empty() {
+            Ok(VfsPath::parse("/").expect("根路径恒可解析"))
+        } else {
+            VfsPath::parse(rel)
+        }
+    }
+}
+
+#[async_trait]
+impl VfsProvider for SnapshotPrefixProvider {
+    fn scheme(&self) -> &'static str {
+        "bcss"
+    }
+
+    fn capabilities(&self) -> VfsCaps {
+        self.inner.capabilities()
+    }
+
+    async fn stat(&self, path: &VfsPath) -> Result<StatInfo, VfsError> {
+        self.inner.stat(&self.strip(path)?).await
+    }
+
+    async fn list_dir(&self, path: &VfsPath) -> Result<Vec<VfsDirEntry>, VfsError> {
+        self.inner.list_dir(&self.strip(path)?).await
+    }
+
+    async fn read_file_bytes(&self, path: &VfsPath) -> Result<Vec<u8>, VfsError> {
+        self.inner.read_file_bytes(&self.strip(path)?).await
+    }
+
+    async fn read_range(
+        &self,
+        path: &VfsPath,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, VfsError> {
+        self.inner.read_range(&self.strip(path)?, offset, len).await
+    }
+
+    async fn stored_crc32(&self, path: &VfsPath) -> Result<Option<u32>, VfsError> {
+        self.inner.stored_crc32(&self.strip(path)?).await
+    }
+}
+
+/// FTP 前缀包装：`ftp://[user:pass@]host[:port]/rel` -> `FtpFs`（root = 服务器根）相对路径。
+/// 按 authority 缓存：同一服务器+同一用户的多个目录会话复用同一控制连接。
+/// 所有错误文案均不回显 authority（可能含密码）。
+struct FtpPrefixProvider {
+    inner: Arc<FtpFs>,
+    authority: String,
+}
+
+impl FtpPrefixProvider {
+    fn strip(&self, path: &VfsPath) -> Result<VfsPath, VfsError> {
+        let s = path.as_str();
+        let rest = s.split_once("://").map(|(_, r)| r).unwrap_or(s);
+        let rel = if rest == self.authority || rest == format!("{}/", self.authority) {
+            String::new()
+        } else if let Some(r) = rest.strip_prefix(&format!("{}/", self.authority)) {
+            r.to_string()
+        } else {
+            return Err(VfsError::InvalidPath("路径不属于该 FTP 服务器前缀".into()));
+        };
+        let rel = rel.trim_start_matches('/');
+        if rel.is_empty() {
+            VfsPath::parse("/")
+        } else {
+            VfsPath::parse(rel)
+        }
+    }
+}
+
+#[async_trait]
+impl VfsProvider for FtpPrefixProvider {
+    fn scheme(&self) -> &'static str {
+        "ftp"
+    }
+
+    fn capabilities(&self) -> VfsCaps {
+        self.inner.capabilities()
+    }
+
+    async fn stat(&self, path: &VfsPath) -> Result<StatInfo, VfsError> {
+        self.inner.stat(&self.strip(path)?).await
+    }
+
+    async fn list_dir(&self, path: &VfsPath) -> Result<Vec<VfsDirEntry>, VfsError> {
+        self.inner.list_dir(&self.strip(path)?).await
+    }
+
+    async fn read_file_bytes(&self, path: &VfsPath) -> Result<Vec<u8>, VfsError> {
+        self.inner.read_file_bytes(&self.strip(path)?).await
+    }
+
+    async fn read_range(
+        &self,
+        path: &VfsPath,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, VfsError> {
+        self.inner.read_range(&self.strip(path)?, offset, len).await
+    }
+
+    async fn write_file_bytes(&self, path: &VfsPath, data: &[u8]) -> Result<(), VfsError> {
+        self.inner.write_file_bytes(&self.strip(path)?, data).await
+    }
+
+    async fn mkdir(&self, path: &VfsPath) -> Result<(), VfsError> {
+        self.inner.mkdir(&self.strip(path)?).await
+    }
+
+    async fn rename(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
+        self.inner
+            .rename(&self.strip(from)?, &self.strip(to)?)
+            .await
+    }
+
+    async fn remove(&self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
+        self.inner.remove(&self.strip(path)?, recursive).await
+    }
+
+    async fn copy_file(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
+        self.inner
+            .copy_file(&self.strip(from)?, &self.strip(to)?)
+            .await
+    }
+
+    async fn set_mtime(&self, path: &VfsPath, mtime_ms: u64) -> Result<(), VfsError> {
+        self.inner.set_mtime(&self.strip(path)?, mtime_ms).await
+    }
+}
+
 /// scheme 路由 Provider（P12）：单一入口服务混合来源会话。
 pub struct RouteFs {
     local: Arc<dyn VfsProvider>,
     /// zip 归档实例缓存（同归档路径复用同一 ZipFsMut，跨方法状态一致）
     zips: Mutex<HashMap<String, Arc<ZipPrefixProvider>>>,
+    snaps: Mutex<HashMap<String, Arc<SnapshotPrefixProvider>>>,
+    ftp: Mutex<HashMap<String, Arc<FtpPrefixProvider>>>,
 }
 
 impl Default for RouteFs {
@@ -146,30 +364,88 @@ impl RouteFs {
         RouteFs {
             local: Arc::new(crate::LocalFs::new()),
             zips: Mutex::new(HashMap::new()),
+            snaps: Mutex::new(HashMap::new()),
+            ftp: Mutex::new(HashMap::new()),
         }
     }
 
-    /// 按路径取目标 provider；zip 归档惰性装载并缓存
+    fn zip_provider(&self, archive: &str) -> Result<Arc<ZipPrefixProvider>, VfsError> {
+        let mut zips = self.zips.lock().expect("route zip 缓存锁中毒");
+        if let Some(p) = zips.get(archive) {
+            return Ok(p.clone());
+        }
+        let inner = Arc::new(ZipFsMut::from_file(std::path::Path::new(archive))?);
+        let base = format!("zip://{archive}!");
+        let prefixed = Arc::new(ZipPrefixProvider {
+            inner,
+            base,
+            bare_root: archive.to_string(),
+        });
+        zips.insert(archive.to_string(), prefixed.clone());
+        Ok(prefixed)
+    }
+
+    fn snap_provider(&self, archive: &str) -> Result<Arc<SnapshotPrefixProvider>, VfsError> {
+        let mut snaps = self.snaps.lock().expect("route snapshot 缓存锁中毒");
+        if let Some(p) = snaps.get(archive) {
+            return Ok(p.clone());
+        }
+        let inner = Arc::new(SnapshotFs::from_file(std::path::Path::new(archive))?);
+        let base = format!("bcss://{archive}!");
+        let prefixed = Arc::new(SnapshotPrefixProvider {
+            inner,
+            base,
+            bare_root: archive.to_string(),
+        });
+        snaps.insert(archive.to_string(), prefixed.clone());
+        Ok(prefixed)
+    }
+
+    fn ftp_provider(&self, full_uri: &str) -> Result<Arc<FtpPrefixProvider>, VfsError> {
+        // split_ftp_uri 解析 authority/config；仅用 host:port 作为缓存键会导致不同用户串号，
+        // 因此缓存键用完整 authority 字符串（仅存内存 HashMap，绝不写入错误文案）。
+        let rest = full_uri
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or(full_uri);
+        let authority = rest.split('/').next().unwrap_or("").to_string();
+        let mut map = self.ftp.lock().expect("route ftp 缓存锁中毒");
+        if let Some(p) = map.get(&authority) {
+            return Ok(p.clone());
+        }
+        let (cfg, _root) = split_ftp_uri(full_uri)?;
+        let inner = Arc::new(FtpFs::new(cfg, "/".to_string()));
+        let prov = Arc::new(FtpPrefixProvider {
+            inner,
+            authority: authority.clone(),
+        });
+        map.insert(authority, prov.clone());
+        Ok(prov)
+    }
+
+    /// 按路径取目标 provider；zip / 快照归档惰性装载并缓存；裸 `.zip` / `.bcss` 直开
     fn route(&self, path: &VfsPath) -> Result<Arc<dyn VfsProvider>, VfsError> {
         match scheme_of(path.as_str()) {
-            None => Ok(self.local.clone()),
+            None => {
+                if let Some((archive, _, is_bcss)) = bare_archive_match(path.as_str()) {
+                    if is_bcss {
+                        return Ok(self.snap_provider(&archive)?);
+                    }
+                    return Ok(self.zip_provider(&archive)?);
+                }
+                Ok(self.local.clone())
+            }
             Some("zip") => {
                 let (archive, _) = split_zip_uri(path.as_str())
                     .ok_or_else(|| VfsError::InvalidPath(path.as_str().to_string()))?;
-                let mut zips = self.zips.lock().expect("route zip 缓存锁中毒");
-                if let Some(p) = zips.get(&archive) {
-                    return Ok(p.clone());
-                }
-                let inner = Arc::new(ZipFsMut::from_file(std::path::Path::new(&archive))?);
-                let base = format!("zip://{archive}!");
-                let prefixed = Arc::new(ZipPrefixProvider { inner, base });
-                zips.insert(archive, prefixed.clone());
-                Ok(prefixed)
+                Ok(self.zip_provider(&archive)?)
             }
-            Some("ftp") => Err(VfsError::Unsupported(
-                "ftp:// 暂不支持：远程 FTP 需真实服务器验证后交付，门控关闭以免凭据泄入命令流"
-                    .into(),
-            )),
+            Some("bcss") => {
+                let (archive, _) = split_bcss_uri(path.as_str())
+                    .ok_or_else(|| VfsError::InvalidPath(path.as_str().to_string()))?;
+                Ok(self.snap_provider(&archive)?)
+            }
+            Some("ftp") => Ok(self.ftp_provider(path.as_str())?),
             Some("ftps") => Err(VfsError::Unsupported(
                 "ftps:// 需真实 FTPS 服务器验证，P12-c 后续批次交付".into(),
             )),
@@ -194,7 +470,7 @@ impl VfsProvider for RouteFs {
     }
 
     fn capabilities_for(&self, path: &VfsPath) -> VfsCaps {
-        // 路由失败（ftps/sftp 等尚未支持的 scheme）时只声明读：写门控先挡住，
+        // 路由失败（ftps/sftp 等未支持的 scheme）时只声明读：写门控先挡住，
         // 真正的 Unsupported 文案由 open/read 路径给出。
         self.route(path)
             .map(|p| p.capabilities())
@@ -212,7 +488,7 @@ impl VfsProvider for RouteFs {
     }
 
     async fn same_object(&self, from: &VfsPath, to: &VfsPath) -> Result<bool, VfsError> {
-        match (scheme_of(from.as_str()), scheme_of(to.as_str())) {
+        match (transport_kind(from.as_str()), transport_kind(to.as_str())) {
             (None, None) => self.local.same_object(from, to).await,
             _ => Ok(from == to),
         }
@@ -244,7 +520,7 @@ impl VfsProvider for RouteFs {
 
     async fn mkdir_all(&self, path: &VfsPath) -> Result<(), VfsError> {
         // 仅本地支持父链逐级创建；zip 内经 write/mkdir 组合由执行层处理
-        if scheme_of(path.as_str()).is_none() {
+        if transport_kind(path.as_str()).is_none() {
             return self.local.mkdir_all(path).await;
         }
         self.route(path)?.mkdir_all(path).await
@@ -252,7 +528,7 @@ impl VfsProvider for RouteFs {
 
     async fn rename(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
         // 跨 scheme 重命名不支持（本地<->zip 内容搬运应走 copy+delete 组合）
-        match (scheme_of(from.as_str()), scheme_of(to.as_str())) {
+        match (transport_kind(from.as_str()), transport_kind(to.as_str())) {
             (None, None) => self.local.rename(from, to).await,
             (Some(a), Some(b)) if a == b => self.route(from)?.rename(from, to).await,
             _ => Err(VfsError::Unsupported(
@@ -266,7 +542,7 @@ impl VfsProvider for RouteFs {
     }
 
     async fn copy_file(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
-        match (scheme_of(from.as_str()), scheme_of(to.as_str())) {
+        match (transport_kind(from.as_str()), transport_kind(to.as_str())) {
             (None, None) => self.local.copy_file(from, to).await,
             // 本地 -> zip：读源字节写入 zip（zip 侧 write_file 覆盖语义）
             (None, Some("zip")) => {
@@ -291,7 +567,7 @@ impl VfsProvider for RouteFs {
 /// 按路径字符串构造会话级 provider（供引擎/CLI 的既有单 provider 形态）：
 /// 含 scheme 时返回 RouteFs；纯本地路径返回 LocalFs（P0 行为不变）。
 pub fn provider_for_session(any_spec_path: &str) -> Arc<dyn VfsProvider> {
-    if scheme_of(any_spec_path).is_some() {
+    if transport_kind(any_spec_path).is_some() {
         Arc::new(RouteFs::new())
     } else {
         Arc::new(crate::LocalFs::new())
@@ -452,14 +728,10 @@ mod tests {
 
     #[tokio::test]
     async fn ftp_scheme_gated_unsupported() {
-        // ftp/ftps/sftp 统一门控为 Unsupported：不构造 provider、不发网络命令，
-        // 错误文案不回显凭据（杜绝全 URI 透传内层导致 user:pass 泄入命令流）。
+        // ftps/sftp 门控为 Unsupported：不构造 provider、不发网络命令，不回显凭据；
+        // ftp:// 已接通 FtpFs 路由，单独验证路由可用与连接错误不泄露密码。
         let rf = RouteFs::new();
-        for s in [
-            "ftp://u:p@host/pub",
-            "ftps://u:p@host/pub",
-            "sftp://u:p@host/pub",
-        ] {
+        for s in ["ftps://u:p@host/pub", "sftp://u:p@host/pub"] {
             let p = VfsPath::parse(s).unwrap();
             assert!(
                 matches!(rf.route(&p), Err(VfsError::Unsupported(_))),
@@ -499,7 +771,10 @@ mod tests {
         let zp = VfsPath::parse(&format!("zip://{}!/a.txt", zip.display())).unwrap();
         assert!(rf.capabilities_for(&zp).has(VfsCaps::DELETE));
 
-        for s in ["ftp://h/p", "ftps://h/p", "sftp://h/p"] {
+        // FTP 已接通 FtpFs（RFC 959 删除/写入/移动能力由 FtpFs::capabilities 声明）
+        let fp = VfsPath::parse("ftp://h/p").unwrap();
+        assert!(rf.capabilities_for(&fp).has(VfsCaps::DELETE));
+        for s in ["ftps://h/p", "sftp://h/p"] {
             let p = VfsPath::parse(s).unwrap();
             assert!(
                 !rf.capabilities_for(&p).has(VfsCaps::DELETE),
@@ -525,5 +800,23 @@ mod tests {
         let zp = VfsPath::parse(&format!("zip://{}!/a.txt", zip.display())).unwrap();
         assert_eq!(rf.read_range(&zp, 3, 4).await.unwrap(), b"3456");
         assert_eq!(rf.read_range(&zp, 8, 100).await.unwrap(), b"89");
+    }
+
+    #[tokio::test]
+    async fn routefs_ftp_routes_and_strips_authority_without_leaking_password() {
+        let rf = RouteFs::new();
+        // 路由成功（不再 Unsupported 门控）
+        let p = VfsPath::parse("ftp://u:secretpw@127.0.0.1:1/pub/a.txt").unwrap();
+        let prov = rf.route(&p).expect("ftp route 已接通");
+        assert_eq!(prov.scheme(), "ftp");
+        // 不可达端口：报连接 Io 错误而非门控 Unsupported，且错误文案不含密码
+        let err = rf.stat(&p).await.unwrap_err();
+        assert!(
+            matches!(err, VfsError::Io(_)),
+            "不可达端口应为 Io 连接错误: {err}"
+        );
+        let msg = format!("{err}");
+        assert!(!msg.contains("secretpw"), "错误不得含密码: {msg}");
+        assert!(!msg.contains("u:secretpw@"), "错误不得含 userinfo: {msg}");
     }
 }

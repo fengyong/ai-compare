@@ -5,6 +5,7 @@ import type { SessionSlice, ShellStore } from './shellState';
 import { sessionIdOfTab } from '../views/report/reportModel';
 import { nextToolbarLayout } from './menuModel';
 import { closeGuardKind, firstPendingGuard, hasContentEdits } from './closeGuard';
+import { generalSettings } from './generalSettings';
 import { saveTextSession, saveRequestsFor } from '../views/text-compare/textSave';
 import { getTextSession, isTextModified } from '../views/text-compare/textModel';
 import { getEditDoc, isDocDirty } from '../views/text-edit/editModel';
@@ -75,6 +76,10 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
     const found = get().findTab(tabId);
     if (!found) return;
     const tab = found.tab;
+    if (tab.kind === 'patch') {
+      get().setNotice('补丁预览标签不支持保存为命名会话');
+      return;
+    }
     // D2：编辑标签有未落盘内容时，"保存"（Ctrl+S）的直觉语义是保存文件
     if (tab.kind === 'edit' && hasContentEdits(tab)) {
       await get().saveContentForTab(tabId);
@@ -361,7 +366,7 @@ export const createSessionSlice: StateCreator<ShellStore, [], [], SessionSlice> 
   },
 
   async requestAppExit() {
-    const pending = firstPendingGuard(get().windows);
+    const pending = firstPendingGuard(get().windows, generalSettings().confirmBeforeSave);
     if (!pending) {
       set({ pendingClose: null, closeGuard: null });
       get().exitHandler?.();
@@ -448,8 +453,16 @@ export const createUiSlice: StateCreator<
     const win = st.windows.find((w) => w.id === st.activeWindowId);
     const tab = win?.tabs.find((t) => t.id === win.activeTabId);
     const sessionId = tab ? sessionIdOfTab(tab) : null;
+    if (tab && (tab.kind === 'home' || tab.kind === 'merge' || tab.kind === 'patch')) {
+      st.setNotice(S.report.unsupportedSession);
+      return;
+    }
     if (!tab || !sessionId) {
       st.setNotice(S.report.noSession);
+      return;
+    }
+    if (tab.kind === 'home' || tab.kind === 'merge') {
+      st.setNotice(S.report.unsupportedSession);
       return;
     }
     set({ reportDialog: { sessionId, kind: tab.kind } });

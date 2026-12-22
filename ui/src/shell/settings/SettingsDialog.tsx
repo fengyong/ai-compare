@@ -148,6 +148,13 @@ export function SettingsDialog({ initialPage, kind, sessionTabId }: Props) {
         sessionTabId ? sessionTabId : null,
         draft.values,
       );
+      if (page.id === 'general') {
+        const g = draft.values['general'];
+        const sp = g?.['showSessionPanel'];
+        if (typeof sp === 'boolean') {
+          await sessionService.setUiState({ showSessionPanel: sp });
+        }
+      }
       setDrafts((prev) => {
         const next = { ...prev };
         delete next[`${page.id}:${scope}`];

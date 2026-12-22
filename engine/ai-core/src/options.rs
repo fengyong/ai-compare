@@ -22,6 +22,8 @@ pub enum LineAlignAlgo {
     Patience,
     /// Histogram（git 同源，imara-diff 接入）：patience 的低频锚点泛化
     Histogram,
+    /// 不对齐：不根据内容对齐行（按位置并排，FR-TXT-011）
+    None,
 }
 
 /// 空白三类语义（FR-TXT-010）——作用于**骨架规范化键**（P0 语义：

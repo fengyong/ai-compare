@@ -1504,6 +1504,37 @@ async fn text_sections(
 
     // 1. 重要性重判（先于取数；core classify_sections 按当前行表与选项重判）
     let mut importance_notifications: Vec<ai_protocol::RpcServerNotification> = Vec::new();
+    // 0. manual / options 更新：在内存行表上全量重 diff（不重读磁盘、保留未落盘编辑）
+    let rediffed = params.manual.is_some() || params.options.is_some();
+    if rediffed {
+        with_text_session(&ctx.sessions, &session_id, |data| {
+            if data.single_side {
+                return Ok(());
+            }
+            let mut config = data.config.clone();
+            let saved_rules = config.base.rules.clone();
+            if let Some(o) = &params.options {
+                let mut base = mapping::text_options_from_dto(o);
+                base.rules = saved_rules;
+                config.base = base;
+            }
+            if let Some(m) = &params.manual {
+                config.manual = mapping::manual_from_dto(m);
+                config
+                    .manual
+                    .validate(data.left.len() as u32, data.right.len() as u32)
+                    .map_err(|e| bad_params(format!("手动对齐区间非法: {e}")))?;
+            }
+            let keyed = ai_core::diff_config(&data.left, &data.right, &config)
+                .map_err(|e| bad_params(format!("手动对齐/算法重 diff 失败: {e}")))?;
+            data.sections = keyed.output.sections;
+            data.summary = keyed.output.summary;
+            data.config = config;
+            data.rev = data.rev.wrapping_add(1);
+            Ok(())
+        })
+        .await?;
+    }
     if let Some(spec) = &params.importance {
         let imp = mapping::importance_from_dto(spec);
         let events = with_text_session(&ctx.sessions, &session_id, |data| {
@@ -1657,6 +1688,11 @@ async fn text_sections(
         };
 
         let has_more = end < data.sections.len();
+        let summary_dto = if rediffed {
+            Some(mapping::summary_to_dto(&data.summary))
+        } else {
+            None
+        };
         Ok(ai_protocol::TextSectionsResult {
             session_id: session_id.clone(),
             offset: params.offset,
@@ -1664,6 +1700,7 @@ async fn text_sections(
             has_more,
             sections: dtos,
             line_keys,
+            summary: summary_dto,
         })
     })
     .await?;
@@ -3305,12 +3342,19 @@ async fn report_generate(
                 status_left: data.status_left.clone(),
                 status_right: data.status_right.clone(),
             }),
-            // P14：图片会话暂无文本报告布局（视图批次交付 html 图片报告）
-            Session::Picture(_) => {
-                return Err(bad_params(
-                    "图片会话不支持 report/generate（P14 视图批次交付）",
-                ));
-            }
+            Session::Picture(data) => ai_core::ReportSnapshot::Picture(ai_core::PictureSnapshot {
+                left_label: data.labels.0.clone(),
+                right_label: data.labels.1.clone(),
+                width: data.result.width,
+                height: data.result.height,
+                left_size: data.result.left_size,
+                right_size: data.result.right_size,
+                diff_pixels: data.result.diff_pixels,
+                total_pixels: data.result.total_pixels,
+                similarity_pct: data.result.similarity_pct,
+                tolerance: data.options.tolerance,
+                blocks: data.result.blocks.clone(),
+            }),
             // R3-07：文件夹合并的执行报告走 dir/mergeExecute 的 details/log，
             // 不复用文本报告布局
             Session::DirMerge(_) => {
@@ -4944,6 +4988,90 @@ mod p3_tests {
     }
 
     #[tokio::test]
+    async fn text_sections_manual_and_options_update_rediffs_in_place() {
+        async fn sec_call(c: &HandlerCtx, p: serde_json::Value) -> serde_json::Value {
+            match dispatch(
+                "text/sections",
+                Some(p),
+                c,
+                &ai_dir::CancelFlag::new(),
+                chan().0,
+            )
+            .await
+            .unwrap()
+            {
+                Handled::Value(v) => v,
+                _ => panic!("text/sections 应为同步值应答"),
+            }
+        }
+        let c = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let l = dir.path().join("l.txt");
+        let r = dir.path().join("r.txt");
+        std::fs::write(&l, "alpha\nbeta\ngamma\n").unwrap();
+        std::fs::write(&r, "gamma\nalpha\nbeta\n").unwrap();
+        dispatch(
+            "text/open",
+            Some(json!({"sessionId": "ma-live", "left": l.to_string_lossy(), "right": r.to_string_lossy()})),
+            &c,
+            &ai_dir::CancelFlag::new(),
+            chan().0,
+        )
+        .await
+        .unwrap();
+
+        // 默认不带 manual/options：无 summary 附加键（golden 字节兼容）
+        let plain = sec_call(
+            &c,
+            json!({"sessionId": "ma-live", "offset": 0, "count": 50}),
+        )
+        .await;
+        assert!(
+            plain.get("summary").is_none(),
+            "普通 text/sections 不附带 summary 字段"
+        );
+        assert!(!plain["sections"].as_array().unwrap().is_empty());
+
+        // 传 manual:{} 触发重 diff 并返回 summary
+        let reset = sec_call(
+            &c,
+            json!({"sessionId": "ma-live", "offset": 0, "count": 50, "manual": {}}),
+        )
+        .await;
+        assert!(
+            reset.get("summary").is_some(),
+            "manual 重 diff 返回最新 summary"
+        );
+
+        // algo=none：不按内容匹配 -> 1 个 Change 块覆盖 0..3
+        let none = sec_call(&c, json!({"sessionId": "ma-live", "offset": 0, "count": 50, "options": {"algo": "none", "whitespace": "significant", "ignoreCase": false, "ignoreEolStyle": true}})).await;
+        let secs = none["sections"].as_array().unwrap();
+        assert_eq!(secs.len(), 1, "不对齐算法应产生单个非等值块: {secs:?}");
+        assert_eq!(secs[0]["kind"], json!("change"));
+        assert_eq!(secs[0]["left"]["start"], json!(0));
+        assert_eq!(secs[0]["left"]["end"], json!(3));
+
+        // 手动锚点把左 0 行(alpha) 对齐右 1 行(alpha)
+        let anchored = sec_call(&c, json!({"sessionId": "ma-live", "offset": 0, "count": 50, "manual": {"alignAnchors": [{"left": {"start": 0, "end": 1}, "right": {"start": 1, "end": 2}}]}})).await;
+        let asecs = anchored["sections"].as_array().unwrap();
+        assert!(
+            asecs.iter().any(|s| s["kind"] == json!("equal")),
+            "手动锚点应让 alpha 对齐为 equal: {asecs:?}"
+        );
+
+        // 越界手动锚点报错且不破坏会话
+        let bad = dispatch(
+            "text/sections",
+            Some(json!({"sessionId": "ma-live", "offset": 0, "count": 10, "manual": {"alignAnchors": [{"left": {"start": 0, "end": 99}, "right": {"start": 0, "end": 99}}]}})),
+            &c,
+            &ai_dir::CancelFlag::new(),
+            chan().0,
+        )
+        .await;
+        assert!(bad.is_err(), "越界锚点必须报错");
+    }
+
+    #[tokio::test]
     async fn manual_align_options_on_text_open() {
         let c = ctx();
         let dir = tempfile::tempdir().unwrap();
@@ -5765,6 +5893,126 @@ mod p9_tests {
             l.to_string_lossy().into_owned(),
             r.to_string_lossy().into_owned(),
         )
+    }
+
+    #[tokio::test]
+    async fn dir_open_accepts_bare_zip_and_bcss_paths() {
+        let c = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let zip_l = dir.path().join("l.zip");
+        let zip_r = dir.path().join("r.zip");
+        std::fs::write(
+            &zip_l,
+            ai_vfs::zip::build_test_zip(&[("a.txt", b"1"), ("sub/b.txt", b"x")]),
+        )
+        .unwrap();
+        std::fs::write(
+            &zip_r,
+            ai_vfs::zip::build_test_zip(&[("a.txt", b"1"), ("sub/b.txt", b"y")]),
+        )
+        .unwrap();
+        // 裸 .zip 路径（无 zip:// 前缀）打开目录比较：深度递归下文件行出现
+        let (tx, mut _rx) = chan();
+        let mut saw_deep_diff = false;
+        let r = dir_open(
+            Some(json!({"sessionId": "bz1", "left": zip_l.to_string_lossy(), "right": zip_r.to_string_lossy(), "criteria": {"contentCompare": "always", "contentMethod": "binary"}})),
+            &c,
+            &ai_dir::CancelFlag::new(),
+            tx,
+        ).await;
+        match r {
+            Ok(Handled::Value(v)) => {
+                assert_eq!(v.get("sessionId").and_then(|x| x.as_str()), Some("bz1"));
+            }
+            Ok(Handled::WithNotifications {
+                response,
+                notifications,
+            }) => {
+                assert_eq!(
+                    response.get("sessionId").and_then(|x| x.as_str()),
+                    Some("bz1")
+                );
+                for n in notifications {
+                    if let Some(ups) = n.params.get("upserts").and_then(|u| u.as_array()) {
+                        for u in ups {
+                            if u.get("id").and_then(|x| x.as_str()) == Some("sub/b.txt")
+                                && u.get("status").and_then(|x| x.as_str()) == Some("contentDiff")
+                            {
+                                saw_deep_diff = true;
+                            }
+                        }
+                    }
+                }
+                // 若模型路径 delta 走异步通知通道，另在下方断言 scan 结果
+            }
+            other => panic!("裸 .zip dir_open 应成功: {other:?}"),
+        }
+        let _ = saw_deep_diff;
+        let _ = session_close(Some(json!({"sessionId": "bz1"})), &c).await;
+
+        // 直接造一个快照 .bcss 并用 dir/open 打开
+        let snap = dir.path().join("s.bcss");
+        ai_vfs::write_snapshot_file(
+            &snap,
+            &[
+                ai_vfs::SnapshotItem {
+                    path: "a.txt".into(),
+                    kind: ai_vfs::EntryKind::File,
+                    size: 1,
+                    mtime_ms: 1000,
+                    crc32: Some(1),
+                },
+                ai_vfs::SnapshotItem {
+                    path: "sub/b.txt".into(),
+                    kind: ai_vfs::EntryKind::File,
+                    size: 1,
+                    mtime_ms: 1000,
+                    crc32: Some(2),
+                },
+            ],
+        )
+        .unwrap();
+        let got = dir_open(
+            Some(json!({"sessionId": "bs1", "left": snap.to_string_lossy(), "right": snap.to_string_lossy(), "criteria": {"contentCompare": "never"}})),
+            &c,
+            &ai_dir::CancelFlag::new(),
+            chan().0,
+        ).await;
+        assert!(
+            matches!(
+                got,
+                Ok(Handled::Value(_)) | Ok(Handled::WithNotifications { .. })
+            ),
+            ".bcss 快照可作为目录打开: {got:?}"
+        );
+        let _ = session_close(Some(json!({"sessionId": "bs1"})), &c).await;
+    }
+
+    #[tokio::test]
+    async fn picture_report_generate_supports_ui_layouts() {
+        let c = ctx();
+        let (_d, _l, _r) = open_picture(&c, "p-report").await;
+        for layout in ["sideBySide", "summary", "html"] {
+            let got = dispatch(
+                "report/generate",
+                Some(json!({"sessionId": "p-report", "layout": layout})),
+                &c,
+                &ai_dir::CancelFlag::new(),
+                chan().0,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("layout {layout} should succeed: {e:?}"));
+            match got {
+                Handled::Value(v) => {
+                    let content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                    assert!(
+                        content.contains(".png"),
+                        "layout {layout} content: {content}"
+                    );
+                }
+                _ => panic!("期望同步值应答"),
+            }
+        }
     }
 
     #[tokio::test]

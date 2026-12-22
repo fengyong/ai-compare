@@ -87,9 +87,13 @@ impl<'a> QuickTest<'a> {
         }
         // 4. Unix 元数据（权限位/uid/gid；可配置开关；任一侧无数据则跳过）
         if self.criteria.unix_meta {
+            let flags = self.criteria.unix_meta_flags.as_deref();
+            let want = |ch: char| flags.map(|f| f.contains(ch)).unwrap_or(true);
             if let (Some(lm), Some(rm)) = (ls.unix_mode, rs.unix_mode) {
-                // 比较权限位 + 特殊位（不含文件类型位）
-                if lm & 0o7777 != rm & 0o7777 || ls.uid != rs.uid || ls.gid != rs.gid {
+                let perm_diff = want('p') && (lm & 0o7777 != rm & 0o7777);
+                let uid_diff = want('o') && ls.uid != rs.uid;
+                let gid_diff = want('g') && ls.gid != rs.gid;
+                if perm_diff || uid_diff || gid_diff {
                     return QuickOutcome::Diff(QuickDiffReason::UnixMeta);
                 }
             }
@@ -119,7 +123,16 @@ impl<'a> QuickTest<'a> {
     ///
     /// 边界：d == 0 恒同；DST 规则是时区规则的真子集（60min 整除）。
     pub fn mtimes_match(l_ms: u64, r_ms: u64, criteria: &CompareCriteria) -> bool {
-        let d = l_ms.abs_diff(r_ms);
+        if criteria.ignore_timestamp {
+            return true;
+        }
+        let d = match criteria.timezone_offset_ms {
+            Some(off) => {
+                u64::try_from((l_ms as i128 + i128::from(off) - r_ms as i128).unsigned_abs())
+                    .unwrap_or(u64::MAX)
+            }
+            None => l_ms.abs_diff(r_ms),
+        };
         // 容差以秒计（毫秒精度：|l-r| <= N 秒）
         let tol_ms = u64::from(criteria.mtime_tolerance_sec).saturating_mul(1000);
         if d <= tol_ms {

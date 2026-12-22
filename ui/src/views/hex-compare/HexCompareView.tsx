@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   getEngineCapabilities,
   hexBytes,
@@ -6,6 +6,8 @@ import {
   trackSession,
 } from '../../ipc/engineProcess';
 import { S } from '../../strings';
+import type { HexAlignMode } from '../../protocol/generated/HexAlignMode';
+import { filterHexLines, hexLineHasDiff, type HexDisplayFilter } from './hexFilterModel';
 import type { Tab } from '../../shell/store';
 
 /**
@@ -78,17 +80,23 @@ export function hexRowCells(line: HexLine): Array<{ text: string; cls: string }>
   }));
 }
 
+const MAX_FILTER_BYTES = 2 * 1024 * 1024;
+
 function HexPane({
   side,
   sessionId,
   total,
   jumpTo,
   gen,
+  filterMode = 'all',
+  navRequest = null,
 }: {
   side: 'left' | 'right';
   sessionId: string;
   total: number;
   jumpTo: number | null;
+  filterMode?: HexDisplayFilter;
+  navRequest?: { dir: number; seq: number } | null;
   /** open 成功代际：幂等 open 会 close→reopen，分页必须等会话就绪后再拉 */
   gen: number;
 }) {
@@ -106,6 +114,29 @@ function HexPane({
   // 在途旧请求的迟到应答若仍落地，会把旧页拼进新页（地址错位、偏移漂移）。
   // 代际不符的应答（含错误）一律丢弃；重置方接管 inFlight 所有权。
   const reqGenRef = useRef(0);
+  const navCursorRef = useRef(-1);
+
+  const visibleLines = useMemo(() => filterHexLines(lines, filterMode), [lines, filterMode]);
+
+  useEffect(() => {
+    if (!navRequest) return;
+    const diffPos = visibleLines
+      .map((l, i) => (hexLineHasDiff(l.status) ? i : -1))
+      .filter((i) => i >= 0);
+    if (diffPos.length === 0) return;
+    const cur = navCursorRef.current;
+    const nextPos =
+      cur < 0
+        ? navRequest.dir > 0
+          ? 0
+          : diffPos.length - 1
+        : (cur + navRequest.dir + diffPos.length) % diffPos.length;
+    navCursorRef.current = nextPos;
+    const target = diffPos[nextPos];
+    hostRef.current
+      ?.querySelector(`[data-hex-idx="${target}"]`)
+      ?.scrollIntoView({ block: 'center' });
+  }, [navRequest, visibleLines]);
 
   const loadNext = useCallback(async () => {
     if (inFlightRef.current || doneRef.current) return;
@@ -134,6 +165,13 @@ function HexPane({
       }
     }
   }, [sessionId, side]);
+
+  // 非“全部”过滤自动拉取后续页（上限 2 MiB），保证过滤的是全局而非仅首屏
+  useEffect(() => {
+    if (filterMode === 'all' || done || loading) return;
+    if (lines.length * ROW_BYTES >= MAX_FILTER_BYTES) return;
+    void loadNext();
+  }, [filterMode, done, loading, lines.length, loadNext]);
 
   useEffect(() => {
     reqGenRef.current += 1;
@@ -193,10 +231,10 @@ function HexPane({
     <div className="aic-hex-pane" ref={hostRef} onScroll={onScroll} data-side={side}>
       <table className="aic-hex-inner">
         <tbody>
-          {lines.map((line, i) => {
+          {visibleLines.map((line, i) => {
             const cells = hexRowCells(line);
             return (
-              <tr key={line.addr} data-row={i}>
+              <tr key={line.addr} data-row={i} data-hex-idx={i}>
                 <td className="hx-addr">{line.addr.toString(16).padStart(8, '0')}</td>
                 {cells.map((c, k) => (
                   <td key={k} className={`hx-byte ${c.cls}`}>
@@ -243,6 +281,10 @@ export function HexCompareView({
   // 幂等 open 在会话已存在时会 close→reopen；分页若先于 open 就绪发出会撞 410，
   // 故 HexPane 等到 open 成功（代际 +1）才挂载/重拉
   const [openGen, setOpenGen] = useState(0);
+  const [alignMode, setAlignMode] = useState<HexAlignMode>('full');
+  const [filterMode, setFilterMode] = useState<HexDisplayFilter>('all');
+  const [navRequest, setNavRequest] = useState<{ dir: number; seq: number } | null>(null);
+  const openOptions = useMemo(() => ({ alignMode }), [alignMode]);
 
   useEffect(() => {
     let disposed = false;
@@ -251,7 +293,7 @@ export function HexCompareView({
       left: tab.hex.left,
       right: tab.hex.right,
       emptySide: tab.hex.emptySide,
-      options: null,
+      options: openOptions,
     })
       .then((r) => {
         if (!disposed) {
@@ -259,7 +301,7 @@ export function HexCompareView({
             left: tab.hex.left,
             right: tab.hex.right,
             emptySide: tab.hex.emptySide,
-            options: null,
+            options: openOptions,
           });
           setSummary(r.summary);
           setSizes({ leftSize: r.leftSize, rightSize: r.rightSize });
@@ -273,7 +315,7 @@ export function HexCompareView({
       disposed = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.hex.sessionId]);
+  }, [tab.hex.sessionId, alignMode]);
 
   const doJump = () => {
     const n = Number.parseInt(jumpInput.replace(/^0x/i, ''), 16);
@@ -310,6 +352,42 @@ export function HexCompareView({
           />
           <button onClick={doJump}>{S.hex.jumpGo}</button>
         </label>
+        <label>
+          对齐
+          <select
+            aria-label="Hex 对齐模式"
+            value={alignMode}
+            onChange={(e) => setAlignMode(e.target.value as HexAlignMode)}
+          >
+            <option value="full">完全</option>
+            <option value="fast">快速</option>
+            <option value="none">无对齐</option>
+          </select>
+        </label>
+        <label>
+          显示
+          <select
+            aria-label="Hex 显示过滤"
+            value={filterMode}
+            onChange={(e) => setFilterMode(e.target.value as HexDisplayFilter)}
+          >
+            <option value="all">全部行</option>
+            <option value="diff">仅差异行</option>
+            <option value="same">仅相同行</option>
+          </select>
+        </label>
+        <button
+          type="button"
+          onClick={() => setNavRequest((r) => ({ dir: -1, seq: (r?.seq ?? 0) + 1 }))}
+        >
+          上一处差异
+        </button>
+        <button
+          type="button"
+          onClick={() => setNavRequest((r) => ({ dir: 1, seq: (r?.seq ?? 0) + 1 }))}
+        >
+          下一处差异
+        </button>
       </div>
       {summary && (
         <div className="aic-hex-stats">
@@ -342,6 +420,8 @@ export function HexCompareView({
               total={sizes?.leftSize ?? 0}
               jumpTo={jumpTo}
               gen={openGen}
+              filterMode={filterMode}
+              navRequest={navRequest}
             />
           )}
         </div>
@@ -354,6 +434,8 @@ export function HexCompareView({
               total={sizes?.rightSize ?? 0}
               jumpTo={jumpTo}
               gen={openGen}
+              filterMode={filterMode}
+              navRequest={navRequest}
             />
           )}
         </div>

@@ -22,7 +22,8 @@ const tab = (kind: string, sessionId?: string) =>
 describe('报告布局与表单（FR-RPT-002）', () => {
   it('除 home 外每类会话都有可用布局，且文本/文件夹布局含文档要求项', () => {
     for (const kind of Object.keys(LAYOUTS_BY_KIND) as ReportKind[]) {
-      if (kind === 'home') expect(LAYOUTS_BY_KIND[kind]).toHaveLength(0);
+      if (kind === 'home' || kind === 'merge' || kind === 'patch')
+        expect(LAYOUTS_BY_KIND[kind]).toHaveLength(0);
       else expect(LAYOUTS_BY_KIND[kind].length).toBeGreaterThan(0);
     }
     expect(LAYOUTS_BY_KIND.text).toContain('patch');

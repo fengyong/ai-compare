@@ -85,8 +85,8 @@ pub use report::{
     render_report, renderer_for_layout, status_is_diff, status_is_orphan, status_mark, ColorMode,
     CsvRenderer, DirColumns, DirDisplayFilter, DirReportRow, DirReportStats, DirSnapshot,
     DisplayFilter, HexSnapshot, HtmlRenderer, InterleavedRenderer, ListRenderer, MergeSnapshot,
-    PatchRenderer, PatchStyle, ReportEntryKind, ReportEntryStatus, ReportError, ReportLayout,
-    ReportNaming, ReportOptions, ReportRenderer, ReportSideInfo, ReportSnapshot,
+    PatchRenderer, PatchStyle, PictureSnapshot, ReportEntryKind, ReportEntryStatus, ReportError,
+    ReportLayout, ReportNaming, ReportOptions, ReportRenderer, ReportSideInfo, ReportSnapshot,
     SideBySideRenderer, StatsRenderer, SummaryRenderer, TableSnapshot, TextSnapshot, TreeRenderer,
     WrapMode, XmlRenderer, DEFAULT_REPORT_CONTEXT,
 };

@@ -36,6 +36,17 @@ pub(crate) fn algo_ops(
         // Standard（一次性形态）：唯一行锚点分块 + 逐块 Myers（FR-TXT-011
         // "比较每个文件的连续较小部分"；渐进交付形态见 progressive 模块）
         LineAlignAlgo::Standard => blocked_standard_ops(a_keys, b_keys),
+        // None（不对齐）：零内容匹配，左侧全段 + 右侧全段一个非等值脚本，按行位置并排
+        LineAlignAlgo::None => {
+            let mut ops = Vec::new();
+            if !a_keys.is_empty() {
+                ops.push(RawOp::Delete(a_keys.len() as u32));
+            }
+            if !b_keys.is_empty() {
+                ops.push(RawOp::Insert(b_keys.len() as u32));
+            }
+            ops
+        }
     }
 }
 

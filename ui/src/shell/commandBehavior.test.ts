@@ -118,3 +118,31 @@ describe('原生菜单版式（对齐 Beyond Compare 5）', () => {
     expect(commandRegistry.get('folder.compareContent')).toBeDefined();
   });
 });
+
+describe('报告入口门禁（引擎不支持 DirMerge 会话报告）', () => {
+  it('app.report 在 home / folder-merge 标签下不可用，其余会话可用', () => {
+    const def = commandRegistry.get('app.report')!;
+    for (const kind of ['home', 'merge'] as const) {
+      expect(
+        def.when!({
+          activeTabKind: kind,
+          activeTabId: null,
+          sessions: {} as never,
+          clipboard: {} as never,
+          notice: () => undefined,
+        }),
+      ).toBe(false);
+    }
+    for (const kind of ['text', 'folder', 'table', 'hex', 'picture', 'merge3', 'sync'] as const) {
+      expect(
+        def.when!({
+          activeTabKind: kind,
+          activeTabId: null,
+          sessions: {} as never,
+          clipboard: {} as never,
+          notice: () => undefined,
+        }),
+      ).toBe(true);
+    }
+  });
+});

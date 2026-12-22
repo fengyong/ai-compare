@@ -19,6 +19,7 @@ import type { Tab } from '../../shell/store';
 import { useShell } from '../../shell/store';
 import { ContextMenu, type ContextMenuItem } from '../../shell/ContextMenu';
 import {
+  alignDir,
   cancelEngineSession,
   compareDirContent,
   executeOperations,
@@ -34,6 +35,12 @@ import { sessionService } from '../../session/service';
 import { S } from '../../strings';
 import { ensureDirCacheAttached } from './dirRowCache';
 import { DirStatsBar } from './DirStatsBar';
+import {
+  buildManualAlignParams,
+  rowKeyForSide,
+  unalignKeyForRow,
+  type ManualAlignPick,
+} from './manualAlign';
 import { statusVisual, toneClass } from './statusDisplay';
 import {
   buildOpsForCommand,
@@ -264,7 +271,14 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
   const [confirmState, setConfirmState] = useState<ConfirmOpsDialogState | null>(null);
   const [planState, setPlanState] = useState<PlanPreviewDialogState | null>(null);
   const [renameState, setRenameState] = useState<RenameDialogState | null>(null);
-  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; rowId: string } | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    rowId: string;
+    side?: 'left' | 'right';
+  } | null>(null);
+  const [alignPick, setAlignPick] = useState<ManualAlignPick | null>(null);
+  const [alignBusy, setAlignBusy] = useState(false);
   // ---- P6b：标记过滤 / 表头排序 / 批量重命名 / 快速比较 ----
   const [markOnly, setMarkOnly] = useState(savedView?.markOnly ?? false);
   const [sortSpec, setSortSpec] = useState<DirSortSpec | null>(savedView?.sortSpec ?? null);
@@ -508,7 +522,75 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
   };
 
   // ---- 选择（按窗格独立；点击即把该侧设为活动窗格） ----
+  const runManualAlign = async (
+    pick: ManualAlignPick,
+    targetSide: 'left' | 'right',
+    row: DirRow,
+  ): Promise<void> => {
+    const built = buildManualAlignParams(pick, targetSide, row);
+    if ('error' in built) {
+      setNotice(built.error);
+      return;
+    }
+    setAlignBusy(true);
+    try {
+      const res = await alignDir({
+        sessionId: cache.sessionId,
+        left: built.left,
+        right: built.right,
+      });
+      if (!res) {
+        setNotice('当前引擎不支持目录手动对齐（dir/align 不可用）');
+      } else {
+        const msg = `手动对齐已生效：${built.left} ↔ ${built.right}（更新 ${res.updatedRows} 行）`;
+        setNotice(msg);
+        pushLog(msg);
+        setAlignPick(null);
+      }
+    } catch (err: unknown) {
+      setNotice(`手动对齐失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAlignBusy(false);
+    }
+  };
+
+  const runManualUnalign = async (row: DirRow): Promise<void> => {
+    const key = unalignKeyForRow(row);
+    setAlignBusy(true);
+    try {
+      const res = await alignDir({ sessionId: cache.sessionId, unalign: key });
+      if (!res) {
+        setNotice('当前引擎不支持解除手动对齐（dir/align 不可用）');
+      } else {
+        const msg = `已解除手动对齐：${key}`;
+        setNotice(msg);
+        pushLog(msg);
+      }
+    } catch (err: unknown) {
+      setNotice(`解除对齐失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAlignBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!alignPick) return;
+    const onKey = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape') setAlignPick(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [alignPick]);
+
   const rowClick = (side: PaneSide, row: DirRow, e: React.MouseEvent): void => {
+    if (alignPick) {
+      if (side === alignPick.side) {
+        setAlignPick({ side, key: rowKeyForSide(row, side), label: row.name });
+      } else if (!alignBusy) {
+        void runManualAlign(alignPick, side, row);
+      }
+      return;
+    }
     setActiveSide(side);
     const next = onRowClick(
       paneSel[side],
@@ -950,6 +1032,38 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
       onSelect: () => runOps(commandOps('touch'), S.folder.ctxTouch),
     });
     items.push(sep);
+    // ---- FR-DIR-022 手动对齐（两步点选 / 解除） ----
+    items.push({
+      label: '手动对齐：以此行为起点（再点目标行）',
+      disabled: alignBusy,
+      onSelect: () => {
+        const paneSide: 'left' | 'right' = ctxMenu?.side ?? sourceSide ?? 'left';
+        setAlignPick({
+          side: paneSide,
+          key: rowKeyForSide(row!, paneSide),
+          label: row?.name ?? rowId,
+        });
+        setNotice('请点击对侧窗格中要与之配对的文件行（Esc 取消）');
+      },
+    });
+    if (alignPick) {
+      items.push({
+        label: `完成与「${alignPick.label}」的手动对齐`,
+        disabled: alignBusy || alignPick.side === (ctxMenu?.side ?? sourceSide),
+        onSelect: () => {
+          const paneSide: 'left' | 'right' = ctxMenu?.side ?? sourceSide ?? 'right';
+          if (row) void runManualAlign(alignPick, paneSide, row);
+        },
+      });
+    }
+    items.push({
+      label: '解除手动对齐',
+      disabled: alignBusy || (!row?.left && !row?.right),
+      onSelect: () => {
+        if (row) void runManualUnalign(row);
+      },
+    });
+    items.push(sep);
     // ---- P6b：快速比较（FR-DIR-013）/ 批量重命名（FR-DIR-064） ----
     const { ids: targetIds } = targetRows();
     const pickedFiles = rows.filter((r) => targetIds.has(r.id) && r.kind !== 'dir');
@@ -1105,7 +1219,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
               return (
                 <div
                   key={row?.id ?? item.key}
-                  className={`aic-dir-row aic-dir-grid${selected ? ' selected' : ''}${row && !present ? ' missing' : ''}`}
+                  className={`aic-dir-row aic-dir-grid${selected ? ' selected' : ''}${row && !present ? ' missing' : ''}${alignPick && row && rowKeyForSide(row, side) === alignPick.key && side === alignPick.side ? ' aic-align-pick' : ''}`}
                   data-row-id={row?.id}
                   style={{
                     position: 'absolute',
@@ -1127,7 +1241,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
                         side,
                       );
                     }
-                    setCtxMenu({ x: e.clientX, y: e.clientY, rowId: row.id });
+                    setCtxMenu({ x: e.clientX, y: e.clientY, rowId: row.id, side });
                   }}
                 >
                   {row && present ? (
@@ -1365,6 +1479,26 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
           },
         ]}
       />
+      {alignPick && (
+        <div
+          className="aic-align-pick-banner"
+          style={{
+            padding: '4px 10px',
+            fontSize: 12,
+            display: 'flex',
+            gap: 8,
+            alignItems: 'center',
+          }}
+        >
+          <span>
+            手动对齐模式：已选 {alignPick.side === 'left' ? '左侧' : '右侧'}「{alignPick.label}
+            」，请点击另一侧窗格中的目标文件行（Esc 取消）
+          </span>
+          <button className="nav" onClick={() => setAlignPick(null)}>
+            取消
+          </button>
+        </div>
+      )}
 
       {/* 操作结果反馈条（OP-002 部分成功语义） */}
       {running != null && (
