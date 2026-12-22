@@ -106,3 +106,40 @@ describe('patchModel 引号路径与上下文不一致标记', () => {
     });
   });
 });
+
+describe('L-5 hunk 体内的 --- / +++ 行识别', () => {
+  it('被删 SQL 注释 --- header 与新增 +++ note 留在 hunk 内，不覆盖文件路径、不截断 hunk', () => {
+    const text = [
+      '--- a/a.sql',
+      '+++ b/a.sql',
+      '@@ -1,4 +1,3 @@',
+      ' select 1',
+      '--- header',
+      '--- old2',
+      '-drop table t',
+      '+++ note',
+      '+select 2',
+      '--- a/b.sql',
+      '+++ b/b.sql',
+      '@@ -1 +1 @@',
+      '-b1',
+      '+b2',
+    ].join('\n');
+    const files = parseUnifiedPatch(text);
+    expect(files).toHaveLength(2);
+    expect(files[0].oldPath).toBe('a.sql');
+    expect(files[0].newPath).toBe('a.sql');
+    expect(files[0].hunks).toHaveLength(1);
+    expect(files[0].hunks[0].lines).toHaveLength(6);
+    expect(files[0].hunks[0].lines).toContain('--- header');
+    expect(files[0].hunks[0].lines).toContain('+++ note');
+    expect(files[1].oldPath).toBe('b.sql');
+    expect(files[1].hunks[0].lines).toEqual(['-b1', '+b2']);
+  });
+
+  it('新增文件 @@ -0,0 +2,2 @@（oldCount 显式 0）不误判提前闭合', () => {
+    const files = parseUnifiedPatch('--- /dev/null\n+++ b/n.txt\n@@ -0,0 +2,2 @@\n+one\n+two\n');
+    expect(files).toHaveLength(1);
+    expect(files[0].hunks[0].lines).toEqual(['+one', '+two']);
+  });
+});

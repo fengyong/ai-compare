@@ -88,6 +88,8 @@ export function parseUnifiedPatch(text: string): PatchFile[] {
   const files: PatchFile[] = [];
   let cur: PatchFile | null = null;
   let curHunk: PatchHunk | null = null;
+  let remOld = 0;
+  let remNew = 0;
 
   const ensureFile = (): PatchFile => {
     if (!cur) {
@@ -111,19 +113,6 @@ export function parseUnifiedPatch(text: string): PatchFile[] {
       curHunk = null;
       continue;
     }
-    if (line.startsWith('--- ')) {
-      const f = ensureFile();
-      f.oldPath = stripPrefixPath(line.slice(4));
-      curHunk = null;
-      continue;
-    }
-    if (line.startsWith('+++ ')) {
-      const f = ensureFile();
-      f.newPath = stripPrefixPath(line.slice(4));
-      f.label = f.newPath && f.newPath !== '/dev/null' ? f.newPath : f.oldPath || f.label;
-      curHunk = null;
-      continue;
-    }
     if (line.startsWith('@@')) {
       const m = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line);
       if (m) {
@@ -137,21 +126,61 @@ export function parseUnifiedPatch(text: string): PatchFile[] {
         };
         f.hunks.push(h);
         curHunk = h;
+        remOld = h.oldCount;
+        remNew = h.newCount;
         continue;
       }
     }
-    if (curHunk) {
-      if (line.startsWith(' ') || line.startsWith('-') || line.startsWith('+')) {
+
+    // hunk 体优先：只要 hunk 声明的旧/新行数还没消费完，'-'/'+' 开头的行一律是补丁体，
+    // 哪怕字符串是 '--- ...'（被删 SQL 注释 `-- ...`）或 '+++ ...' 也不能当文件头。
+    if (curHunk && (remOld > 0 || remNew > 0)) {
+      if (line.startsWith(' ')) {
         curHunk.lines.push(line);
-      } else if (line.startsWith('\\')) {
-        curHunk.lines.push(line);
-      } else if (line === '' && curHunk.lines.length > 0) {
-        // 补丁末尾空行不计入 hunk（真实空上下文行以 ' ' 开头）
-        curHunk = null;
-      } else {
-        // 非补丁体行（如 -- 签名分隔）结束当前 hunk
-        curHunk = null;
+        remOld -= 1;
+        remNew -= 1;
+        continue;
       }
+      if (line.startsWith('-')) {
+        curHunk.lines.push(line);
+        remOld -= 1;
+        continue;
+      }
+      if (line.startsWith('+')) {
+        curHunk.lines.push(line);
+        remNew -= 1;
+        continue;
+      }
+      if (line.startsWith('\\')) {
+        curHunk.lines.push(line);
+        continue;
+      }
+      if (line === '' || !line.startsWith('@@')) {
+        // 空行/非补丁体行容错结束未满足行数的 hunk（截断补丁场景保留已读行）
+        curHunk = null;
+        if (line === '') continue;
+      }
+    }
+
+    if (curHunk && remOld <= 0 && remNew <= 0) curHunk = null;
+    // 到达这里说明当前无未闭合 hunk（或行数恰好消费完毕）：--- / +++ 才是文件头
+    if (line.startsWith('--- ')) {
+      // 当前文件已有 hunk 时再出现 '--- ' = 非 git 多文件补丁的下一个文件段头，不能覆盖旧文件
+      if (!cur || cur.hunks.length > 0) {
+        cur = { oldPath: '', newPath: '', label: '', hunks: [] };
+        files.push(cur);
+      }
+      const f = ensureFile();
+      f.oldPath = stripPrefixPath(line.slice(4));
+      curHunk = null;
+      continue;
+    }
+    if (line.startsWith('+++ ')) {
+      const f = ensureFile();
+      f.newPath = stripPrefixPath(line.slice(4));
+      f.label = f.newPath && f.newPath !== '/dev/null' ? f.newPath : f.oldPath || f.label;
+      curHunk = null;
+      continue;
     }
   }
   return files.filter((f) => f.hunks.length > 0 || f.oldPath || f.newPath);

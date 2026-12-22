@@ -114,8 +114,15 @@ export async function restoreWorkspaceEntries(entries: readonly WorkspaceEntry[]
     otherGroups.set(w, list);
   }
 
+  const countNonHome = (wid: string): number =>
+    useShell
+      .getState()
+      .windows.find((w) => w.id === wid)
+      ?.tabs.filter((t) => t.kind !== 'home').length ?? 0;
+
   const openOne = async (e: WorkspaceEntry, windowId: string): Promise<void> => {
     const st = useShell.getState();
+    const beforeNonHome = countNonHome(windowId);
     const opts = { windowId, ...(e.emptySide ? { emptySide: e.emptySide } : {}) };
     switch (e.kind) {
       case 'folder-compare':
@@ -148,7 +155,9 @@ export async function restoreWorkspaceEntries(entries: readonly WorkspaceEntry[]
       default:
         return;
     }
-    opened += 1;
+    // 只按目标窗口真实新增的非主页标签数计数：opener 静默失败/未建标签不算恢复成功
+    const afterNonHome = countNonHome(windowId);
+    if (afterNonHome > beforeNonHome) opened += afterNonHome - beforeNonHome;
   };
 
   const openGroup = async (list: WorkspaceEntry[], windowId: string): Promise<number> => {

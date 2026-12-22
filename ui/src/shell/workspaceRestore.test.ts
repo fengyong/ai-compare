@@ -65,30 +65,36 @@ describe('workspaceRestore（含 state.json 序列化边界与多窗口分组）
     expect(parseWorkspaceEntries(round.ui)).toEqual(entries);
   });
 
-  it('restoreWorkspaceEntries 主窗口组恢复原活动窗口、win>=1 组开新窗口并激活回主窗口', async () => {
+  it('restoreWorkspaceEntries 用真实 store 标签恢复：分组正确、清理新窗口主页并计真实成功数', async () => {
     const mainWinId = useShell.getState().activeWindowId;
-    const openFolderSpy = vi.fn();
-    const openTextSpy = vi.fn().mockResolvedValue(undefined);
-    useShell.setState({
-      openFolderTab: openFolderSpy,
-      openTextTab: openTextSpy,
-    });
     const entries: WorkspaceEntry[] = [
       { kind: 'folder-compare', left: '/m1', right: '/r1' },
-      { kind: 'text-compare', left: '/a', right: '/b', win: 2 },
-      { kind: 'folder-compare', left: '/c', right: '/d', win: 2 },
+      { kind: 'folder-compare', left: '/a', right: '/b', win: 1 },
+      { kind: 'folder-compare', left: '/c', right: '/d', win: 1 },
     ];
     const opened = await restoreWorkspaceEntries(entries);
     expect(opened).toBe(3);
-    // 主窗口组开在 mainWinId
-    expect(openFolderSpy.mock.calls[0][2]).toMatchObject({ windowId: mainWinId });
-    // 新建窗口组开在同一个新建窗口（不是 mainWinId），且 win=2 的两条同窗口
-    const w2 = openTextSpy.mock.calls[0][2].windowId;
-    expect(w2).toBeTruthy();
-    expect(w2).not.toBe(mainWinId);
-    expect(openFolderSpy.mock.calls[1][2]).toMatchObject({ windowId: w2 });
-    // 多窗口新窗口在标签成功加入后关闭初始 home（此处 opener 是 spy 不加 tab，仍验证 activateWindow 回主窗口）
+    const wins = useShell.getState().windows;
+    const mainWin = wins.find((w) => w.id === mainWinId)!;
+    const otherWin = wins.find((w) => w.id !== mainWinId)!;
+    expect(mainWin.tabs.filter((t) => t.kind !== 'home')).toHaveLength(1);
+    // 新窗口包含 2 个恢复出的会话标签且初始主页已清掉（tabs 总数 = 2）
+    expect(otherWin.tabs.filter((t) => t.kind !== 'home')).toHaveLength(2);
+    expect(otherWin.tabs).toHaveLength(2);
     expect(useShell.getState().activeWindowId).toBe(mainWinId);
+  });
+
+  it('opener 静默失败未建标签时不计入 opened（修复 no-op spy 假阳性）', async () => {
+    const openTableSpy = vi.fn(); // 模拟 opener 静默失败，不添加任何标签
+    useShell.setState({ openTableTab: openTableSpy });
+    const entries: WorkspaceEntry[] = [
+      { kind: 'folder-compare', left: '/ok1', right: '/ok2' },
+      { kind: 'table-compare', left: '/bad1', right: '/bad2' },
+    ];
+    const opened = await restoreWorkspaceEntries(entries);
+    expect(openTableSpy).toHaveBeenCalledTimes(1);
+    expect(opened).toBe(1); // 只计真实建出的 1 个 folder 标签
+    expect(useShell.getState().windows[0].tabs.filter((t) => t.kind !== 'home')).toHaveLength(1);
   });
 
   it('removeHomeTabsByIds 只删主页标签并修正 activeTabId，且绝不留下 0 标签空窗口', () => {

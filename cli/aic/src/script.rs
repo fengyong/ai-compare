@@ -5406,4 +5406,36 @@ mod tests {
             "源基已删的快照必须显式报错不静默配错: {script_out:?}"
         );
     }
+
+    #[test]
+    fn snapshot_custom_extension_loaded_by_magic_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("a.txt"), b"hello").unwrap();
+        let live_s = live.display().to_string();
+        let snap_file = dir.path().join("custom.snap");
+        let snap_s = snap_file.display().to_string();
+        let st_out = dir.path().join("st.txt");
+        let out = run(
+            &format!(
+                "snapshot save-crc path:{live_s} output:{snap_s}\ncriteria crc\nload {snap_s} {live_s}\nfolder-report layout:stats output-to:{}\n",
+                st_out.display()
+            ),
+            &[],
+        );
+        assert_eq!(
+            out.exit_code, EXIT_SAME,
+            "自定义扩展名快照写出/加载失败: {out:?}"
+        );
+        assert!(
+            ai_vfs::is_snapshot_file(&snap_file),
+            "magic 探测应识别非 .aicss 后缀快照"
+        );
+        let txt = std::fs::read_to_string(&st_out).unwrap();
+        assert!(
+            txt.contains("same=1"),
+            "自定义扩展名快照应与活目录正常比较: {txt}"
+        );
+    }
 }
