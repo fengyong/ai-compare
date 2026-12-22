@@ -164,7 +164,16 @@ export function FolderSyncView({ tab }: { tab: Tab }) {
   };
 
   const openSyncPlanRow = async (pr: SyncPlanRow): Promise<void> => {
-    const t = buildSyncOpenTarget(folder.left, folder.right, pr, effectiveFormatsFromSettings());
+    const dirRow = basePlan?.rows.find(
+      (r) => r.id === pr.path || r.leftPath === pr.path || r.rightPath === pr.path,
+    );
+    const t = buildSyncOpenTarget(
+      folder.left,
+      folder.right,
+      pr,
+      dirRow,
+      effectiveFormatsFromSettings(),
+    );
     if (!t) return;
     const st = useShell.getState();
     const opts = {

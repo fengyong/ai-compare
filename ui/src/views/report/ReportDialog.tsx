@@ -49,6 +49,13 @@ const DIR_DISPLAY_OPTIONS: ReportDirDisplayFilter[] = [
 ];
 
 const COLUMN_KEYS = SUPPORTED_DIR_COLUMN_KEYS;
+const COLUMN_LABELS: Record<string, string> = {
+  size: '大小',
+  timestamp: '时间戳',
+  attributes: 'DOS 属性',
+  owner: '所有者 UID',
+  group: '组 GID',
+};
 
 function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -270,7 +277,17 @@ export function ReportDialog() {
                         patch({ columns: { ...form.columns, [k]: e.target.checked } })
                       }
                     />
-                    {k}
+                    <span
+                      title={
+                        k === 'owner' || k === 'group'
+                          ? '显示数值 UID/GID（报告引擎按 VFS stat 补齐，无需开启元数据比较判据）'
+                          : k === 'attributes'
+                            ? 'DOS 属性字母（r/h/s/a）'
+                            : undefined
+                      }
+                    >
+                      {COLUMN_LABELS[k] ?? k}
+                    </span>
                   </label>
                 ))}
               </div>

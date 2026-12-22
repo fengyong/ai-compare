@@ -35,7 +35,9 @@ use ai_protocol::{
     CompareCriteria, ContentCompareMethod, ContentCompareMode, DirEntryStatus, EntryKind,
     OtherFilterSpec, SyncPreset,
 };
-use ai_vfs::snapshot::{write_snapshot_file, SnapshotItem};
+use ai_vfs::snapshot::{
+    is_snapshot_file, read_snapshot_header, write_aicss_file, SnapshotHeader, SnapshotItem,
+};
 use ai_vfs::{LocalFs, RouteFs, VfsPath, VfsProvider};
 
 use crate::{EXIT_ERROR, EXIT_SAME};
@@ -711,17 +713,26 @@ fn parse_command_tokens(no: usize, tokens: &[String]) -> Result<Cmd, String> {
             let mut side = None;
             let mut recyclebin = None;
             for tok in rest {
-                if let Some(rb) = tok.strip_prefix("recyclebin=") {
-                    recyclebin = Some(rb.to_string());
+                // 键名大小写不敏感；recyclebin=（含空值）显式匹配。
+                // 未识别参数一律报错拒绝（绝不静默忽略后按默认执行删除）。
+                let tb = tok.as_bytes();
+                if tb.len() >= 11 && tb[..11].eq_ignore_ascii_case(b"recyclebin=") {
+                    recyclebin = Some(tok[11..].to_string());
                     continue;
                 }
                 match split_kv(tok) {
                     Some((k, val)) if k == "recyclebin" => recyclebin = Some(val),
-                    _ => {
-                        if side.is_none() {
-                            side = parse_side_sel(tok);
+                    _ => match parse_side_sel(tok) {
+                        Some(s) if side.is_none() => side = Some(s),
+                        _ => {
+                            return Err(parse_err(
+                                no,
+                                format!(
+                                    "DELETE 无法识别的参数 `{tok}`（仅支持 recyclebin=(yes|no) 与 left|right|all），已拒绝删除"
+                                ),
+                            ))
                         }
-                    }
+                    },
                 }
             }
             need(side.is_some(), "delete 需要 (left|right|all)")?;
@@ -900,7 +911,7 @@ fn parse_command_tokens(no: usize, tokens: &[String]) -> Result<Cmd, String> {
                     }
                 }
             }
-            // SRS FR-SCR-002 `output:` 可选：缺省写入当前文件夹的 folder_<date>.bcss
+            // SRS FR-SCR-002 `output:` 可选：缺省写入当前目录的 folder_<date>.aicss（自有开放快照扩展名）
             Ok(Cmd::Snapshot {
                 side,
                 path,
@@ -1562,12 +1573,17 @@ async fn exec_cmd(
         Cmd::CopyTo { side, path } => exec_to_path(state, side, &path, false, outcome).await,
         Cmd::MoveTo { side, path } => exec_to_path(state, side, &path, true, outcome).await,
         Cmd::Delete { side, recyclebin } => {
-            if let Some(rb) = &recyclebin {
-                if rb.eq_ignore_ascii_case("yes") {
-                    // 安全红线：用户要求进回收站时绝不能悄悄永久删除
+            match recyclebin.as_deref() {
+                Some(rb) if rb.eq_ignore_ascii_case("no") => {}
+                Some(rb) => {
+                    return Err(ScriptError::Runtime(format!(
+                        "DELETE recyclebin={rb} 需要系统回收站支持（当前未接入，已拒绝删除以保护文件）；如确认永久删除请显式传 recyclebin=no"
+                    )))
+                }
+                None => {
                     return Err(ScriptError::Runtime(
-                        "DELETE recyclebin=yes 需要系统回收站支持（当前未接入）；如确认永久删除请显式传 recyclebin=no".into(),
-                    ));
+                        "DELETE 未显式传 recyclebin=no：为防止意外永久删除已拒绝执行（如确认永久删除请显式传 recyclebin=no）".into(),
+                    ))
                 }
             }
             exec_side_delete(state, side, outcome).await
@@ -1693,18 +1709,33 @@ async fn exec_load(
             )))
         }
     };
-    // 单路径：继承当前文件夹会话的右侧基文件夹（SRS load [create:...] <左> [<右>]）
+    let left_is_snap_file = !left.contains("://") && is_snapshot_file(Path::new(left));
+    // 单路径加载快照：优先按 FR-SNAP-001 自动与原源基文件夹配对（快照头部 base）；
+    // 无快照源基记录时再继承当前文件夹会话右侧基文件夹。
     let owned_right: String = match right {
         Some(r) => r.to_string(),
-        None => match &state.session {
-            Some(LoadedSession::Dir { right_s, .. }) => right_s.clone(),
-            _ => {
-                return Err(ScriptError::LoadFail(
-                    "load 单侧路径需要当前已有文件夹会话提供右侧基文件夹（或显式给出左右路径）"
-                        .into(),
-                ))
+        None => {
+            let snap_base = if left_is_snap_file {
+                read_snapshot_header(Path::new(left))
+                    .ok()
+                    .map(|h| h.base)
+                    .filter(|b| !b.is_empty() && Path::new(b).is_dir())
+            } else {
+                None
+            };
+            match snap_base {
+                Some(b) => b,
+                None => match &state.session {
+                    Some(LoadedSession::Dir { right_s, .. }) => right_s.clone(),
+                    _ => {
+                        return Err(ScriptError::LoadFail(
+                            "load 单侧路径需要快照源基文件夹可用、或当前已有文件夹会话提供右侧基文件夹（也可显式给出左右路径）"
+                                .into(),
+                        ))
+                    }
+                },
             }
-        },
+        }
     };
     let right_s: &str = owned_right.as_str();
     if !left.contains("://") && matches!(create_kind.as_deref(), Some("all" | "left")) {
@@ -1716,10 +1747,13 @@ async fn exec_load(
             ScriptError::LoadFail(format!("create 创建右侧目录失败 {right_s}: {e}"))
         })?;
     }
-    let lp = VfsPath::parse(left)
+    let lp_raw = VfsPath::parse(left)
         .map_err(|e| ScriptError::LoadFail(format!("路径不合法 {left}: {e}")))?;
-    let rp = VfsPath::parse(right_s)
+    let rp_raw = VfsPath::parse(right_s)
         .map_err(|e| ScriptError::LoadFail(format!("路径不合法 {right_s}: {e}")))?;
+    // 目录会话根：裸归档文件根转显式容器 URI（zip://...! / aicss://...!），子路径全带 scheme
+    let lp = ai_vfs::canonical_dir_session_root(&lp_raw);
+    let rp = ai_vfs::canonical_dir_session_root(&rp_raw);
     let ls = state
         .vfs
         .stat(&lp)
@@ -1734,8 +1768,13 @@ async fn exec_load(
     state.select_masks.clear();
     state.expanded = BTreeSet::from([String::new()]);
     if ls.kind == ai_vfs::EntryKind::Dir && rs.kind == ai_vfs::EntryKind::Dir {
-        let is_snapshot = left.to_ascii_lowercase().contains(".bcss")
-            || right_s.to_ascii_lowercase().contains(".bcss");
+        let right_is_snap_file = !right_s.contains("://") && is_snapshot_file(Path::new(right_s));
+        let is_snapshot = left_is_snap_file
+            || right_is_snap_file
+            || lp.as_str().starts_with("aicss://")
+            || lp.as_str().starts_with("bcss://")
+            || rp.as_str().starts_with("aicss://")
+            || rp.as_str().starts_with("bcss://");
         let mut scan_criteria = state.criteria.clone();
         if is_snapshot && !state.criteria_explicit_method {
             // 快照不含文件内容：未显式指定内容判据时默认按元数据比较（CRC 需用户 criteria crc 显式开启）
@@ -3100,7 +3139,9 @@ async fn exec_snapshot(
         ));
     }
     let mut items: Vec<SnapshotItem> = Vec::new();
+    let snap_base: String;
     if let Some(single) = path {
+        snap_base = single.clone();
         let root = VfsPath::parse(&single)
             .map_err(|e| ScriptError::LoadFail(format!("快照 path 不合法 {single}: {e}")))?;
         let st = state
@@ -3153,6 +3194,12 @@ async fn exec_snapshot(
             .dir_parts()
             .map(|(_, r, ..)| r)
             .unwrap_or_else(|| VfsPath::parse("/").unwrap());
+        snap_base = if matches!(side, SideSel::Right) {
+            right_root.as_str()
+        } else {
+            left_root.as_str()
+        }
+        .to_string();
         for i in selected_indices(state, arena) {
             let row = &arena[i];
             if row.rel_path.is_empty() {
@@ -3196,11 +3243,26 @@ async fn exec_snapshot(
                 size: info.size,
                 mtime_ms: info.mtime_ms,
                 crc32,
+                dos_attrs: ai_vfs::dos_attr::from_letters(info.attribute.as_deref().unwrap_or("")),
             });
         }
     }
-    let target = resolve_snapshot_target(output.unwrap_or("."));
-    write_snapshot_file(Path::new(&target), &items)
+    let target = resolve_snapshot_target(output.unwrap_or("."))?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let header = SnapshotHeader {
+        base: snap_base,
+        created_ms: now_ms,
+        options: serde_json::json!({
+            "saveCrc": save_crc,
+            "includeEmpty": include_empty,
+            "noFilters": no_filters,
+            "followSymlinks": follow_symlinks,
+        }),
+    };
+    write_aicss_file(Path::new(&target), &header, &items)
         .map_err(|e| ScriptError::Runtime(format!("快照写入失败 {target}: {e}")))?;
     outcome
         .status
@@ -3255,6 +3317,7 @@ async fn collect_snapshot_vfs(
                 size: 0,
                 mtime_ms: e.stat.mtime_ms,
                 crc32: None,
+                dos_attrs: e.stat.dos_attrs,
             });
             Box::pin(collect_snapshot_vfs(
                 state,
@@ -3293,6 +3356,7 @@ async fn collect_snapshot_vfs(
                 size: e.stat.size,
                 mtime_ms: e.stat.mtime_ms,
                 crc32,
+                dos_attrs: e.stat.dos_attrs,
             });
         }
     }
@@ -3340,28 +3404,33 @@ async fn exec_picture_report(
     emit_report(content, target, outcome)
 }
 
-/// SNAPSHOT 输出路径规则（FR-SCR-002）：目标为文件夹 -> folder_<date>.bcss；
-/// 无扩展名补 .bcss；重名自动 -N 防覆盖
-fn resolve_snapshot_target(output: &str) -> String {
+/// SNAPSHOT 输出路径规则（FR-SCR-002 命名/防覆盖；ADR C4 自有扩展名为 .aicss）：
+/// 目标为文件夹 -> folder_<date>.aicss；无扩展名补 .aicss；重名自动 -N 防覆盖。
+/// 显式传 .bcss 扩展名报错拒绝（.bcss 是 BC 专有二进制格式，不用自有格式伪装）。
+fn resolve_snapshot_target(output: &str) -> Result<String, ScriptError> {
     let mut target = output.to_string();
     if target.ends_with('/') || Path::new(&target).is_dir() {
         let (y, mo, d, ..) = now_parts();
         target = format!(
-            "{}/folder_{y:04}-{mo:02}-{d:02}.bcss",
+            "{}/folder_{y:04}-{mo:02}-{d:02}.aicss",
             target.trim_end_matches('/')
         );
+    } else if target.to_ascii_lowercase().ends_with(".bcss") {
+        return Err(ScriptError::Runtime(
+            "SNAPSHOT 的 output 扩展名 .bcss 属于 BC 专有二进制格式；自有开放快照请使用 .aicss（或省略扩展名自动加 .aicss）".into(),
+        ));
     }
     if Path::new(&target).extension().is_none() {
-        target.push_str(".bcss");
+        target.push_str(".aicss");
     }
     let mut final_target = target.clone();
     let mut n = 1u32;
     while Path::new(&final_target).exists() {
-        let stem = target.strip_suffix(".bcss").unwrap_or(&target);
-        final_target = format!("{stem}-{n}.bcss");
+        let (stem, ext) = target.rsplit_once('.').unwrap_or((&target, "aicss"));
+        final_target = format!("{stem}-{n}.{ext}");
         n += 1;
     }
-    final_target
+    Ok(final_target)
 }
 
 // ---------------------------------------------------------------------------
@@ -4250,12 +4319,12 @@ mod tests {
             &format!(
                 "load {l} {r}\n\
                  select right.orphan.files\n\
-                 delete all\n\
+                 delete recyclebin=no all\n\
                  select right.diff.files\n\
                  touch left->right\n\
                  select all\n\
                  sync mirror:left->right\n\
-                 snapshot output:snap.bcss\n"
+                 snapshot output:snap.aicss\n"
             ),
             &[],
         );
@@ -4264,10 +4333,10 @@ mod tests {
             !Path::new(&format!("{r}/ronly.txt")).exists(),
             "delete all 删除右侧孤项"
         );
-        assert!(Path::new("snap.bcss").exists(), "快照落盘");
-        let snap = std::fs::read_to_string("snap.bcss").unwrap();
-        let _ = std::fs::remove_file("snap.bcss");
-        assert!(snap.contains("\"path\":\"same.txt\""), "{snap}");
+        assert!(Path::new("snap.aicss").exists(), "快照落盘");
+        let _ = ai_vfs::SnapshotFs::from_file(Path::new("snap.aicss"))
+            .expect("写出的 .aicss 快照可读回");
+        let _ = std::fs::remove_file("snap.aicss");
         // mirror 后 ronly 应被删、lonly 应被复制进右侧
         assert!(Path::new(&format!("{r}/lonly.txt")).exists());
     }
@@ -4692,7 +4761,9 @@ mod tests {
             r.to_string_lossy().into_owned(),
         );
         let out = run(
-            &format!("load {ls} {rs}\nselect all.files\ncopy left->right\ndelete all\n"),
+            &format!(
+                "load {ls} {rs}\nselect all.files\ncopy left->right\ndelete recyclebin=no all\n"
+            ),
             &[],
         );
         assert_eq!(out.exit_code, EXIT_SAME, "{out:?}");
@@ -4759,7 +4830,7 @@ mod tests {
         std::fs::write(live.join("a.txt"), b"hello").unwrap();
         std::fs::write(live.join("sub/b.txt"), b"world!").unwrap();
         let live_s = live.to_string_lossy().into_owned();
-        let snap_file = dir.path().join("one.bcss");
+        let snap_file = dir.path().join("one.aicss");
         let snap_out = snap_file.to_string_lossy().into_owned();
 
         // 裸 save-crc / no-filters 不得被解析成 path；output 用绝对路径
@@ -4779,11 +4850,11 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let rf = RouteFs::new();
-            let root = VfsPath::parse(&snap_out).unwrap();
+            let root = ai_vfs::canonical_dir_session_root(&VfsPath::parse(&snap_out).unwrap());
             assert_eq!(rf.stat(&root).await.unwrap().kind, ai_vfs::EntryKind::Dir);
             let sub = rf.list_dir(&root).await.unwrap();
             assert_eq!(sub.len(), 2); // a.txt + sub
-            let a_p = VfsPath::parse(&format!("{snap_out}/a.txt")).unwrap();
+            let a_p = root.join("a.txt");
             assert_eq!(
                 rf.stored_crc32(&a_p).await.unwrap(),
                 Some(ai_vfs::crc32(b"hello")),
@@ -4792,7 +4863,9 @@ mod tests {
             // 裸 .zip 路径同样直接作为目录路由（无需手写 zip://...!）
             let zip_path = dir.path().join("bare.zip");
             std::fs::write(&zip_path, ai_vfs::zip::build_test_zip(&[("x.txt", b"abc")])).unwrap();
-            let zp = VfsPath::parse(&zip_path.to_string_lossy()).unwrap();
+            let zp = ai_vfs::canonical_dir_session_root(
+                &VfsPath::parse(&zip_path.to_string_lossy()).unwrap(),
+            );
             assert_eq!(rf.stat(&zp).await.unwrap().kind, ai_vfs::EntryKind::Dir);
             let inner_p = VfsPath::parse(&format!("{}/x.txt", zip_path.display())).unwrap();
             assert_eq!(
@@ -4803,7 +4876,7 @@ mod tests {
         });
 
         // load 两个快照（默认元数据判据）+ criteria crc 显式 CRC 判据
-        let snap2 = dir.path().join("two.bcss");
+        let snap2 = dir.path().join("two.aicss");
         let out2 = run(
             &format!(
                 "snapshot save-crc path:{live_s} output:{}\n",
@@ -4849,12 +4922,12 @@ mod tests {
     #[test]
     fn snapshot_in_filter_does_not_eat_flags_and_filter_facets_merge() {
         // 解析层单测：多个裸标志 + output 可选
-        match parse_one("snapshot save-crc no-filters include-empty follow-symlinks save-version left output:a.bcss") {
+        match parse_one("snapshot save-crc no-filters include-empty follow-symlinks save-version left output:a.aicss") {
             Cmd::Snapshot { side, save_crc, no_filters, include_empty, follow_symlinks, unsupported_opts, output, path, .. } => {
                 assert!(save_crc && no_filters && include_empty && follow_symlinks);
                 assert_eq!(unsupported_opts, vec!["save-version"]);
                 assert_eq!(path, None, "裸标志绝不能被误当 path");
-                assert_eq!(output.as_deref(), Some("a.bcss"));
+                assert_eq!(output.as_deref(), Some("a.aicss"));
                 assert!(matches!(side, SideSel::Left));
             }
             _ => panic!("应为 Snapshot"),
@@ -4977,6 +5050,56 @@ mod tests {
             "recyclebin=yes 未支持应记录运行时错误: {out2:?}"
         );
         assert!(victim.exists(), "拒绝回收站删除时文件必须仍在");
+
+        // 键名大小写不敏感 + 任何非 no 取值都不得永久删除。
+        // 历史缺陷：`Recyclebin=yes` / `RECYCLEBIN=yes` 的 `=` 形式键名未小写化，
+        // 令牌被当成无法识别参数丢弃，文件被永久删除（与"绝不静默永久删除"相悖）。
+        for variant in [
+            "Recyclebin=yes",
+            "RECYCLEBIN=yes",
+            "recyclebin=YES",
+            "Recyclebin:yes",
+            "recyclebin=true",
+            "recyclebin=1",
+            "recyclebin=",
+            "recyclebin:",
+            "recyclebin",
+            "recylebin=yes",
+            "recycle_bin=yes",
+            "bogus",
+        ] {
+            let out_v = run(
+                &format!(
+                    "load {} {r2s}\nselect all\ndelete {variant} left\n",
+                    l.display()
+                ),
+                &[],
+            );
+            assert!(!out_v.errors.is_empty(), "{variant} 应被拒绝: {out_v:?}");
+            assert!(victim.exists(), "{variant} 不得永久删除文件");
+        }
+
+        // 省略 recyclebin 参数同样拒绝永久删除
+        let out_omit = run(
+            &format!("load {} {r2s}\nselect all\ndelete left\n", l.display()),
+            &[],
+        );
+        assert!(
+            !out_omit.errors.is_empty(),
+            "省略 recyclebin 必须拒绝永久删除: {out_omit:?}"
+        );
+        assert!(victim.exists(), "省略 recyclebin 不得永久删除文件");
+
+        // 显式 recyclebin=no 仍允许永久删除
+        let out3 = run(
+            &format!(
+                "load {} {r2s}\nselect all\ndelete recyclebin=no left\n",
+                l.display()
+            ),
+            &[],
+        );
+        assert!(out3.errors.is_empty(), "recyclebin=no 应放行: {out3:?}");
+        assert!(!victim.exists(), "recyclebin=no 应永久删除");
     }
 
     #[test]
@@ -5020,5 +5143,74 @@ mod tests {
             txt.contains("差异块数") || txt.contains("差异像素"),
             "{txt}"
         );
+    }
+
+    #[test]
+    fn snapshot_aicss_auto_pairs_source_base_and_live_folder_with_bcss_substring_not_treated_as_snapshot(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("proj.bcss-backup"); // 目录名含 .bcss 子串，绝不是快照
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("a.txt"), b"AAAA").unwrap();
+        let live_s = live.to_string_lossy().into_owned();
+        let snap_path = dir.path().join("s.aicss");
+        let snap_s = snap_path.to_string_lossy().into_owned();
+
+        let out = run(
+            &format!("snapshot save-crc path:{live_s} output:{snap_s}\n"),
+            &[],
+        );
+        assert_eq!(out.exit_code, EXIT_SAME, "{out:?}");
+        assert!(snap_path.exists());
+        assert!(is_snapshot_file(&snap_path));
+
+        // 修改源基文件夹内容，随后在新脚本会话里仅 load 快照单侧 → 自动与原源基文件夹配对
+        std::fs::write(live.join("a.txt"), b"BBBB").unwrap();
+        let stats_out = dir.path().join("auto-stats.txt");
+        let out2 = run(
+            &format!(
+                "criteria crc\nload {snap_s}\nfolder-report layout:stats output-to:{}\n",
+                stats_out.display()
+            ),
+            &[],
+        );
+        assert_eq!(out2.exit_code, EXIT_SAME, "{out2:?}");
+        let txt = std::fs::read_to_string(&stats_out).unwrap();
+        assert!(
+            txt.contains("contentDiff=1"),
+            "快照 CRC 应与变更后的源文件夹检出差异: {txt}"
+        );
+
+        // 显式 load 活目录（目录名含 .bcss 子串）→ 按普通目录比较，不误判为无内容快照
+        let live2 = dir.path().join("live2");
+        std::fs::create_dir_all(&live2).unwrap();
+        std::fs::write(live2.join("a.txt"), b"CCCC").unwrap();
+        let s2 = live2.to_string_lossy().into_owned();
+        let live_stats = dir.path().join("live-stats.txt");
+        let out3 = run(
+            &format!(
+                "criteria binary\nload {live_s} {s2}\nfolder-report layout:stats output-to:{}\n",
+                live_stats.display()
+            ),
+            &[],
+        );
+        assert_eq!(out3.exit_code, EXIT_SAME, "{out3:?}");
+        let t3 = std::fs::read_to_string(&live_stats).unwrap();
+        assert!(
+            t3.contains("contentDiff=1"),
+            "目录名含 .bcss 的活文件夹仍必须比较内容: {t3}"
+        );
+
+        // 显式 output 使用 .bcss 扩展名被拒绝，且不落盘伪装文件
+        let bad_out = dir.path().join("bad.bcss");
+        let out4 = run(
+            &format!("snapshot path:{live_s} output:{}\n", bad_out.display()),
+            &[],
+        );
+        assert!(
+            !out4.errors.is_empty(),
+            ".bcss 输出扩展名必须拒绝: {out4:?}"
+        );
+        assert!(!bad_out.exists());
     }
 }

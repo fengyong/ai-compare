@@ -41,6 +41,7 @@ export function PatchView({ tab }: Props) {
   const [applyError, setApplyError] = useState<string | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const loadedInitialRef = useRef(false);
+  const rootTouchedRef = useRef(false);
 
   const files = useMemo(() => parseUnifiedPatch(text), [text]);
   const currentFile = files.length > 0 ? files[Math.min(fileIdx, files.length - 1)] : null;
@@ -74,31 +75,47 @@ export function PatchView({ tab }: Props) {
     [rows],
   );
 
-  const loadFromPath = useCallback(async (p: string) => {
-    if (!p.trim()) return;
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const content = await readLocalTextFile(p.trim());
-      setText(content);
-      setPatchPath(p.trim());
-      setRootDir((prev) => prev || dirnameOf(p.trim()));
-      setFileIdx(0);
-      setApplyResult(null);
-    } catch (err) {
-      setLoadError(
-        `无法通过路径读取补丁（${err instanceof Error ? err.message : String(err)}）。可直接粘贴补丁文本或使用「选择文件」。`,
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadFromPath = useCallback(
+    async (p: string, autoRoot = true) => {
+      const clean = p.trim();
+      if (!clean) return;
+      setLoading(true);
+      setLoadError(null);
+      try {
+        const content = await readLocalTextFile(clean);
+        setText(content);
+        setPatchPath(clean);
+        setRootDir((prev) => {
+          if (!autoRoot || (prev.trim() && rootTouchedRef.current)) return prev;
+          return dirnameOf(clean);
+        });
+        setFileIdx(0);
+        setApplyResult(null);
+        const baseName = clean.split(/[\\/]/).pop() || clean;
+        useShell.setState((st) => ({
+          windows: st.windows.map((w) => ({
+            ...w,
+            tabs: w.tabs.map((t) =>
+              t.id === tab.id && t.kind === 'patch' ? { ...t, title: `文本补丁：${baseName}` } : t,
+            ),
+          })),
+        }));
+      } catch (err) {
+        setLoadError(
+          `无法通过路径读取补丁（${err instanceof Error ? err.message : String(err)}）。可直接粘贴补丁文本或使用「选择文件」。`,
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [tab.id],
+  );
 
   useEffect(() => {
     if (loadedInitialRef.current) return;
     loadedInitialRef.current = true;
-    if (tab.patch?.path) void loadFromPath(tab.patch.path);
-  }, [tab.patch?.path, loadFromPath]);
+    if (tab.patch?.path) void loadFromPath(tab.patch.path, !tab.patch?.rootHint);
+  }, [tab.patch?.path, tab.patch?.rootHint, loadFromPath]);
 
   const jumpDiff = (delta: number) => {
     if (diffRowIndices.length === 0) return;
@@ -216,7 +233,10 @@ export function PatchView({ tab }: Props) {
           aria-label="目标根目录"
           placeholder="补丁中的 a/ b/ 相对路径相对此目录解析"
           style={{ width: 260 }}
-          onChange={(e) => setRootDir(e.target.value)}
+          onChange={(e) => {
+            rootTouchedRef.current = true;
+            setRootDir(e.target.value);
+          }}
         />
         <span className="meta">fuzz</span>
         <input
@@ -372,13 +392,20 @@ export function PatchView({ tab }: Props) {
                     ? 'rgba(218,54,51,0.16)'
                     : r.kind === 'change'
                       ? 'rgba(210,153,34,0.18)'
-                      : r.kind === 'gap'
-                        ? 'rgba(128,128,128,0.12)'
-                        : undefined;
+                      : r.kind === 'contextMismatch'
+                        ? 'rgba(218,54,51,0.26)'
+                        : r.kind === 'gap'
+                          ? 'rgba(128,128,128,0.12)'
+                          : undefined;
               return (
                 <tr
                   key={i}
                   data-patch-row={i}
+                  title={
+                    r.kind === 'contextMismatch'
+                      ? '补丁上下文与磁盘原文件不一致（补丁可能无法干净应用）'
+                      : undefined
+                  }
                   style={{
                     background: bg,
                     outline:

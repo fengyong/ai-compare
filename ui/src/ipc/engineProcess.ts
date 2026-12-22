@@ -755,9 +755,7 @@ export async function closeSession(params: SessionCloseParams): Promise<SessionC
 }
 
 /** dir/align：手动对齐 / 解除对齐（FR-DIR-022）。引擎不支持（-32601）时返回 null */
-export async function alignDir(
-  params: DirAlignParams,
-): Promise<DirAlignResult | null> {
+export async function alignDir(params: DirAlignParams): Promise<DirAlignResult | null> {
   const c = await getEngineClient();
   try {
     return await c.request('dir/align', params, 60_000);
@@ -768,9 +766,7 @@ export async function alignDir(
 }
 
 /** text/patch/apply：应用（或 dryRun 校验）补丁到目标根目录；引擎不支持时返回 null */
-export async function applyPatch(
-  params: PatchApplyParams,
-): Promise<PatchApplyResult | null> {
+export async function applyPatch(params: PatchApplyParams): Promise<PatchApplyResult | null> {
   const c = await getEngineClient();
   try {
     return await c.request('text/patch/apply', params, 120_000);

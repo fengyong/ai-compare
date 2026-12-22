@@ -81,12 +81,33 @@ pub async fn rules_classify_file(
             QuickVerdict::BinaryDiff
         });
     }
-    let l_text = ai_vfs::decode_text(&lb, None)
-        .map_err(|e| e.to_string())?
-        .text;
-    let r_text = ai_vfs::decode_text(&rb, None)
-        .map_err(|e| e.to_string())?
-        .text;
+    // 解码失败（严格解码器遇到非法字节序列）按注释约定回退二进制比较，绝不把文件判成错误
+    let l_text = match ai_vfs::decode_text(&lb, None) {
+        Ok(d) => d.text,
+        Err(_) => {
+            let same = crate::compare::content_same(vfs, left, right, ContentHashMode::Binary)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(if same {
+                QuickVerdict::Same
+            } else {
+                QuickVerdict::BinaryDiff
+            });
+        }
+    };
+    let r_text = match ai_vfs::decode_text(&rb, None) {
+        Ok(d) => d.text,
+        Err(_) => {
+            let same = crate::compare::content_same(vfs, left, right, ContentHashMode::Binary)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(if same {
+                QuickVerdict::Same
+            } else {
+                QuickVerdict::BinaryDiff
+            });
+        }
+    };
 
     let ltab = LineTable::from_text(&l_text);
     let rtab = LineTable::from_text(&r_text);
@@ -524,5 +545,28 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(v, QuickVerdict::RulesDiff);
+    }
+
+    #[tokio::test]
+    async fn decode_failure_falls_back_to_binary_diff_not_error() {
+        // UTF-8 BOM 强制按 UTF-8 严格解码：后缀 0xFF 是必败的非法 UTF-8（且无 NUL 字节不触发二进制嗅探）
+        let bytes = vec![0xEF, 0xBB, 0xBF, 0xFF, 0x28, 0x41];
+        assert!(!bytes.contains(&0), "夹具不应含 NUL");
+        assert!(
+            ai_vfs::decode_text(&bytes, None).is_err(),
+            "夹具必须触发严格解码失败"
+        );
+        let d = tempfile::tempdir().unwrap();
+        let lp = VfsPath::parse(d.path().join("b1.bin").to_str().unwrap()).unwrap();
+        let rp = VfsPath::parse(d.path().join("b2.bin").to_str().unwrap()).unwrap();
+        vfs_local_write(d.path().join("b1.bin"), &bytes);
+        let mut other = bytes.clone();
+        other[0] = b'Z';
+        vfs_local_write(d.path().join("b2.bin"), &other);
+        let imp = ImportanceOptions::default();
+        let got = rules_classify_file(&LocalFs::new(), &lp, &rp, &imp)
+            .await
+            .expect("解码失败不得返回 Err 中断目录比较");
+        assert_eq!(got, QuickVerdict::BinaryDiff);
     }
 }

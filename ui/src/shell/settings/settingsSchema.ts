@@ -208,7 +208,7 @@ export const GENERAL_PAGE: SettingsPage = {
       label: '关闭最后一个会话标签时关闭窗口',
       type: 'boolean',
       default: false,
-      help: 'FR-WIN-001：关闭最后一个非主页标签后关闭窗口（默认回到主页标签）',
+      help: 'FR-WIN-001：多窗口时关闭最后非主页标签会关闭该窗口；最后一个窗口则切回已有主页标签（默认关）',
     },
     {
       key: 'confirmBeforeSave',

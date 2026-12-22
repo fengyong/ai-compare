@@ -348,7 +348,10 @@ export function parseStateDoc(text: string): StateDoc {
       paths,
       max: typeof mruRaw.max === 'number' && mruRaw.max > 0 ? mruRaw.max : 10,
     },
-    ui: { showSessionPanel: uiRaw.showSessionPanel !== false },
+    // 未知 ui 键必须原样保留：工作区快照（openWorkspace）等扩展键若在解析层被丢弃，
+    // 写进 state.json 的值下次启动必然读不回来（工作区恢复曾因此完全不生效）。
+    // 已知键 showSessionPanel 仍按默认值归一化（放在展开之后覆盖）。
+    ui: { ...uiRaw, showSessionPanel: uiRaw.showSessionPanel !== false },
   };
 }
 

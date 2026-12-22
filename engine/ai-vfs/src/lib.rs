@@ -28,8 +28,11 @@ pub use crc32::{crc32, crc32_update};
 pub use encoding::{decode as decode_text, encode as encode_text, Bom, DecodedText};
 pub use ftp::{split_ftp_uri, FtpConfig, FtpFs};
 pub use local::LocalFs;
-pub use route::{provider_for_session, RouteFs};
-pub use snapshot::{write_snapshot_file, SnapshotFs, SnapshotItem};
+pub use route::{canonical_dir_session_root, provider_for_session, RouteFs};
+pub use snapshot::{
+    is_snapshot_file, read_snapshot_header, write_aicss_file, write_snapshot_file, SnapshotFs,
+    SnapshotHeader, SnapshotItem,
+};
 pub use zip::{ZipEntry, ZipFs, ZipFsMut};
 
 /// VFS 错误（引擎上层映射为协议领域错误码）
@@ -260,7 +263,9 @@ impl VfsPath {
                         }
                     }
                     if is_abs || has_drive {
-                        return Err(VfsError::InvalidPath(format!("越界路径: {raw}")));
+                        return Err(VfsError::InvalidPath(
+                            "越界路径（路径段超出根目录，原始路径已省略防凭据泄漏）".into(),
+                        ));
                     }
                     parts.push("..");
                 }

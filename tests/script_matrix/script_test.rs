@@ -279,7 +279,7 @@ fn script_07_delete_and_filter() {
         "load {l} {r}\n\
          filter \"*.tmp\"\n\
          select all\n\
-         delete all\n",
+         delete recyclebin=no all\n",
         l = sb.ls(),
         r = sb.rs()
     );
@@ -422,7 +422,7 @@ fn script_11_sync_mirror() {
 }
 
 #[test]
-fn script_12_snapshot_bcss() {
+fn script_12_snapshot_aicss() {
     let boxd = fresh_dir("12");
     let sb = Sandbox::new();
     sb.write('l', "f1.txt", "1\n");
@@ -432,21 +432,26 @@ fn script_12_snapshot_bcss() {
     let src = format!(
         "load {l} {r}\n\
          expand all\n\
-         snapshot left output:snap.bcss\n",
+         snapshot left output:snap.aicss\n",
         l = sb.ls(),
         r = sb.rs()
     );
     let (code, _o, err) = run_script(&boxd, &src, &[], &[]);
     assert_eq!(code, 0, "{err}");
-    let snap = std::fs::read_to_string(boxd.join("snap.bcss")).unwrap();
-    assert!(snap.contains("\"magic\":\"ai-compare-snapshot\""), "{snap}");
-    assert!(snap.contains("\"path\":\"f1.txt\""));
-    assert!(snap.contains("\"path\":\"sub/f2.txt\""), "{snap}");
-    // path: 单目录变体
+    let snap_path = boxd.join("snap.aicss");
+    assert!(
+        ai_vfs::is_snapshot_file(&snap_path),
+        "应写出自有 .aicss 快照而非伪装 .bcss"
+    );
+    // 用脚本 load 把快照读回当目录比较（验证可挂载往返）
+    let load_back = format!("load {} {}\n", snap_path.display(), sb.rs());
+    let (lc, _lo, lerr) = run_script(&boxd, &load_back, &[], &[]);
+    assert_eq!(lc, 0, "写出的 .aicss 快照应可 load 读回: {lerr}");
+    // path: 单目录变体无扩展名自动补 .aicss
     let src2 = format!("snapshot path:{l} output:snap2\n", l = sb.ls());
     let (code2, _o2, err2) = run_script(&boxd, &src2, &[], &[]);
     assert_eq!(code2, 0, "{err2}");
-    assert!(boxd.join("snap2.bcss").exists(), "无扩展名补 .bcss");
+    assert!(boxd.join("snap2.aicss").exists(), "无扩展名补 .aicss");
     let _ = std::fs::remove_dir_all(&boxd);
 }
 

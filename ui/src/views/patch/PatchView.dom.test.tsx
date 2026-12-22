@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Tab } from '../../shell/store';
+import { useShell } from '../../shell/store';
 import { applyPatch, readLocalTextFile } from '../../ipc/engineProcess';
 import type * as EngineProcessModule from '../../ipc/engineProcess';
 import { PatchView } from './PatchView';
@@ -90,5 +91,42 @@ describe('PatchView', () => {
     fireEvent.click(screen.getByText('应用补丁'));
     expect(screen.getByText(/请填写补丁目标根目录/)).toBeTruthy();
     expect(applyPatch).not.toHaveBeenCalled();
+  });
+});
+
+describe('PatchView 根目录跟随与标签标题更新', () => {
+  it('未手动改 root 时载入新目录补丁自动更新 root，手动改过则保留用户输入', async () => {
+    vi.mocked(readLocalTextFile).mockResolvedValue(PATCH_TEXT);
+    const tab = makeTab();
+    tab.id = 't-patch-roots';
+    useShell.setState({
+      windows: [{ id: 'w-patch-test', title: tab.title, activeTabId: tab.id, tabs: [tab] }],
+      activeWindowId: 'w-patch-test',
+    });
+    render(<PatchView tab={tab} />);
+    const input = screen.getByPlaceholderText(
+      '输入 .patch/.diff 路径（桌面端）或下方选择文件',
+    ) as HTMLInputElement;
+    const rootInput = screen.getByLabelText('目标根目录') as HTMLInputElement;
+
+    fireEvent.change(input, { target: { value: '/p1/fix1.patch' } });
+    fireEvent.click(screen.getByText('载入'));
+    await waitFor(() => expect(rootInput.value).toBe('/p1'));
+    expect(
+      useShell
+        .getState()
+        .windows.flatMap((w) => w.tabs)
+        .find((t) => t.id === 't-patch-roots')?.title,
+    ).toBe('文本补丁：fix1.patch');
+
+    fireEvent.change(input, { target: { value: '/p2/fix2.patch' } });
+    fireEvent.click(screen.getByText('载入'));
+    await waitFor(() => expect(rootInput.value).toBe('/p2'));
+
+    fireEvent.change(rootInput, { target: { value: '/custom-root' } });
+    fireEvent.change(input, { target: { value: '/p3/fix3.patch' } });
+    fireEvent.click(screen.getByText('载入'));
+    await waitFor(() => expect(input.value).toBe('/p3/fix3.patch'));
+    expect(rootInput.value).toBe('/custom-root');
   });
 });

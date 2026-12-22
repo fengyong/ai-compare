@@ -37,6 +37,7 @@ import { commandEnabled, runCommandSafely } from './menuModel';
 import { isMacTauriRuntime } from '../lib/env';
 import {
   parseWorkspaceEntries,
+  removeHomeTabsByIds,
   restoreWorkspaceEntries,
   shouldRestoreWorkspaceOnStart,
   workspaceEntriesOf,
@@ -91,9 +92,18 @@ export function AppShell() {
         shouldRestoreWorkspaceOnStart(sessionService.getGlobalSettings())
       ) {
         workspaceRestoredRef.current = true;
+        const initialHomeIds = new Set(
+          useShell
+            .getState()
+            .windows.flatMap((w) => w.tabs.filter((t) => t.kind === 'home').map((t) => t.id)),
+        );
         void restoreWorkspaceEntries(parseWorkspaceEntries(sessionService.getUiState())).then(
           (count) => {
-            if (count > 0) setNotice(`已恢复上次工作区（${count} 个会话标签）`);
+            if (count > 0) {
+              // showHomeOnStart=false：恢复出真实工作区后移除启动默认主页标签
+              removeHomeTabsByIds(initialHomeIds);
+              setNotice(`已恢复上次工作区（${count} 个会话标签）`);
+            }
           },
         );
       }

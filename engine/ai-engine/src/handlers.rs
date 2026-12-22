@@ -55,6 +55,14 @@ impl HandlerCtx {
     }
 }
 
+/// 解析**目录会话**根路径：裸 `.zip` / `.aicss` / `.bcss` 归档文件根规范化为显式容器 URI
+/// （`zip://<archive>!` / `aicss://<archive>!`），内部子路径全部带显式 scheme；
+/// 无全局注册表、零跨会话串扰。普通目录路径原样返回。
+fn session_root(_ctx: &HandlerCtx, s: &str) -> Result<VfsPath, RpcErrorObject> {
+    let p = VfsPath::parse(s).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
+    Ok(ai_vfs::canonical_dir_session_root(&p))
+}
+
 /// handler 的产出：应答值 + 附加通知（按序入队）
 #[derive(Debug)]
 pub enum Handled {
@@ -284,8 +292,8 @@ async fn dir_open(
     if params.session_id.is_empty() {
         return Err(bad_params("sessionId 不能为空"));
     }
-    let left = VfsPath::parse(&params.left).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
-    let right = VfsPath::parse(&params.right).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
+    let left = session_root(ctx, &params.left)?;
+    let right = session_root(ctx, &params.right)?;
 
     {
         let sessions = ctx.sessions.lock().await;
@@ -1516,6 +1524,7 @@ async fn text_sections(
             if let Some(o) = &params.options {
                 let mut base = mapping::text_options_from_dto(o);
                 base.rules = saved_rules;
+                base.inline = data.config.base.inline.clone();
                 config.base = base;
             }
             if let Some(m) = &params.manual {
@@ -2884,9 +2893,9 @@ async fn dir_merge_scan(
     cancel: &ai_dir::CancelFlag,
 ) -> Result<Handled, RpcErrorObject> {
     let params: ai_protocol::DirMergeScanParams = parse_params(params)?;
-    let base = VfsPath::parse(&params.base).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
-    let left = VfsPath::parse(&params.left).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
-    let right = VfsPath::parse(&params.right).map_err(|e| mapping::vfs_error_to_rpc(&e))?;
+    let base = session_root(ctx, &params.base)?;
+    let left = session_root(ctx, &params.left)?;
+    let right = session_root(ctx, &params.right)?;
 
     let scan = ai_dir::merge3way::scan_merge(ctx.vfs.as_ref(), &base, &left, &right, cancel)
         .await
@@ -3258,6 +3267,60 @@ async fn rules_effective_response(
 
 /// report/generate：dir/text/merge/table/hex 会话均可出报告。
 /// 应答 content 为本块内容（offset/limit 分块流；缺省全量）。
+/// 目录报告扩展列元数据补全（attributes/owner/group）：
+/// 会话比较判据未开 compareAttributes/unixMeta 时 DirRow 的扩展字段为 None，
+/// 报告显式勾选这些列时按真实 VFS stat 补齐，避免“勾选了却输出空单元格”。
+/// owner/group 显示数值 UID/GID（报告头与 UI 标签已注明）。
+#[allow(clippy::too_many_arguments)]
+async fn enrich_dir_rows_meta(
+    vfs: &dyn ai_vfs::VfsProvider,
+    rows: &mut [ai_protocol::DirRow],
+    left_root: Option<&ai_vfs::VfsPath>,
+    right_root: Option<&ai_vfs::VfsPath>,
+    need_attr: bool,
+    need_owner: bool,
+    need_group: bool,
+) {
+    for row in rows.iter_mut() {
+        for side_left in [true, false] {
+            let root = if side_left { left_root } else { right_root };
+            let Some(root) = root else { continue };
+            let side_info = if side_left {
+                row.left.as_mut()
+            } else {
+                row.right.as_mut()
+            };
+            let Some(si) = side_info else { continue };
+            let want_attr = need_attr && si.attribute.is_none();
+            let want_uid = need_owner && si.uid.is_none();
+            let want_gid = need_group && si.gid.is_none();
+            if !want_attr && !want_uid && !want_gid {
+                continue;
+            }
+            let rel = if side_left {
+                row.left_path.clone().unwrap_or_else(|| row.id.clone())
+            } else {
+                row.right_path.clone().unwrap_or_else(|| row.id.clone())
+            };
+            if rel.is_empty() {
+                continue;
+            }
+            let vp = root.join(&rel);
+            if let Ok(st) = vfs.stat(&vp).await {
+                if want_attr {
+                    si.attribute = Some(ai_vfs::dos_attr::to_letters(st.dos_attrs));
+                }
+                if want_uid {
+                    si.uid = st.uid;
+                }
+                if want_gid {
+                    si.gid = st.gid;
+                }
+            }
+        }
+    }
+}
+
 async fn report_generate(
     params: Option<serde_json::Value>,
     ctx: &HandlerCtx,
@@ -3267,6 +3330,7 @@ async fn report_generate(
         return Err(bad_params("sessionId 不能为空"));
     }
 
+    let opts = mapping::report_options_from_dto(&params);
     // 会话快照构建（持锁只做取数，渲染在锁外）
     let snap = {
         let sessions = ctx.sessions.lock().await;
@@ -3289,25 +3353,42 @@ async fn report_generate(
                     .as_ref()
                     .map(|(l, r)| (l.as_str().to_string(), r.as_str().to_string()))
                     .unwrap_or_default();
-                let (rows, stats) = if let Some(model) = &data.model {
-                    let rows = model
-                        .rows_snapshot()
-                        .await
-                        .iter()
-                        .map(mapping::dir_row_to_report_row)
-                        .collect();
-                    let stats = mapping::dir_stats_to_report_stats(&model.stats_snapshot());
-                    (rows, stats)
+                let need_extra =
+                    opts.columns.attributes || opts.columns.owner || opts.columns.group;
+                let (left_vp, right_vp) = data
+                    .roots
+                    .as_ref()
+                    .map(|(l, r)| (Some(l.clone()), Some(r.clone())))
+                    .unwrap_or((None, None));
+                let (mut raw_rows, stats) = if let Some(model) = &data.model {
+                    (
+                        model.rows_snapshot().await,
+                        mapping::dir_stats_to_report_stats(&model.stats_snapshot()),
+                    )
                 } else if let Some(scan) = &data.scan {
-                    let rows = ai_dir::rows_from_arena(&scan.arena)
-                        .iter()
-                        .map(mapping::dir_row_to_report_row)
-                        .collect();
-                    let stats = mapping::dir_stats_to_report_stats(&scan.stats);
-                    (rows, stats)
+                    (
+                        ai_dir::rows_from_arena(&scan.arena),
+                        mapping::dir_stats_to_report_stats(&scan.stats),
+                    )
                 } else {
                     (Vec::new(), ai_core::DirReportStats::default())
                 };
+                if need_extra {
+                    enrich_dir_rows_meta(
+                        ctx.vfs.as_ref(),
+                        &mut raw_rows,
+                        left_vp.as_ref(),
+                        right_vp.as_ref(),
+                        opts.columns.attributes,
+                        opts.columns.owner,
+                        opts.columns.group,
+                    )
+                    .await;
+                }
+                let rows = raw_rows
+                    .iter()
+                    .map(mapping::dir_row_to_report_row)
+                    .collect();
                 ai_core::ReportSnapshot::Dir(ai_core::DirSnapshot {
                     left_label,
                     right_label,
@@ -3365,7 +3446,6 @@ async fn report_generate(
         }
     };
 
-    let opts = mapping::report_options_from_dto(&params);
     let rendered = ai_core::report::render_report(&snap, &opts)
         .map_err(|e| ai_protocol::error_object(codes::INVALID_PARAMS, e.to_string()))?;
 
@@ -5144,6 +5224,48 @@ mod p3_tests {
             "隔离行不与对侧配对成 Change: {kinds:?}"
         );
     }
+
+    #[tokio::test]
+    async fn text_sections_manual_only_preserves_session_ignore_case_option() {
+        let c = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let l = dir.path().join("l.txt");
+        let r = dir.path().join("r.txt");
+        std::fs::write(&l, "Apple\nbanana\n").unwrap();
+        std::fs::write(&r, "apple\nbanana\n").unwrap();
+        let (tx, _rx) = chan();
+        dispatch(
+            "text/open",
+            Some(json!({
+                "sessionId": "mc-opt", "left": l.to_string_lossy(), "right": r.to_string_lossy(),
+                "options": {"algo": "standard", "whitespace": "significant", "ignoreCase": true, "ignoreEolStyle": true}
+            })),
+            &c, &ai_dir::CancelFlag::new(), tx,
+        ).await.expect("open ignoreCase session");
+        let sec_call = async |params: serde_json::Value| -> serde_json::Value {
+            let (tx, _rx) = chan();
+            let r = dispatch(
+                "text/sections",
+                Some(params),
+                &c,
+                &ai_dir::CancelFlag::new(),
+                tx,
+            )
+            .await;
+            match r.unwrap() {
+                Handled::Value(v) => v,
+                Handled::WithNotifications { response, .. } => response,
+                _ => panic!("形态"),
+            }
+        };
+        // 仅传 manual（不传 options）：会话原有 ignoreCase=true 必须保持，Apple/apple 仍为 equal
+        let res = sec_call(json!({"sessionId": "mc-opt", "offset": 0, "count": 50, "manual": {"skewTolerance": 0}})).await;
+        let secs = res["sections"].as_array().unwrap();
+        assert!(
+            secs.iter().any(|s| s["kind"] == json!("equal")),
+            "manual-only 不得重置会话 ignoreCase: {res}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5961,6 +6083,7 @@ mod p9_tests {
                     size: 1,
                     mtime_ms: 1000,
                     crc32: Some(1),
+                    dos_attrs: 0,
                 },
                 ai_vfs::SnapshotItem {
                     path: "sub/b.txt".into(),
@@ -5968,6 +6091,7 @@ mod p9_tests {
                     size: 1,
                     mtime_ms: 1000,
                     crc32: Some(2),
+                    dos_attrs: 0,
                 },
             ],
         )
@@ -6566,6 +6690,122 @@ mod p9_tests {
             }
         }
         assert!(saw_b && saw_sub, "重扫 delta 应含新文件与新目录");
+    }
+
+    #[tokio::test]
+    async fn cross_session_archive_root_and_folder_child_zip_do_not_interfere() {
+        let c = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("F1");
+        let f2 = dir.path().join("F2");
+        std::fs::create_dir_all(&f1).unwrap();
+        std::fs::create_dir_all(&f2).unwrap();
+        // F1/data.zip 本身是要被当普通文件比较的 zip；另一个归档 rootA.zip 以目录容器方式打开
+        let data_zip_bytes = ai_vfs::zip::build_test_zip(&[("inside.txt", b"zip content A")]);
+        let data_zip_bytes_b = ai_vfs::zip::build_test_zip(&[("inside.txt", b"zip content B")]);
+        std::fs::write(f1.join("data.zip"), &data_zip_bytes).unwrap();
+        std::fs::write(f2.join("data.zip"), &data_zip_bytes_b).unwrap();
+        let root_a = f1.join("data.zip");
+        // 会话 A 直接把 F1/data.zip 作为裸归档目录根打开（与 B 的子文件完全同路径！）
+        let r_a = dir_open(
+            Some(json!({
+                "sessionId": "crossA", "left": root_a.to_string_lossy(), "right": root_a.to_string_lossy(),
+                "criteria": {"contentCompare": "never"}
+            })),
+            &c, &ai_dir::CancelFlag::new(), chan().0,
+        ).await;
+        assert!(r_a.is_ok(), "会话 A 裸 zip 目录打开成功: {r_a:?}");
+
+        // 会话 B 同时比较父目录 F1 与 F2：其中的 data.zip 必须仍是本地普通文件行，而不是容器目录
+        let r_b = dir_open(
+            Some(json!({
+                "sessionId": "crossB", "left": f1.to_string_lossy(), "right": f2.to_string_lossy(),
+                "criteria": {"contentCompare": "always", "contentMethod": "binary"}
+            })),
+            &c,
+            &ai_dir::CancelFlag::new(),
+            chan().0,
+        )
+        .await;
+        assert!(r_b.is_ok(), "会话 B 目录打开成功: {r_b:?}");
+
+        // 用 list 布局报告看会话 B 的行（CSV/list 渲染器消费 DirReportRow）
+        let rep = report_generate(
+            Some(json!({
+                "sessionId": "crossB", "layout": "csv",
+                "columns": {"size": true, "timestamp": false, "attributes": false, "crc": false, "vcs": false, "revision": false, "version": false, "owner": false, "group": false}
+            })),
+            &c,
+        ).await;
+        let content = match rep.expect("报告生成成功") {
+            Handled::Value(v) => v["content"].as_str().unwrap_or("").to_string(),
+            Handled::WithNotifications { response, .. } => {
+                response["content"].as_str().unwrap_or("").to_string()
+            }
+            _ => panic!("意外 Handled 形态"),
+        };
+        assert!(
+            content.contains("data.zip"),
+            "会话 B 报告应含 data.zip 行: {content}"
+        );
+        assert!(
+            !content.contains("inside.txt") && !content.contains("data.zip/"),
+            "会话 B 不得把同路径的 data.zip 展开成归档内部条目: {content}"
+        );
+        assert!(
+            content.contains("contentDiff"),
+            "两侧不同 zip 文件应判内容差异: {content}"
+        );
+        let _ = session_close(Some(json!({"sessionId": "crossA"})), &c).await;
+        let _ = session_close(Some(json!({"sessionId": "crossB"})), &c).await;
+    }
+
+    #[tokio::test]
+    async fn dir_report_columns_populate_uid_gid_even_when_compare_criteria_off() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let c = ctx();
+            let dir = tempfile::tempdir().unwrap();
+            let l = dir.path().join("L");
+            let r = dir.path().join("R");
+            std::fs::create_dir_all(&l).unwrap();
+            std::fs::create_dir_all(&r).unwrap();
+            std::fs::write(l.join("a.txt"), b"same").unwrap();
+            std::fs::write(r.join("a.txt"), b"same").unwrap();
+            let exp_uid = std::fs::metadata(l.join("a.txt"))
+                .unwrap()
+                .uid()
+                .to_string();
+            let _ = dir_open(
+                Some(json!({
+                    "sessionId": "dcol", "left": l.to_string_lossy(), "right": r.to_string_lossy(),
+                    "criteria": {"compareAttributes": false, "unixMeta": false}
+                })),
+                &c,
+                &ai_dir::CancelFlag::new(),
+                chan().0,
+            )
+            .await;
+            let rep = report_generate(
+                Some(json!({
+                    "sessionId": "dcol", "layout": "csv",
+                    "columns": {"size": false, "timestamp": false, "attributes": true, "crc": false, "vcs": false, "revision": false, "version": false, "owner": true, "group": true}
+                })),
+                &c,
+            ).await.expect("report ok");
+            let content = match rep {
+                Handled::Value(v) => v["content"].as_str().unwrap_or("").to_string(),
+                Handled::WithNotifications { response, .. } => {
+                    response["content"].as_str().unwrap_or("").to_string()
+                }
+                _ => String::new(),
+            };
+            assert!(
+                content.contains(&exp_uid),
+                "未开 unixMeta 判据时报告 owner 列仍应补出真实 UID {exp_uid}: {content}"
+            );
+        }
     }
 }
 

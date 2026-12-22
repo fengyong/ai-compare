@@ -23,7 +23,7 @@ export interface PatchFile {
   hunks: PatchHunk[];
 }
 
-export type PatchRowKind = 'equal' | 'change' | 'insert' | 'delete' | 'gap';
+export type PatchRowKind = 'equal' | 'change' | 'insert' | 'delete' | 'gap' | 'contextMismatch';
 
 export interface PatchRow {
   kind: PatchRowKind;
@@ -34,14 +34,53 @@ export interface PatchRow {
   gapLabel?: string;
 }
 
+function unquotePath(p: string): string {
+  const t = p.trim();
+  if (t.startsWith('"') && t.endsWith('"') && t.length >= 2) {
+    return t.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  }
+  return t;
+}
+
+function stripGitPrefix(p: string): string {
+  if (p === '/dev/null') return p;
+  return p.replace(/^(?:a|b)\//, '');
+}
+
+/** 解析 ---/+++ 行路径：剥离 TAB/空格时间戳、去引号（含转义）后去 git a/ b/ 前缀（与引擎 patch.rs 口径一致） */
 function stripPrefixPath(p: string): string {
-  const trimmed = p
-    .trim()
-    .split('\t')[0]
-    .replace(/\s+\d{4}-.*$/, '')
-    .trim();
-  if (trimmed === '/dev/null') return trimmed;
-  return trimmed.replace(/^(?:a|b)\//, '');
+  const first = p.split('\t')[0].trim();
+  const noDate = first.replace(/^("(?:\\.|[^"])*"|\S+)\s+\d{4}-\d{2}-\d{2}.*$/, '$1');
+  return stripGitPrefix(unquotePath(noDate));
+}
+
+/** 解析 diff --git <old> <new>：支持双引号包裹及含空格的 git 路径 */
+function parseGitHeader(line: string): { oldPath: string; newPath: string } | null {
+  const rest = line.slice('diff --git'.length);
+  const readTok = (pos: number): { tok: string; next: number } | null => {
+    let i = pos;
+    while (i < rest.length && /\s/.test(rest[i])) i++;
+    if (i >= rest.length) return null;
+    if (rest[i] === '"') {
+      let j = i + 1;
+      while (j < rest.length && rest[j] !== '"') {
+        if (rest[j] === '\\') j++;
+        j++;
+      }
+      return { tok: rest.slice(i, Math.min(j + 1, rest.length)), next: j + 1 };
+    }
+    let j = i;
+    while (j < rest.length && !/\s/.test(rest[j])) j++;
+    return { tok: rest.slice(i, j), next: j };
+  };
+  const a = readTok(0);
+  if (!a) return null;
+  const b = readTok(a.next);
+  if (!b) return null;
+  return {
+    oldPath: stripGitPrefix(unquotePath(a.tok)),
+    newPath: stripGitPrefix(unquotePath(b.tok)),
+  };
 }
 
 export function parseUnifiedPatch(text: string): PatchFile[] {
@@ -60,10 +99,10 @@ export function parseUnifiedPatch(text: string): PatchFile[] {
 
   for (const line of rawLines) {
     if (line.startsWith('diff --git ')) {
-      const m = /^diff --git\s+(\S+)\s+(\S+)/.exec(line);
+      const g = parseGitHeader(line);
       cur = {
-        oldPath: m ? stripPrefixPath(m[1]) : '',
-        newPath: m ? stripPrefixPath(m[2]) : '',
+        oldPath: g?.oldPath ?? '',
+        newPath: g?.newPath ?? '',
         label: '',
         hunks: [],
       };
@@ -124,13 +163,21 @@ function pushDelInsRun(
   adds: string[],
   lNo: { v: number },
   rNo: { v: number },
+  delMismatch?: readonly boolean[],
 ): void {
   const n = Math.max(dels.length, adds.length);
   for (let i = 0; i < n; i++) {
     const d = dels[i];
     const a = adds[i];
+    const mm = d !== undefined && delMismatch?.[i] === true;
     out.push({
-      kind: d !== undefined && a !== undefined ? 'change' : d !== undefined ? 'delete' : 'insert',
+      kind: mm
+        ? 'contextMismatch'
+        : d !== undefined && a !== undefined
+          ? 'change'
+          : d !== undefined
+            ? 'delete'
+            : 'insert',
       leftText: d,
       rightText: a,
       leftLine: d !== undefined ? lNo.v++ : undefined,
@@ -202,6 +249,13 @@ export function buildPatchRows(
         rightLine: rNo++,
       });
     }
+    if (lNo < h.oldStart) {
+      out.push({
+        kind: 'gap',
+        gapLabel: `⋮  hunk 起点 -${h.oldStart} 超出原文件末尾，定位可能漂移 ⋮`,
+      });
+      lNo = h.oldStart;
+    }
     let i = 0;
     while (i < h.lines.length) {
       const line = h.lines[i];
@@ -211,14 +265,28 @@ export function buildPatchRows(
       }
       if (line.startsWith(' ')) {
         const body = line.slice(1);
-        const real = lNo <= originalLines.length ? originalLines[lNo - 1] : body;
-        out.push({
-          kind: 'equal',
-          leftText: real,
-          rightText: real,
-          leftLine: lNo++,
-          rightLine: rNo++,
-        });
+        const hasDisk = lNo <= originalLines.length;
+        const real = hasDisk ? originalLines[lNo - 1] : undefined;
+        if (hasDisk && real === body) {
+          out.push({
+            kind: 'equal',
+            leftText: real,
+            rightText: real,
+            leftLine: lNo++,
+            rightLine: rNo++,
+          });
+        } else {
+          // 上下文与磁盘原文件不一致：如实标 contextMismatch，不伪装成补丁可干净应用
+          out.push({
+            kind: 'contextMismatch',
+            leftText: real,
+            rightText: body,
+            ...(hasDisk ? { leftLine: lNo } : {}),
+            rightLine: rNo,
+          });
+          lNo++;
+          rNo++;
+        }
         i++;
       } else {
         const dels: string[] = [];
@@ -229,15 +297,28 @@ export function buildPatchRows(
           else adds.push(l.slice(1));
           i++;
         }
-        pushDelInsRun(out, dels, adds, { v: lNo }, { v: rNo });
-        lNo += dels.length;
-        rNo += adds.length;
+        const delStart = lNo;
+        const mismatches = dels.map((d, k) => {
+          const idx = delStart - 1 + k;
+          return idx >= originalLines.length || originalLines[idx] !== d;
+        });
+        const lObj = { v: lNo };
+        const rObj = { v: rNo };
+        pushDelInsRun(out, dels, adds, lObj, rObj, mismatches);
+        lNo = lObj.v;
+        rNo = rObj.v;
       }
     }
   }
   while (lNo <= originalLines.length) {
     const text = originalLines[lNo - 1];
-    out.push({ kind: 'equal', leftText: text, rightText: text, leftLine: lNo++, rightLine: rNo++ });
+    out.push({
+      kind: 'equal',
+      leftText: text,
+      rightText: text,
+      leftLine: lNo++,
+      rightLine: rNo++,
+    });
   }
   return out;
 }

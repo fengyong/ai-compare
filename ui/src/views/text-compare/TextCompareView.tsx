@@ -53,6 +53,7 @@ import type {
   Importance,
   LineAlignAlgo,
   Section,
+  TextDiffOptions,
   TextEditOp,
   WhitespaceMode,
 } from '../../protocol/types';
@@ -62,7 +63,11 @@ import {
   addManualIgnoreSection,
   addManualIsolate,
   clearManualSpec,
+  defaultTextDiffOptions,
+  diffSectionAtAlignedRow,
   fetchAllSectionsAfterRediff,
+  rawLineAtAlignedRow,
+  selectedRealText,
 } from './textAlignManual';
 import {
   allCollapsibleKeys,
@@ -485,30 +490,38 @@ export function TextCompareView({ tab }: { tab: Tab }) {
   const alignBusyRef = useRef(false);
 
   const applyAlignConfig = useCallback(
-    async (nextManual: TextManualAlignSpec, nextAlgo: LineAlignAlgo) => {
+    async (nextManual: TextManualAlignSpec, explicitOptions?: TextDiffOptions) => {
       if (alignBusyRef.current) return;
       const model = modelRef.current;
       if (!model) return;
       alignBusyRef.current = true;
       setAlignBusy(true);
       try {
-        const res = await fetchAllSectionsAfterRediff(
-          model.sessionId,
-          nextManual,
-          nextAlgo,
-          undefined,
-          { whitespace: alignWs, ignoreCase: alignIgnoreCase },
-        );
-        if (!res.summary) {
+        // 与在途/排队的 text/edit 共用同一串行锁：先排空已有编辑再在最新引擎行表上重 diff，
+        // 防旧行表 sections 套到新 leftLines，或随后到达的 edit 应答覆盖刚算的 sections。
+        const status = await queueEditSyncOp(model.editSync, async () => {
+          const res = await fetchAllSectionsAfterRediff(
+            model.sessionId,
+            nextManual,
+            explicitOptions,
+          );
+          if (!res.summary) return 'unsupported' as const;
+          if (!mountedRef.current || liveSessionRef.current !== model.sessionId) {
+            return 'stale' as const;
+          }
+          model.sections = res.sections;
+          model.summary = res.summary;
+          currentSectionIdRef.current = null;
+          setManualSpec(nextManual);
+          if (explicitOptions) setAlignAlgo(explicitOptions.algo);
+          putTextSession(model);
+          return 'ok' as const;
+        });
+        if (status === 'unsupported') {
           setNotice('当前会话不支持在线重对齐');
           return;
         }
-        model.sections = res.sections;
-        model.summary = res.summary;
-        currentSectionIdRef.current = null;
-        setManualSpec(nextManual);
-        setAlignAlgo(nextAlgo);
-        putTextSession(model);
+        if (status === 'stale') return;
         await rebuildAndRender(model);
       } catch (err) {
         setNotice(`对齐失败：${err instanceof Error ? err.message : String(err)}`);
@@ -517,7 +530,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         setAlignBusy(false);
       }
     },
-    [alignIgnoreCase, alignWs, rebuildAndRender, setNotice],
+    [rebuildAndRender, setNotice],
   );
 
   const currentDiffSection = useCallback((): {
@@ -527,8 +540,9 @@ export function TextCompareView({ tab }: { tab: Tab }) {
     const model = modelRef.current;
     if (!model) return null;
     const side = activeSideRef.current === 'right' ? 'right' : 'left';
-    const line = (side === 'right' ? paneR.current : paneL.current)?.cursorPos().line ?? 0;
-    return { model, sec: findDiffSectionAtLine(model.sections, side, line) };
+    const alignedRow = (side === 'right' ? paneR.current : paneL.current)?.cursorPos().line ?? 0;
+    const rows = derivedRef.current?.rows ?? [];
+    return { model, sec: diffSectionAtAlignedRow(model.sections, rows, alignedRow) };
   }, []);
 
   /**
@@ -1375,16 +1389,23 @@ export function TextCompareView({ tab }: { tab: Tab }) {
         if (!m) return null;
         const side = activeSideRef.current === 'right' ? 'right' : 'left';
         const h = side === 'left' ? paneL.current : paneR.current;
+        const drows = derivedRef.current?.rows ?? [];
+        const lines = side === 'left' ? m.leftLines : m.rightLines;
         const view = h?.getView();
         if (view) {
           const sel = view.state.selection.main;
-          if (!sel.empty) return view.state.doc.sliceString(sel.from, sel.to);
+          if (!sel.empty) {
+            const fromR = view.state.doc.lineAt(sel.from).number - 1;
+            const toR = view.state.doc.lineAt(sel.to).number - 1;
+            const single = fromR === toR ? view.state.doc.sliceString(sel.from, sel.to) : undefined;
+            const text = selectedRealText(drows, lines, side, fromR, toR, single);
+            if (text !== '') return text;
+          }
         }
-        const line = h?.cursorPos().line ?? 0;
-        const sec = findDiffSectionAtLine(m.sections, side, line);
+        const alignedRow = h?.cursorPos().line ?? 0;
+        const sec = diffSectionAtAlignedRow(m.sections, drows, alignedRow);
         const r = sec?.[side];
         if (r && r.end > r.start) {
-          const lines = side === 'left' ? m.leftLines : m.rightLines;
           return lines.slice(r.start, r.end).join('\n');
         }
         return null;
@@ -1751,7 +1772,13 @@ export function TextCompareView({ tab }: { tab: Tab }) {
             aria-label="对齐算法"
             value={alignAlgo}
             disabled={alignBusy}
-            onChange={(e) => void applyAlignConfig(manualSpec, e.target.value as LineAlignAlgo)}
+            onChange={(e) => {
+              const algo = e.target.value as LineAlignAlgo;
+              void applyAlignConfig(
+                manualSpec,
+                defaultTextDiffOptions(algo, { whitespace: alignWs, ignoreCase: alignIgnoreCase }),
+              );
+            }}
           >
             <option value="standard">标准</option>
             <option value="myers">Myers</option>
@@ -1764,16 +1791,16 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           className="nav"
           disabled={alignBusy}
           title="把左右窗格当前光标所在行强制并排"
-          onClick={() =>
-            void applyAlignConfig(
-              addManualAnchor(
-                manualSpec,
-                paneL.current?.cursorPos().line ?? 0,
-                paneR.current?.cursorPos().line ?? 0,
-              ),
-              alignAlgo,
-            )
-          }
+          onClick={() => {
+            const drows = derivedRef.current?.rows ?? [];
+            const l = rawLineAtAlignedRow(drows, 'left', paneL.current?.cursorPos().line ?? 0);
+            const r = rawLineAtAlignedRow(drows, 'right', paneR.current?.cursorPos().line ?? 0);
+            if (l === null || r === null) {
+              setNotice('光标位于单侧缺失的对齐占位空行上，请移到两侧真实文本行后再对齐');
+              return;
+            }
+            void applyAlignConfig(addManualAnchor(manualSpec, l, r));
+          }}
         >
           与之对齐
         </button>
@@ -1781,16 +1808,16 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           className="nav"
           disabled={alignBusy}
           title="隔离当前光标行：不与对侧匹配，各自成独立增删块"
-          onClick={() =>
-            void applyAlignConfig(
-              addManualIsolate(
-                manualSpec,
-                paneL.current?.cursorPos().line ?? 0,
-                paneR.current?.cursorPos().line ?? 0,
-              ),
-              alignAlgo,
-            )
-          }
+          onClick={() => {
+            const drows = derivedRef.current?.rows ?? [];
+            const l = rawLineAtAlignedRow(drows, 'left', paneL.current?.cursorPos().line ?? 0);
+            const r = rawLineAtAlignedRow(drows, 'right', paneR.current?.cursorPos().line ?? 0);
+            if (l === null && r === null) {
+              setNotice('当前位置两侧均无真实文本可隔离');
+              return;
+            }
+            void applyAlignConfig(addManualIsolate(manualSpec, l ?? -1, r ?? -1));
+          }}
         >
           隔离
         </button>
@@ -1804,7 +1831,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
               setNotice('当前行不在可忽略的差异部分中');
               return;
             }
-            void applyAlignConfig(addManualIgnoreSection(manualSpec, found.sec), alignAlgo);
+            void applyAlignConfig(addManualIgnoreSection(manualSpec, found.sec));
           }}
         >
           忽略本段
@@ -1813,7 +1840,7 @@ export function TextCompareView({ tab }: { tab: Tab }) {
           className="nav"
           disabled={alignBusy}
           title="清除全部手动锚点、隔离与忽略配置"
-          onClick={() => void applyAlignConfig(clearManualSpec(), alignAlgo)}
+          onClick={() => void applyAlignConfig(clearManualSpec())}
         >
           清除手动
         </button>
@@ -1909,10 +1936,10 @@ export function TextCompareView({ tab }: { tab: Tab }) {
               checked={manualSpec.neverAlignImportant ?? false}
               disabled={alignBusy}
               onChange={(e) =>
-                void applyAlignConfig(
-                  { ...manualSpec, neverAlignImportant: e.target.checked },
-                  alignAlgo,
-                )
+                void applyAlignConfig({
+                  ...manualSpec,
+                  neverAlignImportant: e.target.checked,
+                })
               }
             />
             从不对齐重要差异
@@ -1923,10 +1950,10 @@ export function TextCompareView({ tab }: { tab: Tab }) {
               checked={manualSpec.proximityMatch ?? false}
               disabled={alignBusy}
               onChange={(e) =>
-                void applyAlignConfig(
-                  { ...manualSpec, proximityMatch: e.target.checked },
-                  alignAlgo,
-                )
+                void applyAlignConfig({
+                  ...manualSpec,
+                  proximityMatch: e.target.checked,
+                })
               }
             />
             接近度匹配
@@ -1942,14 +1969,22 @@ export function TextCompareView({ tab }: { tab: Tab }) {
               disabled={alignBusy}
               onChange={(e) => {
                 const v = Math.max(0, Number(e.target.value) || 0);
-                void applyAlignConfig({ ...manualSpec, skewTolerance: v }, alignAlgo);
+                void applyAlignConfig({ ...manualSpec, skewTolerance: v });
               }}
             />
           </span>
           <button
             className="nav"
             disabled={alignBusy}
-            onClick={() => void applyAlignConfig(manualSpec, alignAlgo)}
+            onClick={() =>
+              void applyAlignConfig(
+                manualSpec,
+                defaultTextDiffOptions(alignAlgo, {
+                  whitespace: alignWs,
+                  ignoreCase: alignIgnoreCase,
+                }),
+              )
+            }
           >
             应用空白/大小写
           </button>

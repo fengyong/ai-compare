@@ -3,8 +3,10 @@
 //! URI 形态（凭据**内存态**，协议/持久化层不落盘）：
 //! `ftp://[user[:pass]@]host[:port]/root`。
 //!
-//! 模型：连接惰性建立 + 单流复用（会话请求已串行，docs/03 §2.3）；命令失败
-//! 重连一次（服务器空闲踢线常见）。`stat` 文件走 SIZE+MDTM，目录判定以
+//! 模型：连接惰性建立 + 单流复用（会话请求已串行，docs/03 §2.3）；连接层失败
+//! （服务器空闲踢线 / 断链）即丢弃坏流，**下一次调用**重连；不在同一次调用里重放
+//! 命令——写操作（rm/rename/put）首次可能已在服务器生效，重放会重复执行或把
+//! "已成功"变成报错。`stat` 文件走 SIZE+MDTM，目录判定以
 //! LIST 成功为准；`list_dir` MLSD 优先（RFC3659）回退 LIST+POSIX/DOS 解析；
 //! 返回行全部解析失败时报错而非空集（SEC-03：防镜像同步把非空目录判空真删）；
 //! `copy_file` 经 RETR+STOR 组合（RFC 959 无服务器端 copy）；`set_mtime`
@@ -36,14 +38,40 @@ pub struct FtpConfig {
     pub password: String,
 }
 
+/// 错误文案用的脱敏 URI：去掉 authority 里的 `user[:pass]@`，绝不回显凭据。
+///
+/// 过去三个错误分支直接回显完整 URI，`ftp://` 接通后畸形 URI（如缺主机名）会把
+/// 密码带进 CLI stderr / 引擎错误 / 日志。
+fn redact_uri(s: &str) -> String {
+    let (head, tail) = match s.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), s),
+    };
+    let (authority, path) = match tail.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (tail, None),
+    };
+    let hostport = match authority.rsplit_once('@') {
+        Some((_, h)) => h,
+        None => authority,
+    };
+    match path {
+        Some(p) => format!("{head}{hostport}/{p}"),
+        None => format!("{head}{hostport}"),
+    }
+}
+
 /// 拆 `ftp://[user[:pass]@]host[:port]/root` -> (配置, 服务器根路径)。
 /// 缺省 user=anonymous、pass 空、port 21；用户信息不进入根路径。
 pub fn split_ftp_uri(s: &str) -> Result<(FtpConfig, String), VfsError> {
     let (scheme, rest) = s
         .split_once("://")
-        .ok_or_else(|| VfsError::InvalidPath(format!("非 URI 形态: {s}")))?;
+        .ok_or_else(|| VfsError::InvalidPath(format!("非 URI 形态: {}", redact_uri(s))))?;
     if !scheme.eq_ignore_ascii_case("ftp") {
-        return Err(VfsError::InvalidPath(format!("非 ftp URI: {s}")));
+        return Err(VfsError::InvalidPath(format!(
+            "非 ftp URI: {}",
+            redact_uri(s)
+        )));
     }
     let (authority, path) = match rest.split_once('/') {
         Some((a, p)) => (a, format!("/{p}")),
@@ -66,7 +94,10 @@ pub fn split_ftp_uri(s: &str) -> Result<(FtpConfig, String), VfsError> {
         None => (hostport.to_string(), 21),
     };
     if host.is_empty() {
-        return Err(VfsError::InvalidPath(format!("缺主机名: {s}")));
+        return Err(VfsError::InvalidPath(format!(
+            "缺主机名: {}",
+            redact_uri(s)
+        )));
     }
     Ok((
         FtpConfig {
@@ -129,23 +160,36 @@ impl FtpFs {
     {
         let mut guard = self.stream.lock().await;
         if guard.is_none() {
-            let mut stream = self.connect().await?;
-            stream
-                .transfer_type(FtpTransferType::Binary)
-                .await
-                .map_err(ftp_err)?;
-            *guard = Some(stream);
+            *guard = Some(self.connect().await?);
         }
         let stream = guard.as_mut().expect("已建立连接");
-        op(stream).await.map_err(ftp_err)
+        let res = op(stream).await.map_err(ftp_err);
+        if matches!(res, Err(VfsError::Io(_))) {
+            // 连接层失败：丢弃坏流，下一次调用重连（否则坏流会一直留在锁里，
+            // 一次瞬时断链就让整个会话永久失败）。本次命令不重放，见模块头注释。
+            *guard = None;
+        }
+        res
     }
 
     async fn connect(&self) -> Result<AsyncFtpStream, VfsError> {
         let addr = format!("{}:{}", self.config.host, self.config.port);
-        let mut stream = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            AsyncFtpStream::connect(&addr),
-        )
+        // 连接 + 登录 + 切目录 + 传输类型整体限时：只包 connect 时，登录阶段挂住仍会无限等
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let mut stream = AsyncFtpStream::connect(&addr).await.map_err(ftp_err)?;
+            stream
+                .login(&self.config.user, &self.config.password)
+                .await
+                .map_err(ftp_err)?;
+            if !self.root.is_empty() && self.root != "/" {
+                stream.cwd(&self.root).await.map_err(ftp_err)?;
+            }
+            stream
+                .transfer_type(FtpTransferType::Binary)
+                .await
+                .map_err(ftp_err)?;
+            Ok::<AsyncFtpStream, VfsError>(stream)
+        })
         .await
         .map_err(|_| {
             VfsError::Io(std::io::Error::new(
@@ -153,15 +197,6 @@ impl FtpFs {
                 format!("ftp 连接超时（15s）: {addr}"),
             ))
         })?
-        .map_err(ftp_err)?;
-        stream
-            .login(&self.config.user, &self.config.password)
-            .await
-            .map_err(ftp_err)?;
-        if !self.root.is_empty() && self.root != "/" {
-            stream.cwd(&self.root).await.map_err(ftp_err)?;
-        }
-        Ok(stream)
     }
 }
 
@@ -654,6 +689,95 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, VfsError::Unsupported(_)), "实际: {err:?}");
         }
+    }
+
+    /// 伪服务器：第一条控制连接在收到 SIZE 时不应答直接断开（模拟服务器空闲踢线），
+    /// 第二条连接正常应答 SIZE/MDTM。
+    async fn spawn_kicking_ftp() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for conn_idx in 0..2 {
+                let (ctrl, _) = listener.accept().await.unwrap();
+                let (rd, mut wr) = ctrl.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                wr.write_all(b"220 fake\r\n").await.unwrap();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let cmd = line.split(' ').next().unwrap_or("").to_ascii_uppercase();
+                    match cmd.as_str() {
+                        "USER" => wr.write_all(b"331 need password\r\n").await.unwrap(),
+                        "PASS" => wr.write_all(b"230 logged in\r\n").await.unwrap(),
+                        "TYPE" | "CWD" => wr.write_all(b"200 ok\r\n").await.unwrap(),
+                        "SIZE" => {
+                            if conn_idx == 0 {
+                                break; // 踢线：不应答，循环结束后连接整体关闭
+                            }
+                            wr.write_all(b"213 12\r\n").await.unwrap();
+                        }
+                        "MDTM" => wr.write_all(b"213 20261118100000\r\n").await.unwrap(),
+                        "QUIT" => {
+                            wr.write_all(b"221 bye\r\n").await.unwrap();
+                            break;
+                        }
+                        _ => wr.write_all(b"500 unknown\r\n").await.unwrap(),
+                    }
+                }
+            }
+        });
+        port
+    }
+
+    /// 回归：连接层失败后必须丢弃坏流，下一次调用重连。
+    ///
+    /// 过去坏流会一直留在锁里，一次瞬时断链就让整个会话永久失败（且 stat 会把
+    /// 连接失败谎报成"路径不存在"）。
+    #[tokio::test]
+    async fn connection_error_drops_stream_and_next_call_reconnects() {
+        let port = spawn_kicking_ftp().await;
+        let fs = FtpFs::new(
+            FtpConfig {
+                host: "127.0.0.1".into(),
+                port,
+                user: "u".into(),
+                password: "p".into(),
+            },
+            "/".into(),
+        );
+        let p = VfsPath::parse("/pub/a.txt").unwrap();
+        let first = fs.stat(&p).await.unwrap_err();
+        assert!(
+            matches!(first, VfsError::Io(_)),
+            "首次应为连接层 Io 错误（不得谎报路径不存在）: {first:?}"
+        );
+        let st = fs.stat(&p).await.expect("丢弃坏流后第二次调用应重连成功");
+        assert_eq!(st.size, 12);
+        assert_eq!(st.kind, EntryKind::File);
+    }
+
+    /// 回归：畸形 URI 的错误文案不得回显凭据。
+    ///
+    /// `ftp://` 接通后这些分支才真正可达；过去直接回显完整 URI，密码会进
+    /// CLI stderr / 引擎错误 / 日志。
+    #[test]
+    fn malformed_uri_errors_never_echo_credentials() {
+        for bad in [
+            "ftp://user:secretpw@/pub",      // 缺主机名
+            "ftp://user:secretpw@",          // 无路径且缺主机名
+            "sftp://user:secretpw@host/pub", // 非 ftp scheme
+            "user:secretpw@host/pub",        // 非 URI 形态
+        ] {
+            let err = split_ftp_uri(bad).expect_err("畸形 URI 必须报错");
+            let msg = format!("{err}");
+            assert!(!msg.contains("secretpw"), "{bad} 错误文案含密码: {msg}");
+            assert!(!msg.contains("user:"), "{bad} 错误文案含 userinfo: {msg}");
+        }
+        // 合法 URI 仍能解析
+        let (cfg, root) = split_ftp_uri("ftp://u:p@127.0.0.1:2121/pub").unwrap();
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.port, 2121);
+        assert_eq!(cfg.user, "u");
+        assert_eq!(cfg.password, "p");
+        assert_eq!(root, "/pub");
     }
 
     #[tokio::test]

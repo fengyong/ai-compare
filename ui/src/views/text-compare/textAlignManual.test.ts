@@ -7,7 +7,11 @@ import {
   clearManualSpec,
   fetchAllSectionsAfterRediff,
   normalizeManual,
+  rawLineAtAlignedRow,
+  diffSectionAtAlignedRow,
+  selectedRealText,
 } from './textAlignManual';
+import { buildAlignedDocs } from './alignment';
 
 function diffSec(): Section {
   return {
@@ -65,7 +69,12 @@ describe('textAlignManual', () => {
         ...(p.manual ? { summary: { totalSections: 3 } as never } : {}),
       };
     };
-    const res = await fetchAllSectionsAfterRediff('s1', { skewTolerance: 5 }, 'patience', fetcher);
+    const res = await fetchAllSectionsAfterRediff(
+      's1',
+      { skewTolerance: 5 },
+      { algo: 'patience', whitespace: 'significant', ignoreCase: false, ignoreEolStyle: true },
+      fetcher,
+    );
     expect(res.sections).toHaveLength(total);
     expect(res.summary).toEqual({ totalSections: 3 });
     expect(calls).toHaveLength(3);
@@ -74,5 +83,81 @@ describe('textAlignManual', () => {
     expect(calls[1].manual).toBeUndefined();
     expect(calls[1].options).toBeUndefined();
     expect(calls[2].offset).toBe(1024);
+  });
+
+  it('隔离支持单侧 -1 跳过（对侧占位空行时只隔离真实侧）', () => {
+    const m = addManualIsolate(clearManualSpec(), -1, 5);
+    expect(m.isolate).toEqual([{ side: 'right', range: { start: 5, end: 6 } }]);
+  });
+
+  it('对齐行号与原始行号错位时坐标映射精确（基于真实 buildAlignedDocs）', () => {
+    // 左 3 行（a,x,b），右 2 行（a,b）：insert 使对齐文档行数 ≠ 左侧原始行号偏移
+    const sections = [
+      {
+        id: 1,
+        kind: 'equal',
+        important: 'important',
+        inline: 'notComputed',
+        left: { start: 0, end: 1 },
+        right: { start: 0, end: 1 },
+      },
+      {
+        id: 2,
+        kind: 'insert',
+        important: 'important',
+        inline: 'notComputed',
+        right: { start: 1, end: 2 },
+      },
+      {
+        id: 3,
+        kind: 'equal',
+        important: 'important',
+        inline: 'notComputed',
+        left: { start: 1, end: 2 },
+        right: { start: 2, end: 3 },
+      },
+      {
+        id: 4,
+        kind: 'delete',
+        important: 'important',
+        inline: 'notComputed',
+        left: { start: 2, end: 3 },
+      },
+    ] as unknown as Section[];
+    // 上面 left 构造：行 0 a 等值；右侧插入 x（右 1）；左行 1 对应右行 2？直接按显式 sections 构造 aligned rows
+    const leftLines = ['L0', 'L1', 'L2'];
+    const rightLines = ['R0', 'R1', 'R2'];
+    const aligned = buildAlignedDocs(sections, leftLines, rightLines);
+    // equal(L0/R0) -> insert(R1 对齐行 1) -> equal(L1/R2 对齐行 2，L2? 见 sections[2] left 1) -> delete(L2 对齐行 3)
+    expect(aligned.left.rows[2].leftLine).toBe(1);
+    expect(aligned.right.rows[2].rightLine).toBe(2);
+    // 对齐行 1 是左缺失占位行
+    expect(rawLineAtAlignedRow(aligned.left.rows, 'left', 1)).toBeNull();
+    expect(rawLineAtAlignedRow(aligned.right.rows, 'right', 1)).toBe(1);
+    // 对齐行 2 若误用对齐下标会找错 section（sections[1] 而非 sections[2]）
+    expect(diffSectionAtAlignedRow(sections, aligned.left.rows, 2)).toBeNull(); // equal section 不返回
+    expect(diffSectionAtAlignedRow(sections, aligned.left.rows, 3)?.id).toBe(4);
+    // 跨占位行的选区提取只取真实左侧行，不混入空白占位
+    expect(selectedRealText(aligned.left.rows, leftLines, 'left', 0, 3)).toBe('L0\nL1\nL2');
+    expect(selectedRealText(aligned.right.rows, rightLines, 'right', 0, 3)).toBe('R0\nR1\nR2');
+  });
+
+  it('fetchAllSectionsAfterRediff 不传 options 时首页也不带 options（保留会话原选项）', async () => {
+    const calls: TextSectionsParams[] = [];
+    const fetcher = async (p: TextSectionsParams) => {
+      calls.push(p);
+      return {
+        sections: [],
+        total: 0,
+        offset: 0,
+        hasMore: false,
+        sessionId: p.sessionId,
+        rev: 2,
+        summary: { totalSections: 0 } as never,
+      };
+    };
+    await fetchAllSectionsAfterRediff('s1', { skewTolerance: 0 }, undefined, fetcher);
+    expect(calls[0].manual).toBeDefined();
+    expect(calls[0].options).toBeUndefined();
   });
 });

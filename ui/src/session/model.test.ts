@@ -132,6 +132,27 @@ describe('session/model', () => {
     expect(() => parseStateDoc('{')).toThrow(ParseError);
   });
 
+  it('parseStateDoc：保留未知 ui 键（工作区快照不被解析层丢弃）', () => {
+    const entries = [{ kind: 'text-compare', left: '/a.txt', right: '/b.txt' }];
+    const doc = parseStateDoc(
+      JSON.stringify({
+        version: 1,
+        ui: { showSessionPanel: false, openWorkspace: entries },
+      }),
+    );
+    // 回归：过去只重建 showSessionPanel，openWorkspace 被丢弃 →
+    // setUiState 写进 state.json 的工作区下次启动必然读不回来，恢复功能形同虚设。
+    expect(doc.ui.openWorkspace).toEqual(entries);
+    expect(doc.ui.showSessionPanel).toBe(false);
+
+    // 序列化 → 再解析仍保留（真实启动链路）
+    const round = parseStateDoc(serializeDoc(doc));
+    expect(round.ui.openWorkspace).toEqual(entries);
+
+    // 缺失时仍为 undefined（不凭空造键）
+    expect(parseStateDoc(JSON.stringify({ version: 1 })).ui.openWorkspace).toBeUndefined();
+  });
+
   it('parseKindDefaultsDoc：只收已知 kind', () => {
     const doc = parseKindDefaultsDoc(
       JSON.stringify({

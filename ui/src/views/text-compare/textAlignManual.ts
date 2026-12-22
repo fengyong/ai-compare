@@ -6,6 +6,7 @@ import type {
   TextSectionsResult,
 } from '../../protocol/types';
 import type { TextManualAlignSpec } from '../../protocol/generated/TextManualAlignSpec';
+import type { AlignedRow } from './alignment';
 import { getTextSections } from '../../ipc/engineProcess';
 
 /** 与引擎 TextDiffOptions::default 一致（algo 由用户选择覆盖，其余可局部覆盖） */
@@ -51,8 +52,8 @@ export function addManualIsolate(
   const n = normalizeManual(m);
   const l = Math.max(0, leftLine0);
   const r = Math.max(0, rightLine0);
-  n.isolate.push({ side: 'left', range: { start: l, end: l + 1 } });
-  n.isolate.push({ side: 'right', range: { start: r, end: r + 1 } });
+  if (leftLine0 >= 0) n.isolate.push({ side: 'left', range: { start: l, end: l + 1 } });
+  if (rightLine0 >= 0) n.isolate.push({ side: 'right', range: { start: r, end: r + 1 } });
   return n;
 }
 
@@ -87,17 +88,18 @@ type SectionsFetcher = (params: TextSectionsParams) => Promise<TextSectionsResul
 export async function fetchAllSectionsAfterRediff(
   sessionId: string,
   manual: TextManualAlignSpec,
-  algo: LineAlignAlgo,
+  options?: TextDiffOptions,
   fetcher: SectionsFetcher = getTextSections,
-  optionsExtra?: Partial<Omit<TextDiffOptions, 'algo'>>,
 ): Promise<{ sections: Section[]; summary?: TextSectionsResult['summary'] }> {
   const pageSize = 512;
+  // options 仅在用户显式修改算法/空白/大小写面板时传入；
+  // 手动锚点/隔离/忽略只传 manual，引擎保持原会话 config.base 不变（不重置空白/大小写/编码设置）。
   const first = await fetcher({
     sessionId,
     offset: 0,
     count: pageSize,
     manual,
-    options: defaultTextDiffOptions(algo, optionsExtra),
+    ...(options ? { options } : {}),
   });
   const sections = [...first.sections];
   let offset = first.sections.length;
@@ -109,4 +111,50 @@ export async function fetchAllSectionsAfterRediff(
     offset += page.sections.length;
   }
   return { sections, summary: first.summary };
+}
+
+/**
+ * 对齐文档行号（含缺失侧空白占位行）→ 原始文件行号（0 起）；占位空行返回 null。
+ * 引擎 manual 锚点/隔离与 sections 区间全部使用原始行号，不能直接传 cursorPos().line。
+ */
+export function rawLineAtAlignedRow(
+  rows: readonly AlignedRow[],
+  side: 'left' | 'right',
+  alignedRow: number,
+): number | null {
+  const r = rows[alignedRow];
+  if (!r) return null;
+  return side === 'left' ? (r.leftLine ?? null) : (r.rightLine ?? null);
+}
+
+/** 按对齐行直接定位所在差异 section（占位空行同样带 sectionId；Equal 行返回 null） */
+export function diffSectionAtAlignedRow(
+  sections: readonly Section[],
+  rows: readonly AlignedRow[],
+  alignedRow: number,
+): Section | null {
+  const r = rows[alignedRow];
+  if (!r) return null;
+  const sec = sections.find((s) => s.id === r.sectionId);
+  return sec && sec.kind !== 'equal' ? sec : null;
+}
+
+/** 取对齐文档选中行区间对应的真实文件文本（剔除对齐占位空行；单行精确选区可传 singleLineSlice） */
+export function selectedRealText(
+  rows: readonly AlignedRow[],
+  sideLines: readonly string[],
+  side: 'left' | 'right',
+  fromAlignedRow: number,
+  toAlignedRow: number,
+  singleLineSlice?: string,
+): string {
+  const start = Math.max(0, Math.min(fromAlignedRow, toAlignedRow));
+  const end = Math.min(rows.length - 1, Math.max(fromAlignedRow, toAlignedRow));
+  if (start === end && singleLineSlice !== undefined) return singleLineSlice;
+  const out: string[] = [];
+  for (let r = start; r <= end; r++) {
+    const raw = rawLineAtAlignedRow(rows, side, r);
+    if (raw !== null && raw < sideLines.length) out.push(sideLines[raw]);
+  }
+  return out.join('\n');
 }

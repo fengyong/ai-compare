@@ -1,37 +1,91 @@
 import { describe, expect, it } from 'vitest';
+import type { DirRow, PlannedOperation } from '../../protocol/types';
+import { buildSyncPlanRows } from './syncPlan';
 import { buildSyncOpenTarget } from './syncOpenModel';
 
-describe('syncOpenModel', () => {
-  it('普通文件按左右相对路径拼接并默认文本比较', () => {
-    const t = buildSyncOpenTarget('/L', '/R/', {
-      kind: 'file',
-      name: 'a.txt',
-      path: 'sub/a.txt',
-      sourcePath: 'sub/a.txt',
-      targetPath: 'sub/a.txt',
+function dirRow(over: Partial<DirRow>): DirRow {
+  return {
+    id: 'r1',
+    name: 'r1',
+    kind: 'file',
+    hasChildren: false,
+    status: 'contentDiff' as never,
+    ...over,
+  };
+}
+
+describe('syncOpenModel（消费真实 buildSyncPlanRows 输出）', () => {
+  it('异名对齐行的 copyRightToLeft：不颠倒左右侧真实相对路径', () => {
+    const row = dirRow({
+      id: 'left.txt',
+      name: 'left.txt',
+      leftPath: 'src/left.txt',
+      rightPath: 'dst/right.txt',
     });
-    expect(t).toMatchObject({ left: '/L/sub/a.txt', right: '/R/sub/a.txt', kind: 'text' });
+    const ops: PlannedOperation[] = [
+      {
+        op: 'copyRightToLeft',
+        path: 'left.txt',
+        reason: 't',
+        sourcePath: 'dst/right.txt',
+        targetPath: 'src/left.txt',
+      },
+    ];
+    const plan = buildSyncPlanRows(ops, [], [row], {});
+    expect(plan).toHaveLength(1);
+    const t = buildSyncOpenTarget('/L', '/R/', plan[0], row);
+    expect(t.left).toBe('/L/src/left.txt');
+    expect(t.right).toBe('/R/dst/right.txt');
   });
 
-  it('右侧孤立项带 emptySide=left，目录与补丁扩展名分流正确', () => {
-    expect(
-      buildSyncOpenTarget('/L', '/R', {
-        kind: 'file',
-        name: 'b.png',
-        path: 'b.png',
-        targetPath: 'b.png',
-      }),
-    ).toMatchObject({ left: '/L/b.png', right: '/R/b.png', kind: 'picture', emptySide: 'left' });
-    expect(buildSyncOpenTarget('/L', '/R', { kind: 'dir', name: 'd', path: 'd' })?.kind).toBe(
-      'folder',
+  it('无 DirRow 兜底时按方向解析 sourcePath（右侧源）与 targetPath（左侧目标）', () => {
+    const t = buildSyncOpenTarget('/L', '/R', {
+      kind: 'file',
+      name: 'a.txt',
+      path: 'row-id',
+      effectiveOp: 'copyRightToLeft',
+      sourcePath: 'b-from-right.txt',
+      targetPath: 'a-on-left.txt',
+    });
+    expect(t.left).toBe('/L/a-on-left.txt');
+    expect(t.right).toBe('/R/b-from-right.txt');
+  });
+
+  it('deleteRight 与右侧孤立行通过 DirRow/operationPath 拿到真实路径并带正确 emptySide', () => {
+    const row = dirRow({
+      id: 'sub/d.txt',
+      name: 'd.txt',
+      leftPath: 'sub/d.txt',
+      rightPath: 'sub/d.txt',
+    });
+    const ops: PlannedOperation[] = [
+      { op: 'deleteRight', path: 'sub/d.txt', reason: 't', operationPath: 'sub/d.txt' },
+    ];
+    const plan = buildSyncPlanRows(ops, [], [row], {});
+    const t = buildSyncOpenTarget('/L', '/R', plan[0], row);
+    expect(t.left).toBe('/L/sub/d.txt');
+    expect(t.right).toBe('/R/sub/d.txt');
+
+    const orphan = buildSyncOpenTarget(
+      '/L',
+      '/R',
+      { ...plan[0], name: 'sub/orphan.png' },
+      { leftPath: undefined, rightPath: 'sub/orphan.png' },
     );
-    expect(
-      buildSyncOpenTarget('/L', '/R', {
-        kind: 'file',
-        name: 'f.patch',
-        path: 'f.patch',
-        sourcePath: 'f.patch',
-      })?.kind,
-    ).toBe('text');
+    expect(orphan).toMatchObject({
+      right: '/R/sub/orphan.png',
+      kind: 'picture',
+      emptySide: 'left',
+    });
+  });
+
+  it('目录行返回 folder 类型', () => {
+    const t = buildSyncOpenTarget('/L', '/R', {
+      kind: 'dir',
+      name: 'd',
+      path: 'd',
+      effectiveOp: 'keep',
+    });
+    expect(t).toMatchObject({ kind: 'folder', left: '/L/d', right: '/R/d' });
   });
 });

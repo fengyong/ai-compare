@@ -279,6 +279,8 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
   } | null>(null);
   const [alignPick, setAlignPick] = useState<ManualAlignPick | null>(null);
   const [alignBusy, setAlignBusy] = useState(false);
+  const alignBusyRef = useRef(false);
+  const alignSuppressOpenUntilRef = useRef(0);
   // ---- P6b：标记过滤 / 表头排序 / 批量重命名 / 快速比较 ----
   const [markOnly, setMarkOnly] = useState(savedView?.markOnly ?? false);
   const [sortSpec, setSortSpec] = useState<DirSortSpec | null>(savedView?.sortSpec ?? null);
@@ -532,6 +534,9 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
       setNotice(built.error);
       return;
     }
+    if (alignBusyRef.current) return;
+    alignBusyRef.current = true;
+    alignSuppressOpenUntilRef.current = Date.now() + 500;
     setAlignBusy(true);
     try {
       const res = await alignDir({
@@ -550,6 +555,7 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
     } catch (err: unknown) {
       setNotice(`手动对齐失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      alignBusyRef.current = false;
       setAlignBusy(false);
     }
   };
@@ -584,9 +590,11 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
 
   const rowClick = (side: PaneSide, row: DirRow, e: React.MouseEvent): void => {
     if (alignPick) {
+      if (alignBusyRef.current) return;
       if (side === alignPick.side) {
         setAlignPick({ side, key: rowKeyForSide(row, side), label: row.name });
-      } else if (!alignBusy) {
+      } else {
+        alignSuppressOpenUntilRef.current = Date.now() + 500;
         void runManualAlign(alignPick, side, row);
       }
       return;
@@ -1230,7 +1238,10 @@ export function FolderCompareView({ tab }: { tab: Tab }) {
                     transform: `translateY(${item.start}px)`,
                   }}
                   onClick={(e) => row && present && rowClick(side, row, e)}
-                  onDoubleClick={() => row && present && openRow(row)}
+                  onDoubleClick={() => {
+                    if (Date.now() < alignSuppressOpenUntilRef.current) return;
+                    if (row && present) openRow(row);
+                  }}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     if (!row || !present) return;

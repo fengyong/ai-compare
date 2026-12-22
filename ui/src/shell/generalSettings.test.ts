@@ -74,7 +74,7 @@ describe('通用设置真实消费（不再空转）', () => {
     expect(useShell.getState().closeGuard).not.toBeNull();
   });
 
-  it('closeWindowOnLastTab=true 关闭最后非主页标签时关闭窗口（多窗口移除 / 单窗口回到新主页）', async () => {
+  it('closeWindowOnLastTab=true 关闭最后非主页标签（多窗口移除该窗口 / 单窗口保留原窗口并切回主页）', async () => {
     vi.spyOn(sessionService, 'getGlobalSettings').mockReturnValue({
       general: { closeWindowOnLastTab: true },
     });
@@ -96,10 +96,12 @@ describe('通用设置真实消费（不再空转）', () => {
     expect(useShell.getState().windows.map((w) => w.id)).toEqual(['w2']);
     expect(useShell.getState().activeWindowId).toBe('w2');
 
-    // 关掉最后一个窗口的会话标签：closeWindow 兜底保留一个新主页窗口
+    // 关掉最后一个窗口的会话标签：保留原窗口 w2（不销毁重建），切回已有主页 h2
     await useShell.getState().closeTab('f2');
     expect(useShell.getState().windows).toHaveLength(1);
-    expect(useShell.getState().windows[0].tabs.some((t) => t.kind === 'home')).toBe(true);
+    expect(useShell.getState().windows[0].id).toBe('w2');
+    expect(useShell.getState().windows[0].tabs).toHaveLength(1);
+    expect(useShell.getState().windows[0].activeTabId).toBe('h2');
   });
 
   it('工作区快照可无损解析恢复，且仅 showHomeOnStart=false 时启用', () => {

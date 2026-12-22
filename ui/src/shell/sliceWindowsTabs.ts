@@ -969,13 +969,19 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
       set({ closeGuard: pending });
       return;
     }
+    let switchToHomeId: string | undefined;
     if (general.closeWindowOnLastTab) {
       const win0 = get().windows.find((w) => w.id === found.windowId);
       const remainingNonHome =
         win0?.tabs.filter((t) => t.id !== tabId && t.kind !== 'home').length ?? 0;
       if (remainingNonHome === 0) {
-        await get().closeWindow(found.windowId);
-        return;
+        const homeId = win0?.tabs.find((t) => t.kind === 'home')?.id;
+        if (get().windows.length > 1 || !homeId) {
+          await get().closeWindow(found.windowId);
+          return;
+        }
+        // 最后一个窗口：走正常标签清理并切回已有主页标签（不销毁再新建窗口）
+        switchToHomeId = homeId;
       }
     }
     markTabsClosing(new Set([tabId]));
@@ -992,6 +998,7 @@ export const createTabsSlice: StateCreator<ShellStore, [], [], TabsSlice> = (set
         return { ...w, tabs, activeTabId, title: titleOf(activeTabId, tabs) };
       }),
     }));
+    if (switchToHomeId) get().activate(switchToHomeId);
   },
 
   /** 关闭其他标签（保留指定标签与固定标签；home 占位不关） */

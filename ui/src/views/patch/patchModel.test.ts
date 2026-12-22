@@ -77,3 +77,32 @@ describe('patchModel', () => {
     expect(rows.filter((r) => r.kind === 'change')).toHaveLength(2);
   });
 });
+
+describe('patchModel 引号路径与上下文不一致标记', () => {
+  it('带引号/空格的 git 路径与 --- +++ 引号路径正确解析（与引擎 unquote 一致）', () => {
+    const text = [
+      'diff --git "a/my dir/a.txt" "b/my dir/a.txt"',
+      '--- "a/my dir/a.txt"\t2026-01-01 10:00:00',
+      '+++ "b/my dir/a.txt"',
+      '@@ -1 +1 @@',
+      '-x',
+      '+y',
+    ].join('\n');
+    const files = parseUnifiedPatch(text);
+    expect(files).toHaveLength(1);
+    expect(files[0].oldPath).toBe('my dir/a.txt');
+    expect(files[0].newPath).toBe('my dir/a.txt');
+  });
+
+  it('磁盘上下文/删除行与补丁不符时标 contextMismatch 而不伪装 equal', () => {
+    const f = parseUnifiedPatch('@@ -1,3 +1,3 @@\n ctx\n-old\n+new\n tail\n')[0];
+    const clean = buildPatchRows(['ctx', 'old', 'tail'], f.hunks);
+    expect(clean.every((r) => r.kind === 'equal' || r.kind === 'change')).toBe(true);
+    const dirty = buildPatchRows(['DIFFERENT', 'changed-on-disk', 'tail'], f.hunks);
+    expect(dirty.some((r) => r.kind === 'contextMismatch')).toBe(true);
+    expect(dirty.find((r) => r.kind === 'contextMismatch')).toMatchObject({
+      leftText: 'DIFFERENT',
+      rightText: 'ctx',
+    });
+  });
+});

@@ -19,7 +19,7 @@ use crate::snapshot::SnapshotFs;
 use crate::zip::ZipFsMut;
 use crate::{StatInfo, VfsCaps, VfsDirEntry, VfsError, VfsPath, VfsProvider};
 
-/// 检测路径是否带 ai-vfs 认识的 scheme（zip/ftp/ftps/sftp）
+/// 检测路径是否带 ai-vfs 认识的 scheme（zip/bcss/aicss/ftp/ftps/sftp）
 pub fn scheme_of(s: &str) -> Option<&'static str> {
     // 前缀比较必须走字节：路径里可能有非 ASCII 字符（如中文目录名），
     // `s[..p.len()]` 按字节下标切在多字节字符中间会 panic
@@ -37,6 +37,8 @@ pub fn scheme_of(s: &str) -> Option<&'static str> {
         Some("sftp")
     } else if lower_prefix("bcss://") {
         Some("bcss")
+    } else if lower_prefix("aicss://") {
+        Some("aicss")
     } else {
         None
     }
@@ -63,43 +65,81 @@ fn split_bcss_uri(s: &str) -> Option<(String, String)> {
     split_scheme_uri(s, "bcss://")
 }
 
-/// 无 scheme 路径里识别真实的 `.zip` / `.bcss` 归档文件边界（其后须为结尾或 `/`），
-/// 支持直接输入 `a.zip`、`a.zip/sub/f.txt`、`s.bcss` 与 `s.bcss/sub`。
-/// 返回 `(归档本地路径, 内部相对路径, 是否快照)`。
-fn bare_archive_match(s: &str) -> Option<(String, String, bool)> {
+/// 无 scheme 路径里的归档边界候选：`.zip` / `.aicss` / `.bcss` 之后须为 `/` 或结尾。
+/// 返回 `(边界结束下标, 是否快照)`，按下标升序。
+fn archive_boundaries(s: &str) -> Vec<(usize, bool)> {
     let lower = s.to_ascii_lowercase();
     let bytes = s.as_bytes();
-    let mut best: Option<(usize, bool)> = None;
+    let mut out = Vec::new();
     for (idx, _) in lower.match_indices(".zip") {
         let end = idx + 4;
-        if (end == s.len() || bytes[end] == b'/') && best.map(|(b, _)| end > b).unwrap_or(true) {
-            best = Some((end, false));
+        if end == s.len() || bytes[end] == b'/' {
+            out.push((end, false));
         }
     }
-    for (idx, _) in lower.match_indices(".bcss") {
-        let end = idx + 5;
-        if (end == s.len() || bytes[end] == b'/') && best.map(|(b, _)| end > b).unwrap_or(true) {
-            best = Some((end, true));
+    for ext in [".aicss", ".bcss"] {
+        for (idx, _) in lower.match_indices(ext) {
+            let end = idx + ext.len();
+            if end == s.len() || bytes[end] == b'/' {
+                out.push((end, true));
+            }
         }
     }
-    let (end, is_bcss) = best?;
-    let archive = &s[..end];
-    if !std::path::Path::new(archive).is_file() {
-        return None;
+    out.sort_by_key(|(end, _)| *end);
+    out
+}
+
+/// 无状态裸归档**内部路径**匹配（不含归档文件根本身）。
+///
+/// 设计要点（替代原先的全局 `bare_roots` 注册表——注册表跨会话共享且永不清理，
+/// 会导致会话 A 打开过的 `a.zip` 在会话 B 目录比较中仍被劫持成容器）：
+/// - 精确等于归档路径（如 `/dir/data.zip`）**一律走本地文件**，不当作归档容器；
+///   会话要把裸归档当目录根打开时由入口调用 [`canonical_dir_session_root`] 转成显式 scheme。
+/// - `<真实本地 .zip/.aicss/.bcss 文件>/<内部子路径>` 在操作系统上不可能与真实本地文件
+///   同时存在（`archive` 已是普通文件，其下不可能有目录项），因此内路径匹配**无歧义**，
+///   不依赖任何全局可变状态，天然跨会话隔离。
+fn bare_archive_inner_match(s: &str) -> Option<(String, String, bool)> {
+    let mut best: Option<(usize, bool)> = None;
+    for (end, is_snap) in archive_boundaries(s) {
+        if end >= s.len() {
+            continue; // 排除精确归档文件根
+        }
+        if !std::path::Path::new(&s[..end]).is_file() {
+            continue;
+        }
+        if best.map(|(b, _)| end > b).unwrap_or(true) {
+            best = Some((end, is_snap));
+        }
     }
-    let inner = if end < s.len() {
-        s[end + 1..].to_string()
-    } else {
-        String::new()
-    };
-    Some((archive.to_string(), inner, is_bcss))
+    let (end, is_snap) = best?;
+    Some((s[..end].to_string(), s[end + 1..].to_string(), is_snap))
+}
+
+/// 目录会话根规范化：把裸 `.zip` / `.aicss` / `.bcss` 归档文件根转成显式容器 URI
+/// （`zip://<archive>!` / `aicss://<archive>!`），使扫描器拼出的所有子路径都带显式 scheme。
+/// 显式 URI 或普通目录/内部路径原样返回。
+pub fn canonical_dir_session_root(path: &VfsPath) -> VfsPath {
+    let s = path.as_str();
+    if scheme_of(s).is_some() {
+        return path.clone();
+    }
+    for (end, is_snap) in archive_boundaries(s) {
+        if end != s.len() || !std::path::Path::new(&s[..end]).is_file() {
+            continue;
+        }
+        let scheme = if is_snap { "aicss" } else { "zip" };
+        if let Ok(v) = VfsPath::parse(&format!("{scheme}://{}!", &s[..end])) {
+            return v;
+        }
+    }
+    path.clone()
 }
 
 fn transport_kind(s: &str) -> Option<&'static str> {
     if let Some(sc) = scheme_of(s) {
         return Some(sc);
     }
-    bare_archive_match(s).map(|(_, _, is_bcss)| if is_bcss { "bcss" } else { "zip" })
+    bare_archive_inner_match(s).map(|(_, _, is_snap)| if is_snap { "bcss" } else { "zip" })
 }
 
 /// 剥 scheme 前缀的包装 Provider：`zip://repo.zip!/a.txt` -> 内层收到 `a.txt`。
@@ -193,30 +233,36 @@ impl VfsProvider for ZipPrefixProvider {
 /// 快照前缀包装：`bcss://s.bcss!sub/a` 或裸路径 `s.bcss/sub/a` -> 内层相对路径
 struct SnapshotPrefixProvider {
     inner: Arc<SnapshotFs>,
-    base: String,
-    bare_root: String,
+    /// 归档/快照容器本地文件路径（不含 scheme）
+    archive: String,
 }
 
 impl SnapshotPrefixProvider {
     fn strip(&self, path: &VfsPath) -> Result<VfsPath, VfsError> {
         let s = path.as_str();
-        let rel = if let Some(r) = s.strip_prefix(&self.base) {
-            r.to_string()
-        } else if s == self.bare_root {
-            String::new()
-        } else if let Some(r) =
-            s.strip_prefix(&format!("{}/", self.bare_root.trim_end_matches('/')))
-        {
-            r.to_string()
-        } else {
-            return Err(VfsError::InvalidPath(format!("路径不属于该快照: {s}")));
-        };
-        let rel = rel.trim_start_matches('/');
-        if rel.is_empty() {
-            Ok(VfsPath::parse("/").expect("根路径恒可解析"))
-        } else {
-            VfsPath::parse(rel)
+        // scheme 形态（aicss://<archive>!sub 或 bcss://<archive>!sub）：去 scheme 后剥 <archive>!
+        if scheme_of(s).is_some() {
+            if let Some((_, rest)) = s.split_once("://") {
+                if let Some(rel) = rest.strip_prefix(&format!("{}!", self.archive)) {
+                    return make_inner_vfs_path(rel);
+                }
+            }
+            return Err(VfsError::InvalidPath("路径不属于该快照前缀".into()));
         }
+        // 裸内部路径形态：<archive>/sub
+        if let Some(rel) = s.strip_prefix(&format!("{}/", self.archive.trim_end_matches('/'))) {
+            return make_inner_vfs_path(rel);
+        }
+        Err(VfsError::InvalidPath("路径不属于该快照前缀".into()))
+    }
+}
+
+fn make_inner_vfs_path(rel: &str) -> Result<VfsPath, VfsError> {
+    let rel = rel.trim_start_matches('/');
+    if rel.is_empty() {
+        Ok(VfsPath::parse("/").expect("根路径恒可解析"))
+    } else {
+        VfsPath::parse(rel)
     }
 }
 
@@ -391,11 +437,9 @@ impl RouteFs {
             return Ok(p.clone());
         }
         let inner = Arc::new(SnapshotFs::from_file(std::path::Path::new(archive))?);
-        let base = format!("bcss://{archive}!");
         let prefixed = Arc::new(SnapshotPrefixProvider {
             inner,
-            base,
-            bare_root: archive.to_string(),
+            archive: archive.to_string(),
         });
         snaps.insert(archive.to_string(), prefixed.clone());
         Ok(prefixed)
@@ -423,11 +467,11 @@ impl RouteFs {
         Ok(prov)
     }
 
-    /// 按路径取目标 provider；zip / 快照归档惰性装载并缓存；裸 `.zip` / `.bcss` 直开
+    /// 按路径取目标 provider；zip / 快照归档惰性装载并缓存；已登记的裸 `.zip` / `.bcss` 直开
     fn route(&self, path: &VfsPath) -> Result<Arc<dyn VfsProvider>, VfsError> {
         match scheme_of(path.as_str()) {
             None => {
-                if let Some((archive, _, is_bcss)) = bare_archive_match(path.as_str()) {
+                if let Some((archive, _, is_bcss)) = bare_archive_inner_match(path.as_str()) {
                     if is_bcss {
                         return Ok(self.snap_provider(&archive)?);
                     }
@@ -443,6 +487,11 @@ impl RouteFs {
             Some("bcss") => {
                 let (archive, _) = split_bcss_uri(path.as_str())
                     .ok_or_else(|| VfsError::InvalidPath(path.as_str().to_string()))?;
+                Ok(self.snap_provider(&archive)?)
+            }
+            Some("aicss") => {
+                let (archive, _) = split_scheme_uri(path.as_str(), "aicss://")
+                    .ok_or_else(|| VfsError::InvalidPath("aicss URI 格式错误".into()))?;
                 Ok(self.snap_provider(&archive)?)
             }
             Some("ftp") => Ok(self.ftp_provider(path.as_str())?),
@@ -565,9 +614,14 @@ impl VfsProvider for RouteFs {
 }
 
 /// 按路径字符串构造会话级 provider（供引擎/CLI 的既有单 provider 形态）：
-/// 含 scheme 时返回 RouteFs；纯本地路径返回 LocalFs（P0 行为不变）。
+/// 含显式 scheme 或指向归档内部/归档根形态时返回无状态 RouteFs；纯本地路径返回 LocalFs。
 pub fn provider_for_session(any_spec_path: &str) -> Arc<dyn VfsProvider> {
-    if transport_kind(any_spec_path).is_some() {
+    if transport_kind(any_spec_path).is_some()
+        || (scheme_of(any_spec_path).is_none()
+            && archive_boundaries(any_spec_path)
+                .iter()
+                .any(|(end, _)| *end == any_spec_path.len()))
+    {
         Arc::new(RouteFs::new())
     } else {
         Arc::new(crate::LocalFs::new())
@@ -802,6 +856,45 @@ mod tests {
         assert_eq!(rf.read_range(&zp, 8, 100).await.unwrap(), b"89");
     }
 
+    /// 回归：裸归档路由无全局状态——裸归档根本身始终按本地文件处理，
+    /// 内路径可路由；会话 A 以显式容器 URI 打开归档不影响会话 B 同路径子文件。
+    #[tokio::test]
+    async fn bare_archive_inner_routing_is_stateless_and_never_hijacks_file_root() {
+        let (_dir, zip_path) = temp_zip(&[("x.txt", b"abc")]);
+        let rf = RouteFs::new();
+        let root_file = VfsPath::parse(&zip_path.display().to_string()).unwrap();
+
+        // 未做任何全局登记：裸 .zip 根本身永远是本地普通文件，字节可读
+        assert_eq!(
+            rf.stat(&root_file).await.unwrap().kind,
+            crate::EntryKind::File
+        );
+        assert_eq!(
+            rf.read_file_bytes(&root_file).await.unwrap(),
+            std::fs::read(&zip_path).unwrap()
+        );
+
+        // 显式 zip:// 容器根（等价会话 A 打开归档目录）正常工作
+        let canon_root = canonical_dir_session_root(&root_file);
+        assert!(canon_root.as_str().starts_with("zip://"));
+        assert_eq!(
+            rf.stat(&canon_root).await.unwrap().kind,
+            crate::EntryKind::Dir
+        );
+        let scheme_inner = canon_root.join("x.txt");
+        assert_eq!(rf.read_file_bytes(&scheme_inner).await.unwrap(), b"abc");
+
+        // 裸内部路径也可无状态路由（OS 上不可能与本地文件同名共存）
+        let inner = VfsPath::parse(&format!("{}/x.txt", zip_path.display())).unwrap();
+        assert_eq!(rf.read_file_bytes(&inner).await.unwrap(), b"abc");
+
+        // 即使会话 A 刚刚以归档方式访问过，普通目录会话拿到的同名子路径仍读原始 zip 字节
+        assert_eq!(
+            rf.read_file_bytes(&root_file).await.unwrap(),
+            std::fs::read(&zip_path).unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn routefs_ftp_routes_and_strips_authority_without_leaking_password() {
         let rf = RouteFs::new();
@@ -818,5 +911,17 @@ mod tests {
         let msg = format!("{err}");
         assert!(!msg.contains("secretpw"), "错误不得含密码: {msg}");
         assert!(!msg.contains("u:secretpw@"), "错误不得含 userinfo: {msg}");
+    }
+
+    #[test]
+    fn vfs_path_overflow_error_never_echoes_ftp_credentials() {
+        let err = VfsPath::parse("ftp://u:secretpw@host/../../a").unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("越界路径"));
+        assert!(!msg.contains("secretpw"), "越界错误不得含密码: {msg}");
+        assert!(
+            !msg.contains("u:secretpw@"),
+            "越界错误不得含 userinfo: {msg}"
+        );
     }
 }

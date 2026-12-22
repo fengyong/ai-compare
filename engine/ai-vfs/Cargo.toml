@@ -10,6 +10,7 @@ description = "ai-compare 虚拟文件系统抽象（M04）：VfsProvider trait 
 async-trait = { workspace = true }
 thiserror = { workspace = true }
 serde_json = { workspace = true }
+zstd = "0.13"
 tokio = { workspace = true }
 # P12：zip 条目内容 inflate/deflate（raw deflate，PKWARE APPNOTE method 8）
 miniz_oxide = "0.8"

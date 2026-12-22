@@ -20,6 +20,41 @@ use crate::sections::{
 };
 
 /// 一个算法在键序列上产出编辑脚本。
+/// `None` 算法的按位置配对脚本：不跨行搜索匹配，同下标行比较键一致即判等值。
+fn positional_ops(a_keys: &[Cow<'_, str>], b_keys: &[Cow<'_, str>]) -> Vec<RawOp> {
+    let mut ops = Vec::new();
+    let n = a_keys.len().max(b_keys.len());
+    let mut i = 0usize;
+    while i < n {
+        if i < a_keys.len() && i < b_keys.len() && a_keys[i] == b_keys[i] {
+            let start = i;
+            while i < n && i < a_keys.len() && i < b_keys.len() && a_keys[i] == b_keys[i] {
+                i += 1;
+            }
+            ops.push(RawOp::Equal((i - start) as u32));
+        } else {
+            let mut d = 0u32;
+            let mut ins = 0u32;
+            while i < n && !(i < a_keys.len() && i < b_keys.len() && a_keys[i] == b_keys[i]) {
+                if i < a_keys.len() {
+                    d += 1;
+                }
+                if i < b_keys.len() {
+                    ins += 1;
+                }
+                i += 1;
+            }
+            if d > 0 {
+                ops.push(RawOp::Delete(d));
+            }
+            if ins > 0 {
+                ops.push(RawOp::Insert(ins));
+            }
+        }
+    }
+    ops
+}
+
 pub(crate) fn algo_ops(
     algo: LineAlignAlgo,
     a_keys: &[Cow<'_, str>],
@@ -36,17 +71,9 @@ pub(crate) fn algo_ops(
         // Standard（一次性形态）：唯一行锚点分块 + 逐块 Myers（FR-TXT-011
         // "比较每个文件的连续较小部分"；渐进交付形态见 progressive 模块）
         LineAlignAlgo::Standard => blocked_standard_ops(a_keys, b_keys),
-        // None（不对齐）：零内容匹配，左侧全段 + 右侧全段一个非等值脚本，按行位置并排
-        LineAlignAlgo::None => {
-            let mut ops = Vec::new();
-            if !a_keys.is_empty() {
-                ops.push(RawOp::Delete(a_keys.len() as u32));
-            }
-            if !b_keys.is_empty() {
-                ops.push(RawOp::Insert(b_keys.len() as u32));
-            }
-            ops
-        }
+        // None（不对齐）：不跨行挪动/重排，按行位置配对比较同位置行
+        // （同位置相等为 Equal；连续不同位置合并为 Change；多出一侧尾部成纯增/删）。
+        LineAlignAlgo::None => positional_ops(a_keys, b_keys),
     }
 }
 
@@ -519,5 +546,42 @@ mod tests {
         let rc: u32 = win.iter().filter_map(|s| s.right.map(|r| r.len())).sum();
         assert_eq!(lc, 4);
         assert_eq!(rc, 4);
+    }
+
+    #[test]
+    fn none_algo_identical_files_all_equal() {
+        let l = LineTable::from_text("alpha\nbeta\ngamma\n");
+        let r = LineTable::from_text("alpha\nbeta\ngamma\n");
+        let out = crate::diff_config(&l, &r, &cfg(LineAlignAlgo::None)).expect("none diff");
+        assert!(
+            out.output
+                .sections
+                .iter()
+                .all(|s| s.kind == SectionKind::Equal),
+            "相同文件 None 也必须全 Equal: {:?}",
+            out.output.sections
+        );
+        assert_eq!(out.output.summary.equal_lines, 3);
+    }
+
+    #[test]
+    fn none_algo_compares_by_position_without_cross_line_shift() {
+        // 左 a,b,c 右 a,x,b,c：位置算法应在第 2 行处判异，而不是把 a 对 a、b 挪到第 3 行
+        let l = LineTable::from_text("a\nb\nc\n");
+        let r = LineTable::from_text("a\nx\nb\nc\n");
+        let out = crate::diff_config(&l, &r, &cfg(LineAlignAlgo::None)).expect("none diff");
+        let eq_lines: u32 = out.output.summary.equal_lines;
+        assert_eq!(
+            eq_lines, 1,
+            "按位置对齐仅第 1 行 a==a 相等，其余按位置判异: {:?}",
+            out.output.sections
+        );
+        assert!(
+            out.output
+                .sections
+                .iter()
+                .any(|s| s.kind != SectionKind::Equal),
+            "第 2 行应有非 Equal section"
+        );
     }
 }
